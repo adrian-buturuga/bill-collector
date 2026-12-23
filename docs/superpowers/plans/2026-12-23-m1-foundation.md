@@ -442,7 +442,7 @@ A pending challenge lives in memory for 10 minutes, tied to the web session and 
 
 **Files:** Create `src/bill_collector/cli.py`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `tests/test_cli.py`, `tests/image/test_image.py`
 
-**Interfaces:** `bill-collector serve`, `create-key --out PATH`, `rotate-key [--new-key-file PATH]`, `reset-admin`, `backup --out PATH`. `serve` takes an exclusive `filelock` on the data folder, runs migrations, calls `Runner.recover()`, then starts the web server and scheduler together.
+**Interfaces:** `bill-collector serve`, `create-key --out PATH`, `rotate-key [--new-key-file PATH]`, `reset-admin`, `reset-credentials` (recovery from a lost key: after typed confirmation, deletes all sealed secrets and the marker, sets every account to `ACTION_REQUIRED`, creates a new key; bills are kept), `backup --out PATH`. `serve` takes an exclusive `filelock` on the data folder, runs migrations, calls `Runner.recover()`, then starts the web server and scheduler together.
 
 - [ ] **Step 1:** Write failing tests: a second `serve` or a `rotate-key` during `serve` exits with code 2 and a clear message; `backup` uses SQLite's backup API, contains no key and refuses to overwrite; `create-key` refuses to overwrite and sets mode 0600 on Linux; `reset-admin` ends all sessions; a non-local `host` with an HTTP `public_url` prints a warning.
 - [ ] **Step 2:** Run `uv run pytest tests/test_cli.py`. Expected: FAIL. Implement. Expected: PASS.
