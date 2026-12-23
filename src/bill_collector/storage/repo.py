@@ -500,9 +500,16 @@ class Repo:
         return run_id
 
     def finish_run(
-        self, run_id: str, outcome: RunOutcome, category: str | None, bills: int, now: datetime
+        self,
+        run_id: str,
+        outcome: RunOutcome,
+        category: str | None,
+        bills: int,
+        now: datetime,
+        *,
+        state: AccountState | None = None,
     ) -> None:
-        """Close an open run."""
+        """Close an open run and, in the same transaction, set the state of its account."""
         require_aware(now)
         if outcome is RunOutcome.RUNNING:
             raise ValueError("a finished run cannot be running")
@@ -513,6 +520,13 @@ class Repo:
         )
         with self._writer.begin() as connection:
             _change_one(connection, statement, "open run")
+            if state is not None:
+                owner = select(check_run.c.account_id).where(check_run.c.id == run_id)
+                connection.execute(
+                    update(account)
+                    .where(account.c.id == owner.scalar_subquery())
+                    .values(state=state)
+                )
 
     def interrupt_open_runs(self, now: datetime) -> int:
         """Close runs left open by a stopped process and return how many there were."""

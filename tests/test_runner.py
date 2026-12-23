@@ -1,0 +1,631 @@
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import Engine
+
+from bill_collector.connectors.base import (
+    Challenge,
+    Connector,
+    ConnectorError,
+    Context,
+    Credentials,
+    ErrorCategory,
+    Manifest,
+    Reply,
+    Session,
+    SessionExpired,
+    Snapshot,
+)
+from bill_collector.connectors.registry import Registry
+from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
+from bill_collector.domain.bills import LocationFacts
+from bill_collector.runner import AccountPausedError, Runner
+from bill_collector.storage.repo import (
+    Account,
+    AccountState,
+    CheckRun,
+    NotFoundError,
+    Repo,
+    RunOutcome,
+    open_database,
+)
+from bill_collector.vault import Vault
+
+NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+HIDDEN = "not-a-real-password"
+STORED = {"token": "stored"}
+EMPTY = Snapshot(locations=(), complete=True)
+HOME = Snapshot(locations=(LocationFacts("home", "Home", ()),), complete=True)
+
+
+def clock() -> datetime:
+    return NOW
+
+
+type Step[T] = Callable[[Context, Session], Awaitable[T]]
+
+
+def returns[T](value: T) -> Step[T]:
+    async def step(ctx: Context, session: Session) -> T:
+        return value
+
+    return step
+
+
+def raises(error: BaseException) -> Step[Snapshot]:
+    async def step(ctx: Context, session: Session) -> Snapshot:
+        raise error
+
+    return step
+
+
+def down() -> ConnectorError:
+    return ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
+
+
+class Scripted:
+    """Does what each test tells it to, one step per call, and remembers the calls."""
+
+    def __init__(self, *, interactive: bool = False) -> None:
+        self.manifest = Manifest(
+            id="scripted",
+            name="Scripted",
+            hosts=frozenset({"scripted.invalid"}),
+            fields=(),
+            interactive_login=interactive,
+        )
+        self.calls: list[str] = []
+        self.sessions: list[Session] = []
+        self.clients: list[httpx.AsyncClient] = []
+        self.logins: list[Step[Session | Challenge]] = [returns({"token": "from-login"})]
+        self.refreshes: list[Step[Session]] = [returns({"token": "from-refresh"})]
+        self.fetches: list[Step[Snapshot]] = [returns(HOME)]
+
+    async def _run[T](self, name: str, steps: list[Step[T]], ctx: Context, session: Session) -> T:
+        self.calls.append(name)
+        self.sessions.append(session)
+        self.clients.append(ctx.http)
+        assert not ctx.http.is_closed
+        step = steps.pop(0) if len(steps) > 1 else steps[0]
+        return await step(ctx, session)
+
+    async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
+        return await self._run("login", self.logins, ctx, {})
+
+    async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session:
+        raise AssertionError("the runner never answers")
+
+    async def refresh(self, ctx: Context, session: Session) -> Session:
+        return await self._run("refresh", self.refreshes, ctx, session)
+
+    async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        return await self._run("fetch", self.fetches, ctx, session)
+
+
+class Connectors(Registry):
+    def __init__(self, *connectors: Connector) -> None:
+        super().__init__(enable_simulated=False)
+        self._connectors = {connector.manifest.id: connector for connector in connectors}
+
+
+class World:
+    def __init__(self, engine: Engine) -> None:
+        self.repo = Repo(engine)
+        self.vault = Vault(self.repo, bytes(range(32)), clock)
+        self.simulated = SimulatedConnector()
+        self.sms = SimulatedSmsConnector()
+        self.scripted = Scripted()
+        self.household = self.repo.add_household("Home").id
+
+    def runner(self, limit: timedelta = timedelta(minutes=5)) -> Runner:
+        registry = Connectors(self.simulated, self.sms, self.scripted)
+        return Runner(self.repo, self.vault, registry, clock, limit=limit)
+
+    def account(
+        self,
+        connector: str = "scripted",
+        *,
+        session: Session | None = None,
+        scenario: str | None = "normal",
+    ) -> str:
+        account_id = self.repo.add_account(self.household, connector, "Account", {}).id
+        if scenario is not None:
+            self.credentials(account_id, scenario)
+        if session is not None:
+            self.vault.store(account_id, "session", session)
+        return account_id
+
+    def credentials(self, account_id: str, scenario: str) -> None:
+        value = {"username": "demo", "password": HIDDEN, "scenario": scenario}
+        self.vault.store(account_id, "credentials", value)
+
+    def get(self, account_id: str) -> Account:
+        return next(item for item in self.repo.list_accounts() if item.id == account_id)
+
+    def state(self, account_id: str) -> AccountState:
+        return self.get(account_id).state
+
+    def session(self, account_id: str) -> Session | None:
+        return self.vault.load(account_id, "session")
+
+    def only_run(self, account_id: str) -> CheckRun:
+        (run,) = self.repo.list_runs(account_id, 10)
+        return run
+
+    def check(self, account_id: str) -> RunOutcome:
+        return asyncio.run(self.runner().check(account_id))
+
+    def keep_alive(self, account_id: str) -> None:
+        asyncio.run(self.runner().keep_alive(account_id))
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    engine = open_database(tmp_path / "data")
+    yield World(engine)
+    engine.dispose()
+
+
+def assert_failed(
+    world: World, account_id: str, category: ErrorCategory | None, state: AccountState
+) -> None:
+    run = world.only_run(account_id)
+    assert (run.outcome, run.category, run.finished_at) == (RunOutcome.FAILED, category, NOW)
+    assert world.state(account_id) is state
+
+
+# Success and data
+
+
+def test_a_normal_check_stores_the_bills(world: World) -> None:
+    account_id = world.account("simulated")
+    assert world.check(account_id) is RunOutcome.OK
+    assert len(world.repo.list_bills(account_id)) == 4
+    assert world.state(account_id) is AccountState.OK
+    run = world.only_run(account_id)
+    assert (run.outcome, run.category, run.bills) == (RunOutcome.OK, None, 4)
+    assert world.session(account_id) is not None
+    assert world.simulated.provider.logins == 1
+
+
+def test_a_stored_session_is_used_without_signing_in(world: World) -> None:
+    account_id = world.account("simulated", session={"token": "sim.normal.1"})
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.simulated.provider.logins == 0
+
+
+def test_down_keeps_the_old_bills(world: World) -> None:
+    account_id = world.account("simulated")
+    world.check(account_id)
+    before = world.repo.list_bills(account_id)
+    world.vault.store(account_id, "session", {"token": "sim.down.1"})
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.repo.list_bills(account_id) == before
+    assert world.state(account_id) is AccountState.FAILING
+    assert world.repo.list_runs(account_id, 1)[0].category == ErrorCategory.PROVIDER_UNAVAILABLE
+
+
+def test_partial_stores_what_was_returned(world: World) -> None:
+    account_id = world.account("simulated", scenario="partial")
+    assert world.check(account_id) is RunOutcome.PARTIAL
+    assert len(world.repo.list_bills(account_id)) == 4
+    assert world.state(account_id) is AccountState.FAILING
+    run = world.only_run(account_id)
+    assert (run.outcome, run.category, run.bills) == (RunOutcome.PARTIAL, None, 4)
+
+
+def test_no_locations_where_there_were_some_is_partial(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [returns(HOME), returns(EMPTY)]
+    world.check(account_id)
+    before = world.repo.list_locations(account_id)
+    assert world.check(account_id) is RunOutcome.PARTIAL
+    assert world.repo.list_locations(account_id) == before
+    assert world.state(account_id) is AccountState.FAILING
+
+
+def test_no_locations_on_a_new_account_is_fine(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [returns(EMPTY)]
+    assert world.check(account_id) is RunOutcome.OK
+
+
+def test_duplicate_ids_store_nothing(world: World) -> None:
+    account_id = world.account(session=STORED)
+    twice = replace(HOME, locations=HOME.locations * 2)
+    world.scripted.fetches = [returns(twice)]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.FORMAT_CHANGED, AccountState.FAILING)
+    assert world.repo.list_locations(account_id) == []
+
+
+# Signing in
+
+
+def test_a_wrong_password_is_tried_once_and_pauses(world: World) -> None:
+    account_id = world.account("simulated", scenario="wrong_password")
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(
+        world, account_id, ErrorCategory.INVALID_CREDENTIALS, AccountState.INVALID_CREDENTIALS
+    )
+    assert world.simulated.provider.logins == 1
+
+
+@pytest.mark.parametrize("state", [AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIRED])
+def test_a_paused_account_is_not_checked(world: World, state: AccountState) -> None:
+    account_id = world.account(session=STORED)
+    world.repo.set_state(account_id, state)
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+    assert world.repo.list_runs(account_id, 10) == []
+    assert world.scripted.calls == []
+    assert world.state(account_id) is state
+
+
+def test_a_waiting_check_sees_that_the_first_one_paused_the_account(world: World) -> None:
+    account_id = world.account("simulated", scenario="wrong_password")
+
+    async def both() -> tuple[RunOutcome | BaseException, RunOutcome | BaseException]:
+        runner = world.runner()
+        return await asyncio.gather(
+            runner.check(account_id), runner.check(account_id), return_exceptions=True
+        )
+
+    first, second = asyncio.run(both())
+    assert first is RunOutcome.FAILED
+    assert isinstance(second, AccountPausedError)
+    assert world.simulated.provider.logins == 1
+
+
+def test_an_unknown_account_is_an_error(world: World) -> None:
+    with pytest.raises(NotFoundError):
+        world.check("nothing")
+
+
+def test_an_expired_session_on_an_interactive_connector_needs_the_owner(world: World) -> None:
+    account_id = world.account("simulated_sms", session={"token": "sim.expired.1"})
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.ACTION_REQUIRED, AccountState.ACTION_REQUIRED)
+    assert world.sms.provider.logins == 0
+    assert world.sms.provider.refreshes == 1
+
+
+@pytest.mark.parametrize("connector", ["simulated", "simulated_sms"])
+def test_nothing_stored_means_no_request(world: World, connector: str) -> None:
+    account_id = world.account(connector, scenario=None)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.ACTION_REQUIRED, AccountState.ACTION_REQUIRED)
+    for provider in (world.simulated.provider, world.sms.provider):
+        assert (provider.logins, provider.refreshes, provider.fetches) == (0, 0, 0)
+
+
+def test_a_challenge_needs_the_owner(world: World) -> None:
+    account_id = world.account()
+    world.scripted.logins = [returns(Challenge("code", "prompt"))]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.ACTION_REQUIRED, AccountState.ACTION_REQUIRED)
+    assert world.scripted.calls == ["login"]
+
+
+def test_the_login_session_is_saved_before_fetching(world: World) -> None:
+    account_id = world.account()
+    world.scripted.fetches = [raises(down())]
+    world.check(account_id)
+    assert world.session(account_id) == {"token": "from-login"}
+
+
+def test_an_expired_session_is_refreshed_and_saved_before_fetching(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [raises(SessionExpired()), raises(down())]
+    world.check(account_id)
+    assert world.scripted.calls == ["fetch", "refresh", "fetch"]
+    assert world.session(account_id) == {"token": "from-refresh"}
+
+
+def test_refresh_gets_the_token_that_fetch_saved_before_failing(world: World) -> None:
+    account_id = world.account(session=STORED)
+
+    async def rotate_then_expire(ctx: Context, session: Session) -> Snapshot:
+        ctx.save_session({"token": "rotated"})
+        raise SessionExpired
+
+    world.scripted.fetches = [rotate_then_expire, returns(HOME)]
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.sessions[1] == {"token": "rotated"}
+
+
+@pytest.mark.parametrize("refresh_fails", [True, False])
+def test_login_follows_when_refreshing_does_not_help(world: World, refresh_fails: bool) -> None:
+    account_id = world.account(session=STORED)
+    expired: Step[Snapshot] = raises(SessionExpired())
+    if refresh_fails:
+
+        async def refuse(ctx: Context, session: Session) -> Session:
+            raise SessionExpired
+
+        world.scripted.refreshes = [refuse]
+        world.scripted.fetches = [expired, returns(HOME)]
+        expected = ["fetch", "refresh", "login", "fetch"]
+    else:
+        world.scripted.fetches = [expired, expired, returns(HOME)]
+        expected = ["fetch", "refresh", "fetch", "login", "fetch"]
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.calls == expected
+
+
+@pytest.mark.parametrize("stored", [STORED, None])
+def test_one_login_and_one_refresh_at_most(world: World, stored: Session | None) -> None:
+    account_id = world.account(session=stored)
+    world.scripted.fetches = [raises(SessionExpired())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.scripted.calls.count("login") == 1
+    assert world.scripted.calls.count("refresh") == 1
+    assert_failed(world, account_id, ErrorCategory.FORMAT_CHANGED, AccountState.FAILING)
+
+
+def test_a_failing_refresh_does_not_lead_to_login(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [raises(SessionExpired())]
+
+    async def unavailable(ctx: Context, session: Session) -> Session:
+        raise down()
+
+    world.scripted.refreshes = [unavailable]
+    world.check(account_id)
+    assert world.scripted.calls == ["fetch", "refresh"]
+    assert_failed(world, account_id, ErrorCategory.PROVIDER_UNAVAILABLE, AccountState.FAILING)
+
+
+def test_a_session_saved_during_refresh_survives_a_crash(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [raises(SessionExpired())]
+
+    async def save_then_crash(ctx: Context, session: Session) -> Session:
+        ctx.save_session({"token": "rotated"})
+        raise RuntimeError("crash")
+
+    world.scripted.refreshes = [save_then_crash]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.session(account_id) == {"token": "rotated"}
+
+
+# Failures
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("secret words"), KeyError("secret words"), ValueError("secret words")]
+)
+def test_an_unexpected_error_is_recorded_and_contained(
+    world: World, error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [raises(error)]
+
+    async def run() -> None:
+        runner = world.runner()
+        assert await runner.check(account_id) is RunOutcome.FAILED
+        assert not runner.lock(account_id).locked()
+
+    asyncio.run(run())
+    assert_failed(world, account_id, ErrorCategory.FORMAT_CHANGED, AccountState.FAILING)
+    assert world.scripted.clients[-1].is_closed
+
+
+def test_an_unknown_connector_waits_for_the_owner(world: World) -> None:
+    account_id = world.account("switched-off")
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.ACTION_REQUIRED, AccountState.ACTION_REQUIRED)
+
+
+def test_a_vault_error_is_not_blamed_on_the_provider(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    account_id = world.account()
+    world.repo.put_secret(account_id, "session", b"damaged", NOW)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, None, AccountState.FAILING)
+    assert world.scripted.calls == []
+    assert "check_vault_error" in caplog.text
+
+
+def test_a_check_that_takes_too_long_is_given_up(world: World) -> None:
+    account_id = world.account(session=STORED)
+
+    async def hang(ctx: Context, session: Session) -> Snapshot:
+        ctx.save_session({"token": "rotated"})
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    world.scripted.fetches = [hang]
+    runner = world.runner(limit=timedelta(milliseconds=50))
+    assert asyncio.run(runner.check(account_id)) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.PROVIDER_UNAVAILABLE, AccountState.FAILING)
+    assert world.session(account_id) == {"token": "rotated"}
+    assert world.scripted.clients[-1].is_closed
+
+
+def test_cancelling_records_an_interruption(world: World) -> None:
+    account_id = world.account(session=STORED)
+
+    async def run() -> None:
+        started = asyncio.Event()
+
+        async def hang(ctx: Context, session: Session) -> Snapshot:
+            ctx.save_session({"token": "rotated"})
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        world.scripted.fetches = [hang]
+        runner = world.runner()
+        task = asyncio.create_task(runner.check(account_id))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not runner.lock(account_id).locked()
+
+    asyncio.run(run())
+    run_record = world.only_run(account_id)
+    assert (run_record.outcome, run_record.finished_at) == (RunOutcome.INTERRUPTED, NOW)
+    assert world.state(account_id) is AccountState.NEW
+    assert world.session(account_id) == {"token": "rotated"}
+
+
+def test_a_verdict_survives_cancellation_while_the_client_closes(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Forgetting a rejected password would mean trying it again, towards a lockout.
+    account_id = world.account("simulated", scenario="wrong_password")
+
+    async def cancelled(client: httpx.AsyncClient, *error: object) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(httpx.AsyncClient, "__aexit__", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        world.check(account_id)
+    assert world.state(account_id) is AccountState.INVALID_CREDENTIALS
+
+
+def test_an_account_deleted_during_its_check(world: World) -> None:
+    account_id = world.account(session=STORED)
+
+    async def delete(ctx: Context, session: Session) -> Snapshot:
+        world.repo.delete_account(account_id)
+        return HOME
+
+    world.scripted.fetches = [delete]
+    assert world.check(account_id) is RunOutcome.FAILED
+
+
+# Locking and recovery
+
+
+def test_two_checks_of_one_account_take_turns(world: World) -> None:
+    account_id = world.account(session=STORED)
+    events: list[str] = []
+
+    async def slow(ctx: Context, session: Session) -> Snapshot:
+        events.append("start")
+        await asyncio.sleep(0.01)
+        events.append("end")
+        return HOME
+
+    world.scripted.fetches = [slow]
+
+    async def both() -> None:
+        runner = world.runner()
+        await asyncio.gather(runner.check(account_id), runner.check(account_id))
+
+    asyncio.run(both())
+    assert events == ["start", "end", "start", "end"]
+
+
+def test_recover_closes_a_leftover_run(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.repo.start_run(account_id, NOW)
+    assert world.runner().recover() == 1
+    assert world.only_run(account_id).outcome is RunOutcome.INTERRUPTED
+    assert world.check(account_id) is RunOutcome.OK
+
+
+def test_one_line_is_logged_per_check(world: World, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="bill_collector")
+    account_id = world.account("simulated")
+    world.check(account_id)
+    (line,) = [r.getMessage() for r in caplog.records if r.name.startswith("bill_collector")]
+    assert line.startswith("check ")
+    assert f"account={world.get(account_id).short_id}" in line
+    assert "connector=simulated outcome=ok" in line
+    assert "bills=4" in line
+    assert HIDDEN not in caplog.text
+
+
+# The guided sign-in
+
+
+def test_operation_gives_a_ready_context_under_the_lock(world: World) -> None:
+    account_id = world.account()
+    world.repo.set_state(account_id, AccountState.ACTION_REQUIRED)
+
+    async def run() -> httpx.AsyncClient:
+        runner = world.runner()
+        async with runner.operation(account_id) as (connector, ctx):
+            assert connector is world.scripted
+            assert runner.lock(account_id).locked()
+            assert ctx.now() == NOW
+            ctx.save_session({"token": "signed-in"})
+            assert world.session(account_id) == {"token": "signed-in"}
+        assert not runner.lock(account_id).locked()
+        return ctx.http
+
+    assert asyncio.run(run()).is_closed
+
+
+# Keep-alive
+
+
+def test_keep_alive_only_refreshes(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.keep_alive(account_id)
+    assert world.scripted.calls == ["refresh"]
+    assert world.session(account_id) == {"token": "from-refresh"}
+    assert world.repo.list_runs(account_id, 10) == []
+    assert world.scripted.clients[-1].is_closed
+
+
+@pytest.mark.parametrize(
+    ("interactive", "state"),
+    [(True, AccountState.ACTION_REQUIRED), (False, AccountState.NEW)],
+)
+def test_keep_alive_with_an_expired_session(
+    world: World, interactive: bool, state: AccountState
+) -> None:
+    world.scripted = Scripted(interactive=interactive)
+    account_id = world.account(session=STORED)
+
+    async def expired(ctx: Context, session: Session) -> Session:
+        raise SessionExpired
+
+    world.scripted.refreshes = [expired]
+    world.keep_alive(account_id)
+    assert world.state(account_id) is state
+    assert world.scripted.calls == ["refresh"]
+
+
+@pytest.mark.parametrize("error", [down(), RuntimeError("secret words")])
+def test_keep_alive_failures_change_nothing(
+    world: World, error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    account_id = world.account(session=STORED)
+
+    async def fail(ctx: Context, session: Session) -> Session:
+        raise error
+
+    world.scripted.refreshes = [fail]
+    world.keep_alive(account_id)
+    assert world.state(account_id) is AccountState.NEW
+    assert world.session(account_id) == STORED
+    assert "keep_alive_failed" in caplog.text
+
+
+@pytest.mark.parametrize("state", [AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIRED])
+def test_keep_alive_leaves_a_paused_account_alone(world: World, state: AccountState) -> None:
+    account_id = world.account(session=STORED)
+    world.repo.set_state(account_id, state)
+    world.keep_alive(account_id)
+    assert world.scripted.calls == []
+
+
+def test_keep_alive_without_a_session_does_nothing(world: World) -> None:
+    account_id = world.account()
+    world.keep_alive(account_id)
+    assert world.scripted.calls == []

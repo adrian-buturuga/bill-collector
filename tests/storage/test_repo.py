@@ -365,6 +365,17 @@ def test_run_lifecycle(repo: Repo, account: Account) -> None:
     assert (run.outcome, run.category, run.bills) == (RunOutcome.PARTIAL, "rate_limited", 3)
 
 
+def test_finishing_a_run_can_set_the_state_of_its_account(repo: Repo, account: Account) -> None:
+    other = repo.add_account(account.household_id, "c", "Other", {})
+    run_id = repo.start_run(account.id, NOW)
+    repo.finish_run(run_id, RunOutcome.OK, None, 0, NOW, state=AccountState.OK)
+    states = {item.id: item.state for item in repo.list_accounts()}
+    assert states == {account.id: AccountState.OK, other.id: AccountState.NEW}
+    with pytest.raises(NotFoundError):
+        repo.finish_run(run_id, RunOutcome.FAILED, None, 0, NOW, state=AccountState.FAILING)
+    assert {item.id: item.state for item in repo.list_accounts()} == states
+
+
 def test_interrupt_closes_only_open_runs(repo: Repo, account: Account) -> None:
     done = repo.start_run(account.id, NOW)
     repo.finish_run(done, RunOutcome.OK, None, 1, NOW)
