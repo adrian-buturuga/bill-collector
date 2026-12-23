@@ -5,3 +5,4 @@ exclude_docs: |
   superpowers/
 nav:
   - Home: index.md
+  - Provider discovery: discovery/README.md
