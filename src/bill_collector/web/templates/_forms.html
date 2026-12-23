@@ -1,0 +1,23 @@
+{# A labelled input. The error and hint are announced together with the field. #}
+{% macro field(name, label, error=none, hint=none, type="text", autocomplete="off", autofocus=false) %}
+<div class="field">
+  <label for="{{ name }}">{{ label }}</label>
+  {% if hint %}
+  <p class="hint" id="{{ name }}-hint">{{ hint }}</p>
+  {% endif %}
+  {% if error %}
+  <p class="error" id="{{ name }}-error">{{ error }}</p>
+  {% endif %}
+  <input id="{{ name }}" name="{{ name }}" type="{{ type }}" autocomplete="{{ autocomplete }}" required
+    {%- if error or hint %} aria-describedby="{{ name ~ '-error' if error }}{{ ' ' if error and hint }}{{ name ~ '-hint' if hint }}"{% endif %}
+    {%- if error %} aria-invalid="true"{% endif %}
+    {%- if autofocus %} autofocus{% endif %}>
+</div>
+{% endmacro %}
+
+{# An error about the form as a whole. #}
+{% macro form_error(text) %}
+{% if text %}
+<p class="error" role="alert">{{ text }}</p>
+{% endif %}
+{% endmacro %}

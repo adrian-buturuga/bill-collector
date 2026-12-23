@@ -34,6 +34,7 @@ from sqlalchemy import (
     delete,
     func,
     literal_column,
+    or_,
     select,
     update,
 )
@@ -46,12 +47,14 @@ from bill_collector.domain.money import Money
 from bill_collector.storage.engine import IMMEDIATE, sqlite_engine
 from bill_collector.storage.tables import (
     account,
+    admin,
     bill,
     check_run,
     household,
     location,
     require_aware,
     secret,
+    web_session,
 )
 from bill_collector.storage.tables import meta as meta_table
 
@@ -191,6 +194,16 @@ class SecretRecord:
     kind: SecretKind
     sealed: bytes = field(repr=False)
     updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class WebSession:
+    """A signed-in browser. Its token is only known to the browser; this holds the hash."""
+
+    token_hash: str = field(repr=False)
+    csrf_token: str = field(repr=False)
+    created_at: datetime
+    last_seen_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,6 +729,91 @@ class Repo:
             connection.execute(delete(meta_table).where(meta_table.c.key == VAULT_MARKER))
             _upsert_meta(connection, DATABASE_ID, _new_database_id())
             connection.execute(update(account).values(state=AccountState.ACTION_REQUIRED))
+
+    # Administrator and web sessions
+
+    def has_admin(self) -> bool:
+        """Whether the administrator has been set up."""
+        return self.admin_password_hash() is not None
+
+    def admin_password_hash(self) -> str | None:
+        """The hash of the administrator's password, if there is an administrator."""
+        password_hash: str | None = self._scalar(select(admin.c.password_hash))
+        return password_hash
+
+    def create_admin(self, password_hash: str, now: datetime) -> bool:
+        """Create the administrator; ``False``, changing nothing, if there is one already."""
+        require_aware(now)
+        statement = (
+            insert(admin)
+            .values(id=1, password_hash=password_hash, created_at=now)
+            .on_conflict_do_nothing()
+        )
+        with self._writer.begin() as connection:
+            return connection.execute(statement).rowcount == 1
+
+    def change_admin_password(self, password_hash: str) -> None:
+        """Replace the password and end every session."""
+        with self._writer.begin() as connection:
+            _change_one(connection, update(admin).values(password_hash=password_hash), "admin")
+            connection.execute(delete(web_session))
+
+    def delete_admin(self) -> None:
+        """Remove the administrator and end every session, so that setup starts again."""
+        with self._writer.begin() as connection:
+            connection.execute(delete(admin))
+            connection.execute(delete(web_session))
+
+    def add_session(self, session: WebSession, password_hash: str) -> bool:
+        """Store a session opened with this password.
+
+        ``False``, storing nothing, if the password was changed since it was checked.
+        """
+        require_aware(session.created_at)
+        require_aware(session.last_seen_at)
+        with self._writer.begin() as connection:
+            current = connection.execute(select(admin.c.password_hash)).scalar_one_or_none()
+            if current != password_hash:
+                return False
+            connection.execute(
+                insert(web_session).values(
+                    token_hash=session.token_hash,
+                    csrf_token=session.csrf_token,
+                    created_at=session.created_at,
+                    last_seen_at=session.last_seen_at,
+                )
+            )
+        return True
+
+    def get_session(self, token_hash: str) -> WebSession | None:
+        """The session with this token hash, expired or not."""
+        rows = self._rows(select(web_session).where(web_session.c.token_hash == token_hash))
+        return WebSession(**rows[0]) if rows else None
+
+    def touch_session(self, token_hash: str, now: datetime) -> None:
+        """Record that a session was used; nothing happens if it has ended meanwhile."""
+        require_aware(now)
+        with self._writer.begin() as connection:
+            connection.execute(
+                update(web_session)
+                .where(web_session.c.token_hash == token_hash)
+                .values(last_seen_at=now)
+            )
+
+    def delete_session(self, token_hash: str) -> None:
+        """End one session."""
+        with self._writer.begin() as connection:
+            connection.execute(delete(web_session).where(web_session.c.token_hash == token_hash))
+
+    def delete_old_sessions(self, created_until: datetime, seen_until: datetime) -> None:
+        """Delete sessions created, or last used, at or before these moments."""
+        require_aware(created_until)
+        require_aware(seen_until)
+        old = or_(
+            web_session.c.created_at <= created_until, web_session.c.last_seen_at <= seen_until
+        )
+        with self._writer.begin() as connection:
+            connection.execute(delete(web_session).where(old))
 
 
 def _tighten_folder(folder: Path) -> None:

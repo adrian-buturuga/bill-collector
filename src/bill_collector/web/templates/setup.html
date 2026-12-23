@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% from "_forms.html" import field, form_error %}
+{% block title %}{{ t("setup.title") }}{% endblock %}
+{% block content %}
+<h1>{{ t("setup.title") }}</h1>
+<p>{{ t("setup.intro") }}</p>
+{{ form_error(errors.get("")) }}
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ form_token }}">
+  {{ field("setup_token", t("setup.token"), errors.get("setup_token"), t("setup.token_hint")) }}
+  {{ field("password", t("form.password"), errors.get("password"), t("form.password_hint", minimum=minimum), type="password", autocomplete="new-password") }}
+  {{ field("password_repeat", t("form.password_repeat"), errors.get("password_repeat"), type="password", autocomplete="new-password") }}
+  <button>{{ t("setup.submit") }}</button>
+</form>
+{% endblock %}

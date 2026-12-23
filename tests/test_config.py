@@ -78,3 +78,41 @@ def test_key_given_instead_of_a_path_is_not_shown(
     assert "input_value" not in shown
     # pydantic shortens long input, so look for a part of the key too.
     assert key[:8] not in shown and key[-12:] not in shown
+
+
+@pytest.mark.parametrize(
+    ("given", "origin"),
+    [
+        ("https://bills.example/", "https://bills.example"),
+        ("HTTPS://Bills.Example:443", "https://bills.example"),
+        ("http://bills.lan:80", "http://bills.lan"),
+        ("http://[::1]:8080", "http://[::1]:8080"),
+        ("https://părinți.example", "https://xn--prini-rwa77q.example"),
+    ],
+)
+def test_public_url_becomes_an_origin(given: str, origin: str) -> None:
+    assert Settings(public_url=given).public_url == origin
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "bills.lan",
+        "ftp://bills.lan",
+        "https://",
+        "https://bills.lan/app",
+        "https://bills.lan/?x",
+        "https://user:pass@bills.lan",
+        "https://bills.lan:port",
+    ],
+)
+def test_other_public_urls_are_refused(url: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(public_url=url)
+
+
+def test_trusted_proxies_are_addresses_or_networks() -> None:
+    assert Settings(trusted_proxies=["192.0.2.1", "10.0.0.0/8", "::1"]).trusted_proxies
+    for wrong in ("proxy", "*", "10.0.0.1/8"):
+        with pytest.raises(ValidationError):
+            Settings(trusted_proxies=[wrong])

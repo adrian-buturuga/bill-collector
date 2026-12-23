@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% from "_forms.html" import field, form_error %}
+{% block title %}{{ t("signin.title") }}{% endblock %}
+{% block content %}
+<h1>{{ t("signin.title") }}</h1>
+{{ form_error(errors.get("")) }}
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ form_token }}">
+  {{ field("password", t("form.password"), errors.get("password"), type="password", autocomplete="current-password", autofocus=true) }}
+  <button>{{ t("signin.submit") }}</button>
+</form>
+{% endblock %}

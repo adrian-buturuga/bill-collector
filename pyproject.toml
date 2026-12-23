@@ -13,13 +13,18 @@ authors = [{ name = "Bill Collector contributors" }]
 requires-python = ">=3.13"
 dependencies = [
     "alembic>=1.14",
+    "argon2-cffi>=23.1",
     "cryptography>=44",
+    "fastapi>=0.168",
     "httpx>=0.28",
+    "jinja2>=3.1",
     "keyring>=25",
     "platformdirs>=4",
     "pydantic-settings>=2",
+    "python-multipart>=0.0.20",
     "sqlalchemy>=2.0.30",
     "tzdata>=2024.1",
+    "uvicorn>=0.34",
 ]
 
 [dependency-groups]

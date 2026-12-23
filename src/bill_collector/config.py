@@ -1,11 +1,13 @@
 """Application settings, read from ``BILL_COLLECTOR_*`` environment variables."""
 
 from datetime import time
+from ipaddress import ip_network
 from pathlib import Path
 from typing import Self
+from urllib.parse import urlsplit
 
 from platformdirs import user_data_path
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,6 +33,29 @@ class Settings(BaseSettings):
     window_start: time = time(6)
     window_end: time = time(9)
     enable_simulated: bool = False
+
+    @field_validator("public_url")
+    @classmethod
+    def _public_url_is_an_origin(cls, value: str) -> str:
+        """Bring the address to the form in which browsers send it as ``Origin``."""
+        url = urlsplit(value)
+        if url.scheme not in ("http", "https") or not url.hostname:
+            raise ValueError("public_url must start with http:// or https:// and name a host")
+        if url.path not in ("", "/") or url.query or url.fragment or "@" in url.netloc:
+            raise ValueError("public_url must have no path, query or sign-in details")
+        host = url.hostname.encode("idna").decode()
+        if ":" in host:
+            host = f"[{host}]"
+        default_port = 443 if url.scheme == "https" else 80
+        port = "" if url.port in (None, default_port) else f":{url.port}"
+        return f"{url.scheme}://{host}{port}"
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _proxies_are_addresses(cls, value: list[str]) -> list[str]:
+        for item in value:
+            ip_network(item)
+        return value
 
     @model_validator(mode="after")
     def _key_file_is_kept_apart(self) -> Self:

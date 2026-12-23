@@ -28,6 +28,7 @@ from bill_collector.storage.repo import (
     NotFoundError,
     Repo,
     RunOutcome,
+    WebSession,
     open_database,
 )
 from bill_collector.storage.tables import metadata
@@ -692,3 +693,66 @@ def test_folder_of_another_user_is_left_alone(
     records = [r for r in caplog.records if r.name.startswith("bill_collector")]
     assert [r.levelno for r in records] == ([logging.WARNING] if warned else [])
     assert str(tmp_path) not in caplog.text and tmp_path.name not in caplog.text
+
+
+# Administrator and web sessions
+
+
+def web_session(name: str = "one", at: datetime = NOW, seen: datetime | None = None) -> WebSession:
+    return WebSession(name, "csrf", at, seen or at)
+
+
+def test_there_is_one_administrator(repo: Repo) -> None:
+    assert not repo.has_admin() and repo.admin_password_hash() is None
+    assert repo.create_admin("hash", NOW)
+    assert not repo.create_admin("other", NOW)
+    assert repo.has_admin() and repo.admin_password_hash() == "hash"
+
+
+def test_simultaneous_administrators_leave_one(repo: Repo) -> None:
+    hashes = [f"hash-{n}" for n in range(8)]
+    with ThreadPoolExecutor(8) as pool:
+        created = list(pool.map(lambda value: repo.create_admin(value, NOW), hashes))
+    assert created.count(True) == 1
+    assert repo.admin_password_hash() == hashes[created.index(True)]
+
+
+def test_a_session_is_stored_touched_and_deleted(repo: Repo) -> None:
+    repo.create_admin("hash", NOW)
+    assert repo.add_session(web_session(), "hash")
+    assert repo.get_session("one") == web_session()
+    repo.touch_session("one", LATER)
+    assert repo.get_session("one") == web_session(seen=LATER)
+    repo.delete_session("one")
+    assert repo.get_session("one") is None
+
+
+def test_no_session_for_a_password_that_was_replaced(repo: Repo) -> None:
+    assert not repo.add_session(web_session(), "hash")
+    repo.create_admin("hash", NOW)
+    repo.change_admin_password("new")
+    assert not repo.add_session(web_session(), "hash")
+    assert repo.get_session("one") is None
+
+
+def test_changing_or_removing_the_administrator_ends_all_sessions(repo: Repo) -> None:
+    with pytest.raises(NotFoundError):
+        repo.change_admin_password("new")
+    repo.create_admin("hash", NOW)
+    repo.add_session(web_session(), "hash")
+    repo.change_admin_password("new")
+    assert repo.admin_password_hash() == "new" and repo.get_session("one") is None
+    repo.add_session(web_session(), "new")
+    repo.delete_admin()
+    assert not repo.has_admin() and repo.get_session("one") is None
+
+
+def test_old_sessions_are_deleted(repo: Repo) -> None:
+    repo.create_admin("hash", NOW)
+    hour = timedelta(hours=1)
+    repo.add_session(web_session("created long ago", NOW - hour, NOW + hour), "hash")
+    repo.add_session(web_session("unused", NOW, NOW), "hash")
+    repo.add_session(web_session("current", NOW, NOW + hour), "hash")
+    repo.delete_old_sessions(NOW - hour, NOW)
+    left = [name for name in ("created long ago", "unused", "current") if repo.get_session(name)]
+    assert left == ["current"]

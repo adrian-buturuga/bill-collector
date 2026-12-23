@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="{{ t.language }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {# The no-referrer header would make browsers send "Origin: null" with our own forms. This
+     lets pages tell this site, and no other, where a form was. #}
+  <meta name="referrer" content="same-origin">
+  <title>{% block title %}{% endblock %} - Bill Collector</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Bill Collector</a>
+    {% if csrf_token %}
+    <form method="post" action="/signout">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="quiet">{{ t("base.sign_out") }}</button>
+    </form>
+    {% endif %}
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+  {% block footer %}
+  <footer>
+    <nav aria-label="{{ t('base.language') }}">
+      {% for code, name, link in languages %}
+      {% if code == t.language %}
+      <span lang="{{ code }}" aria-current="true">{{ name }}</span>
+      {% else %}
+      <a lang="{{ code }}" hreflang="{{ code }}" href="{{ link }}">{{ name }}</a>
+      {% endif %}
+      {% endfor %}
+    </nav>
+  </footer>
+  {% endblock %}
+</body>
+</html>
