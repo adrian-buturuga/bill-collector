@@ -1,0 +1,43 @@
+"""Application settings, read from ``BILL_COLLECTOR_*`` environment variables."""
+
+from datetime import time
+from pathlib import Path
+from typing import Self
+
+from platformdirs import user_data_path
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_data_dir() -> Path:
+    return user_data_path("bill-collector", appauthor=False)
+
+
+class Settings(BaseSettings):
+    """Settings of one installation; the defaults only listen locally."""
+
+    model_config = SettingsConfigDict(env_prefix="BILL_COLLECTOR_")
+
+    data_dir: Path = Field(default_factory=_default_data_dir)
+    key_file: Path | None = None
+    host: str = "127.0.0.1"
+    port: int = 8080
+    public_url: str = "http://localhost:8080"
+    allowed_hosts: list[str] = ["localhost", "127.0.0.1"]
+    trusted_proxies: list[str] = []
+    window_start: time = time(6)
+    window_end: time = time(9)
+    enable_simulated: bool = False
+
+    @model_validator(mode="after")
+    def _key_file_is_kept_apart(self) -> Self:
+        # A copy of the data folder must not carry the key that decrypts it.
+        if self.key_file and self.key_file.resolve().is_relative_to(self.data_dir.resolve()):
+            raise ValueError("key_file must be outside the data directory")
+        return self
+
+    @model_validator(mode="after")
+    def _window_is_ordered(self) -> Self:
+        if self.window_start >= self.window_end:
+            raise ValueError("window_start must be before window_end")
+        return self

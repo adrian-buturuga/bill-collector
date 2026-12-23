@@ -1,0 +1,57 @@
+import os
+from datetime import time
+from pathlib import Path
+
+import pytest
+from platformdirs import user_data_path
+from pydantic import ValidationError
+
+from bill_collector.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.upper().startswith("BILL_COLLECTOR_"):
+            monkeypatch.delenv(name)
+
+
+def test_defaults_are_local_only() -> None:
+    s = Settings(_env_file=None)
+    assert s.host == "127.0.0.1" and s.enable_simulated is False
+
+
+def test_remaining_defaults() -> None:
+    s = Settings()
+    assert s.data_dir == user_data_path("bill-collector", appauthor=False)
+    assert s.key_file is None
+    assert s.port == 8080
+    assert s.public_url == "http://localhost:8080"
+    assert s.allowed_hosts == ["localhost", "127.0.0.1"]
+    assert s.trusted_proxies == []
+    assert (s.window_start, s.window_end) == (time(6), time(9))
+
+
+def test_values_come_from_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_PORT", "9000")
+    monkeypatch.setenv("BILL_COLLECTOR_ALLOWED_HOSTS", '["bills.lan"]')
+    s = Settings()
+    assert s.port == 9000 and s.allowed_hosts == ["bills.lan"]
+
+
+@pytest.mark.parametrize("relative", ["key", "nested/key", "../data/key", "."])
+def test_key_file_inside_data_dir_is_rejected(tmp_path: Path, relative: str) -> None:
+    data_dir = tmp_path / "data"
+    with pytest.raises(ValidationError, match="outside the data directory"):
+        Settings(data_dir=data_dir, key_file=data_dir / relative)
+
+
+def test_key_file_beside_data_dir_is_accepted(tmp_path: Path) -> None:
+    s = Settings(data_dir=tmp_path / "data", key_file=tmp_path / "data.key")
+    assert s.key_file == tmp_path / "data.key"
+
+
+@pytest.mark.parametrize("end", [time(6), time(9)])
+def test_window_must_be_ordered(end: time) -> None:
+    with pytest.raises(ValidationError, match="window_start must be before window_end"):
+        Settings(window_start=time(9), window_end=end)

@@ -1,0 +1,7 @@
+site_name: Bill Collector
+strict: true
+# Internal design and planning notes are not part of the user documentation.
+exclude_docs: |
+  superpowers/
+nav:
+  - Home: index.md

@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bill-collector"
+version = "0.1.0"
+description = "Self-hosted collector for household bills from Romanian providers"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Bill Collector contributors" }]
+requires-python = ">=3.13"
+dependencies = [
+    "platformdirs>=4",
+    "pydantic-settings>=2",
+]
+
+[dependency-groups]
+dev = [
+    "bandit[toml]>=1.8",
+    "mkdocs>=1.6,<2",
+    "mypy>=1.14",
+    "nox>=2025.2",
+    "pip-audit>=2.8",
+    "pytest>=8",
+    "pytest-cov>=6",
+    "ruff>=0.9",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bill_collector"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests"]
+# Markdown code blocks are illustrations, not code to lint or reformat.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "S", "C90", "UP", "SIM", "ASYNC", "DTZ", "D1"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+# Tests need no docstrings, and pytest is built around plain asserts (S101).
+"tests/**" = ["D1", "S101"]
+"src/bill_collector/storage/migrations/**" = ["D1"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src", "tests", "noxfile.py"]
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config"]
+filterwarnings = ["error"]
+xfail_strict = true
+
+[tool.coverage.run]
+branch = true
+source = ["bill_collector"]
+
+[tool.coverage.report]
+show_missing = true
