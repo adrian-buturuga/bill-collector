@@ -334,11 +334,10 @@ class Runner:
         return session
 
     def _store(self, account_id: str, snapshot: Snapshot) -> _Result:
-        # Everything gone at once is more likely the provider's trouble than the truth.
-        vanished = not snapshot.locations and bool(self._repo.list_locations(account_id))
         self._repo.save_locations(account_id, snapshot.locations, self._clock())
         bills = sum(len(location.bills) for location in snapshot.locations)
-        if vanished or not snapshot.complete:
+        # No address at all is more likely the provider's trouble, or ours, than the truth.
+        if not snapshot.locations or not snapshot.complete:
             return _Result(RunOutcome.PARTIAL, AccountState.FAILING, bills=bills)
         return _Result(RunOutcome.OK, AccountState.OK, bills=bills)
 

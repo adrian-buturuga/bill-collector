@@ -60,6 +60,9 @@ def place(name: str, *bills: BillFacts, balance: Money | None = None) -> Locatio
     return LocationFacts(name, name, bills, balance)
 
 
+SETTLED = place("a", balance=ron(0))
+
+
 def add_account(repo: Repo, household_id: str, label: str = "Engie") -> Account:
     return repo.add_account(household_id, "simulated", label, {})
 
@@ -177,6 +180,7 @@ def test_failing_account_keeps_amounts_and_makes_only_its_household_stale(repo: 
 )
 def test_age_limits(repo: Repo, ago: timedelta, expected: Completeness) -> None:
     account = add_account(repo, repo.add_household("Home").id)
+    repo.save_locations(account.id, [SETTLED], NOW)
     run(repo, account, ago)
 
     assert only(repo).completeness is expected
@@ -184,6 +188,7 @@ def test_age_limits(repo: Repo, ago: timedelta, expected: Completeness) -> None:
 
 def test_a_new_success_replaces_one_from_a_wrong_clock(repo: Repo) -> None:
     account = add_account(repo, repo.add_household("Home").id)
+    repo.save_locations(account.id, [SETTLED], NOW)
     run(repo, account, -timedelta(days=400))
     run(repo, account)
 
@@ -193,6 +198,7 @@ def test_a_new_success_replaces_one_from_a_wrong_clock(repo: Repo) -> None:
 
 def test_partial_runs_do_not_refresh_the_age_however_many(repo: Repo) -> None:
     account = add_account(repo, repo.add_household("Home").id)
+    repo.save_locations(account.id, [SETTLED], NOW)
     run(repo, account, timedelta(hours=60))
     for hour in range(30, 0, -1):
         run(repo, account, timedelta(hours=hour), RunOutcome.PARTIAL)
@@ -341,11 +347,11 @@ def test_a_bill_missing_from_the_latest_report_is_marked_and_still_counted(repo:
 
 def test_a_partial_check_is_visible_while_the_total_is_still_fresh(repo: Repo) -> None:
     home, parents = repo.add_household("Home"), repo.add_household("Parents")
-    account = connected(repo, home.id, place("a"), place("b"))
+    account = connected(repo, home.id, SETTLED, place("b"))
     repo.assign_location(repo.list_locations()[1].id, parents.id)
     run(repo, account, outcome=RunOutcome.PARTIAL)
     repo.set_state(account.id, AccountState.FAILING)
-    connected(repo, home.id, place("c"), label="PPC")
+    connected(repo, home.id, place("c", balance=ron(0)), label="PPC")
     add_account(repo, parents.id, "Digi")
 
     overview = build_overview(repo, NOW)
@@ -473,6 +479,7 @@ def test_bill_row_says_everything_about_the_bill(repo: Repo) -> None:
             manually_paid=False,
             last_seen=NOW,
             no_longer_listed=False,
+            remaining_from=None,
             counted=ron(10),
             group=DueGroup.THIS_MONTH,
         ),

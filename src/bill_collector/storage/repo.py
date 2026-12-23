@@ -127,7 +127,8 @@ class Location:
     """A service location. ``household_id`` is ``None`` when inherited from the account.
 
     ``balance_at`` is when the provider last reported the location, with a balance or not.
-    Bills of that report have the same ``last_seen``.
+    Bills of that report have the same ``last_seen``. ``balance`` is the last one given, at
+    ``balance_given_at``, which is earlier if the latest report left it out.
     """
 
     id: str
@@ -138,11 +139,22 @@ class Location:
     label: str = field(repr=False)
     balance: Money | None
     balance_at: datetime | None
+    balance_given_at: datetime | None
+
+    @property
+    def balance_from(self) -> datetime | None:
+        """When the balance was given, if it is not part of the latest report."""
+        kept = self.balance is not None and self.balance_given_at != self.balance_at
+        return self.balance_given_at if kept else None
 
 
 @dataclass(frozen=True, slots=True)
 class Bill:
-    """A stored bill: what the provider last said about it, and what we know ourselves."""
+    """A stored bill: what the provider last said about it, and what we know ourselves.
+
+    ``remaining`` was given at ``remaining_given_at``, which is earlier than ``last_seen`` if
+    the bill was reported without it since.
+    """
 
     id: str
     location_id: str
@@ -152,11 +164,18 @@ class Bill:
     due_date: date | None
     total: Money | None
     remaining: Money | None
+    remaining_given_at: datetime | None
     explicitly_paid: bool
     provider_status: str | None
     first_seen: datetime
     last_seen: datetime
     manual_paid_at: datetime | None
+
+    @property
+    def remaining_from(self) -> datetime | None:
+        """When the remaining amount was given, if the bill was reported without it since."""
+        kept = self.remaining is not None and self.remaining_given_at != self.last_seen
+        return self.remaining_given_at if kept else None
 
     @property
     def facts(self) -> BillFacts:
@@ -323,8 +342,13 @@ def _change_one(connection: Connection, statement: Update | Delete, what: str) -
 def _upsert_location(
     connection: Connection, account_id: str, item: LocationFacts, now: datetime
 ) -> str:
-    """Store a location, leaving a chosen household alone, and return its ID."""
-    reported = {"label": item.label, "balance_at": now, **_money_columns("balance", item.balance)}
+    """Store a location, leaving a chosen household alone, and return its ID.
+
+    No balance means that the provider did not say, so the last one is kept with its time.
+    """
+    reported = {"label": item.label, "balance_at": now}
+    if item.balance is not None:
+        reported |= {**_money_columns("balance", item.balance), "balance_given_at": now}
     statement = (
         insert(location)
         .values(
@@ -342,13 +366,35 @@ def _upsert_location(
     return str(connection.execute(statement).scalar_one())
 
 
+def _kept_remaining(new: Any) -> dict[str, Any]:
+    """The remaining amount of a bill that was reported without one: the last one given.
+
+    Except that a bill known as settled is unknown again if its total is another one now.
+    """
+    settled = bill.c.remaining_minor <= 0
+    changed = and_(
+        new.total_minor.is_not(None),
+        or_(
+            new.total_minor.is_distinct_from(bill.c.total_minor),
+            new.total_currency.is_distinct_from(bill.c.total_currency),
+        ),
+    )
+    names = ("remaining_minor", "remaining_currency", "remaining_given_at")
+    return {name: case((and_(settled, changed), None), else_=bill.c[name]) for name in names}
+
+
 def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now: datetime) -> None:
-    reported: dict[str, Any] = {
+    """Store a bill. What the provider did not say this time keeps its last value."""
+    said: dict[str, Any] = {
         "number": facts.number,
         "issue_date": facts.issue_date,
         "due_date": facts.due_date,
         **_money_columns("total", facts.total),
+    }
+    reported: dict[str, Any] = {
+        **{name: value for name, value in said.items() if value is not None},
         **_money_columns("remaining", facts.remaining),
+        "remaining_given_at": None if facts.remaining is None else now,
         "explicitly_paid": facts.explicitly_paid,
         "provider_status": facts.provider_status,
         "last_seen": now,
@@ -360,15 +406,18 @@ def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now
         first_seen=now,
         **reported,
     )
-    # A manual-paid mark only holds for the remaining amount it was made against.
-    same_remaining = and_(
-        bill.c.remaining_minor.is_not_distinct_from(statement.excluded.remaining_minor),
-        bill.c.remaining_currency.is_not_distinct_from(statement.excluded.remaining_currency),
-    )
+    if facts.remaining is not None:
+        # A manual-paid mark only holds for the remaining amount it was made against.
+        same_remaining = and_(
+            bill.c.remaining_minor.is_not_distinct_from(statement.excluded.remaining_minor),
+            bill.c.remaining_currency.is_not_distinct_from(statement.excluded.remaining_currency),
+        )
+        reported["manual_paid_at"] = case((same_remaining, bill.c.manual_paid_at))
+    elif not facts.explicitly_paid:
+        reported |= _kept_remaining(statement.excluded)
     connection.execute(
         statement.on_conflict_do_update(
-            index_elements=[bill.c.location_id, bill.c.provider_bill_id],
-            set_={**reported, "manual_paid_at": case((same_remaining, bill.c.manual_paid_at))},
+            index_elements=[bill.c.location_id, bill.c.provider_bill_id], set_=reported
         )
     )
 
@@ -544,7 +593,8 @@ class Repo:
     ) -> None:
         """Store what a provider reported, all or nothing.
 
-        Locations and bills that are not reported keep their last state.
+        Locations and bills that are not reported keep their last state, and so do the
+        balance, amounts and dates that a report leaves out.
         """
         require_aware(now)
         _require_unique((item.provider_location_id for item in items), "location")

@@ -234,10 +234,11 @@ def test_no_locations_where_there_were_some_is_partial(world: World) -> None:
     assert world.state(account_id) is AccountState.FAILING
 
 
-def test_no_locations_on_a_new_account_is_fine(world: World) -> None:
+def test_no_locations_on_a_new_account_is_not_a_success(world: World) -> None:
     account_id = world.account(session=STORED)
     world.scripted.fetches = [returns(EMPTY)]
-    assert world.check(account_id) is RunOutcome.OK
+    assert world.check(account_id) is RunOutcome.PARTIAL
+    assert world.state(account_id) is AccountState.FAILING
 
 
 def test_duplicate_ids_store_nothing(world: World) -> None:

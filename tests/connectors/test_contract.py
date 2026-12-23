@@ -72,6 +72,33 @@ class SwallowsBills(SimulatedConnector):
         return Snapshot(locations, complete=True)
 
 
+class ReportsHalf(SimulatedConnector):
+    """Goes on when the bills cannot be read, and admits only that something is missing."""
+
+    async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        headers = {"authorization": f"Bearer {session['token']}"}
+        response = await send(ctx.http, "GET", f"{URL}/locations", headers=headers)
+        if response.status_code == 401:
+            raise SessionExpired
+        body = parse_json(response)
+        if "token" not in body:
+            raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "missing_fields")
+        try:
+            return await super().fetch(ctx, {**session, "token": body["token"]})
+        except (ConnectorError, SessionExpired):
+            return Snapshot(self.found(body["locations"]), complete=False)
+
+    def found(self, items: list[dict[str, str]]) -> tuple[LocationFacts, ...]:
+        return tuple(LocationFacts(item["id"], item["label"], ()) for item in items)
+
+
+class LeavesOut(ReportsHalf):
+    """The same, without the locations it could not read."""
+
+    def found(self, items: list[dict[str, str]]) -> tuple[LocationFacts, ...]:
+        return ()
+
+
 def suite(connector: type[SimulatedConnector]) -> ConnectorContract:
     class Suite(SimulatedContract):
         def connector(self) -> Connector:
@@ -105,6 +132,23 @@ def test_refresh_that_does_not_save_the_new_token_fails(
 def test_swallowed_failures_fail(handler: Handler, category: ErrorCategory) -> None:
     with pytest.raises(FAILED):
         suite(SwallowsBills).test_failure_at_any_fetch_request(handler, category)
+
+
+@pytest.mark.parametrize(
+    "handler, category",
+    [
+        (rate_limited, ErrorCategory.RATE_LIMITED),
+        (server_error, ErrorCategory.PROVIDER_UNAVAILABLE),
+        (unexpected_page, ErrorCategory.FORMAT_CHANGED),
+        (empty_object, ErrorCategory.FORMAT_CHANGED),
+    ],
+)
+def test_a_location_read_in_part_fails_even_if_admitted(
+    handler: Handler, category: ErrorCategory
+) -> None:
+    with pytest.raises(FAILED, match="read in part"):
+        suite(ReportsHalf).test_failure_at_any_fetch_request(handler, category)
+    suite(LeavesOut).test_failure_at_any_fetch_request(handler, category)
 
 
 def test_swallowed_expiry_fails() -> None:

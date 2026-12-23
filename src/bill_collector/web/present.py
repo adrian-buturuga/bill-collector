@@ -153,11 +153,18 @@ def _names(accounts: Iterable[AccountView]) -> str:
     return ", ".join(dict.fromkeys(clean(account.label) for account in accounts))
 
 
+def _found_no_address(account: AccountView) -> bool:
+    """Whether the last check got an answer, but neither it nor an earlier one an address."""
+    return not account.locations and account.last_outcome in (RunOutcome.OK, RunOutcome.PARTIAL)
+
+
 def _account_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str]:
     reasons = []
     for account in {account.id: account for account in accounts}.values():
         label = clean(account.label)
-        if account.last_success is None:
+        if _found_no_address(account):
+            reasons.append(t("reason.no_addresses", account=label))
+        elif account.last_success is None:
             reasons.append(t("reason.never", account=label))
         elif account.stale:
             moment = t.moment(account.last_success)
@@ -165,20 +172,29 @@ def _account_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str
     return reasons
 
 
+def _location_reason(t: Translator, account: AccountView, location: LocationView) -> str | None:
+    """What is missing about one address of an account that is up to date."""
+    names = {"account": clean(account.label), "location": clean(location.label)}
+    if location.nothing_known:
+        return t("reason.nothing_given", **names)
+    if location.stale and owes(location.amounts):
+        if location.last_reported_at is None:
+            return t("reason.location_never", **names)
+        return t("reason.stale_location", moment=t.moment(location.last_reported_at), **names)
+    if location.old_since is not None:
+        return t("reason.old_amount", moment=t.moment(location.old_since), **names)
+    return None
+
+
 def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str]:
-    """Addresses the provider stopped reporting although their account is up to date."""
-    reasons = []
-    for account in accounts:
-        for location in account.locations:
-            if account.stale or not location.stale or not owes(location.amounts):
-                continue
-            names = {"account": clean(account.label), "location": clean(location.label)}
-            if location.last_reported_at is None:
-                reasons.append(t("reason.location_never", **names))
-            else:
-                moment = t.moment(location.last_reported_at)
-                reasons.append(t("reason.stale_location", moment=moment, **names))
-    return reasons
+    found = [
+        _location_reason(t, account, location)
+        for account in accounts
+        for location in account.locations
+        # The age of the whole account is told already, but not that nothing is known.
+        if not account.stale or location.nothing_known
+    ]
+    return [reason for reason in found if reason is not None]
 
 
 def _refusal_reasons(
@@ -260,6 +276,8 @@ def problem_text(account: AccountView) -> str:
         return CATEGORIES[ErrorCategory(account.last_error)]
     if account.last_outcome is None:
         return "health.none"
+    if _found_no_address(account):
+        return "health.no_addresses"
     return _OUTCOMES.get(account.last_outcome, "health.none")
 
 

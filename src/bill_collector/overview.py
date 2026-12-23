@@ -1,7 +1,7 @@
 """What every output shows, worked out from the stored data.
 
 A total always says how far it can be trusted: ``complete``, ``stale`` (includes old data)
-or ``incomplete`` (an account has never been read in full, or an amount is unknown). Status
+or ``incomplete`` (an account has never been read in full, or something is unknown). Status
 and totals rules live in :mod:`bill_collector.domain.bills`. Results are plain values with
 no formatting or translated text.
 """
@@ -17,6 +17,7 @@ from bill_collector.domain.bills import (
     BillStatus,
     Counted,
     DueGroup,
+    LocationBreakdown,
     derive_status,
     location_breakdown,
     today_in_bucharest,
@@ -67,6 +68,8 @@ class BillRow:
     """One bill as shown. ``counted`` is what it adds to the total named by ``group``.
 
     ``no_longer_listed`` means the latest report of its location did not include it.
+    ``remaining_from`` is set if the bill was reported without its remaining amount since that
+    was given, at this time.
     """
 
     bill_id: str
@@ -85,6 +88,7 @@ class BillRow:
     manually_paid: bool
     last_seen: datetime
     no_longer_listed: bool
+    remaining_from: datetime | None
     counted: Money | None
     group: DueGroup | None
 
@@ -93,9 +97,11 @@ class BillRow:
 class LocationView:
     """A location and the lines its amounts are the sum of: its bills and its balance.
 
-    ``balance`` is what the provider last reported. ``balance_counted`` is set when it
-    stands in for bills, and is then part of ``amounts.outstanding``. ``stale`` means the
-    provider has not reported the location for too long.
+    ``balance`` is what the provider last gave, at ``balance_from`` if the latest report left it
+    out. ``balance_counted`` is set when it stands in for bills, and is then part of
+    ``amounts.outstanding``. ``stale`` means the provider has not reported the location for too
+    long, and ``old_since`` that it has left out for too long an amount that the totals depend
+    on, last given then. ``nothing_known`` means it never gave a bill or a balance.
     """
 
     id: str
@@ -103,8 +109,11 @@ class LocationView:
     amounts: Amounts
     bills: tuple[BillRow, ...]
     balance: Money | None
+    balance_from: datetime | None
     last_reported_at: datetime | None
     stale: bool
+    old_since: datetime | None
+    nothing_known: bool
     balance_counted: Money | None
 
 
@@ -113,7 +122,7 @@ class AccountView:
     """An account as far as one household is concerned.
 
     ``stale`` is about the account's last success; ``completeness`` also covers its stale
-    locations and unknown amounts.
+    locations, old and unknown amounts. No ``locations`` means that none were ever found.
     """
 
     id: str
@@ -310,9 +319,27 @@ def _row(
         manually_paid=manual,
         last_seen=bill.last_seen,
         no_longer_listed=bill.last_seen != location.balance_at,
+        remaining_from=bill.remaining_from,
         counted=None if line is None else line.amount,
         group=None if line is None else line.group,
     )
+
+
+def _old_since(
+    location: Location, bills: Sequence[Bill], breakdown: LocationBreakdown, now: datetime
+) -> datetime | None:
+    """The oldest time of an amount that was left out for too long and still matters.
+
+    A bill that was settled stays so; only amounts that count can get too old.
+    """
+    given = [
+        bill.remaining_from
+        for bill, line in zip(bills, breakdown.bills, strict=True)
+        if line is not None
+    ]
+    if breakdown.balance_used:
+        given.append(location.balance_from)
+    return min((at for at in given if at is not None and _is_stale(at, now)), default=None)
 
 
 def _location(
@@ -325,8 +352,13 @@ def _location(
 ) -> LocationView:
     """A location with all its bills, paid ones included."""
     breakdown = location_breakdown(
-        [(bill.facts, bill.manual_paid_at is not None) for bill in bills], location.balance, today
+        [(bill.facts, bill.manual_paid_at is not None) for bill in bills],
+        location.balance,
+        today,
+        kept_bills={bill.provider_bill_id for bill in bills if bill.remaining_from},
+        balance_is_kept=location.balance_from is not None,
     )
+    stale = location.balance_at is None or _is_stale(location.balance_at, now)
     return LocationView(
         id=location.id,
         label=location.label,
@@ -336,8 +368,12 @@ def _location(
             for bill, line in zip(bills, breakdown.bills, strict=True)
         ),
         balance=location.balance,
+        balance_from=location.balance_from,
         last_reported_at=location.balance_at,
-        stale=location.balance_at is None or _is_stale(location.balance_at, now),
+        stale=stale,
+        old_since=_old_since(location, bills, breakdown, now),
+        # One the provider dropped as well may be a cancelled contract.
+        nothing_known=not bills and location.balance is None and not stale,
         balance_counted=None if breakdown.balance is None else breakdown.balance.amount,
     )
 
@@ -387,8 +423,12 @@ def _account(
     stale = _is_stale(last_success, now)
     amounts = _add_up(location.amounts for location in locations)
     # A location that owes nothing may be a cancelled contract, which must not warn forever.
-    old = stale or any(location.stale and owes(location.amounts) for location in locations)
-    if last_success is None or amounts.incomplete:
+    old = stale or any(
+        location.old_since or (location.stale and owes(location.amounts)) for location in locations
+    )
+    # A provider with no address for us is more likely misread than without bills.
+    unknown = not locations or any(location.nothing_known for location in locations)
+    if last_success is None or amounts.incomplete or unknown:
         completeness = Completeness.INCOMPLETE
     else:
         completeness = Completeness.STALE if old else Completeness.COMPLETE

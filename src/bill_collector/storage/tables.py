@@ -119,7 +119,9 @@ location = Table(
     Column("household_id", ForeignKey("household.id", ondelete="RESTRICT"), index=True),
     Column("label", String, nullable=False),
     *_money("balance"),
+    # When the provider last reported the location, and when it last gave the balance.
     Column("balance_at", UTCDateTime),
+    Column("balance_given_at", UTCDateTime),
     UniqueConstraint("account_id", "provider_location_id"),
 )
 
@@ -134,6 +136,7 @@ bill = Table(
     Column("due_date", Date),
     *_money("total"),
     *_money("remaining"),
+    Column("remaining_given_at", UTCDateTime),
     Column("explicitly_paid", Boolean, nullable=False),
     Column("provider_status", String),
     Column("first_seen", UTCDateTime, nullable=False),

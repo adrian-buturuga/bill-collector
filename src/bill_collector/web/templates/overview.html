@@ -56,7 +56,8 @@
     <ul>
       {% for account, location in mismatches %}
       <li>{{ account.label }}, <bdi>{{ location.label|clean }}</bdi>:
-        <span class="note">{{ t("mismatch.balance") }} <span class="amount">{{ t.amount(location.balance.minor, location.balance.currency) }}</span></span>
+        <span class="note">{{ t("mismatch.balance") }} <span class="amount">{{ t.amount(location.balance.minor, location.balance.currency) }}</span>
+          {%- if location.balance_from %} ({{ t("mismatch.balance_from", moment=t.moment(location.balance_from)) }}){% endif %}</span>
         <span class="note">{{ t("mismatch.bills_now") }} {{ money(location.amounts.due_now, t("data.none")) }}</span>
         {% if location.amounts.upcoming %}
         <span class="note">{{ t("mismatch.bills_later") }} {{ money(location.amounts.upcoming, "") }}</span>
@@ -90,7 +91,10 @@
         <li class="bill">
           <span class="status unpaid">{{ t("balance.status") }}</span>
           <span class="what"><strong>{{ account.label }}</strong> <bdi>{{ location.label|clean }}</bdi>
-            <span class="note">{{ t("balance.explained") }}</span></span>
+            <span class="note">{{ t("balance.explained") }}</span>
+            {% if location.balance_from %}
+            <span class="note warn">{{ t("balance.kept", moment=t.moment(location.balance_from)) }}</span>
+            {% endif %}</span>
           <span class="when">{{ t("bill.no_date") }}</span>
           <span class="sum"><span class="amount">{{ t.amount(location.balance_counted.minor, location.balance_counted.currency) }}</span></span>
         </li>

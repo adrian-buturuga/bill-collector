@@ -115,6 +115,8 @@ A month view also lists every bill by due month, paid or not, so past months sta
 
 **Manual correction.** The owner can mark a bill as paid, for example when it disappeared from the provider's list. This is local only, shown as manual, reversible, and dropped if the provider later reports a changed remaining amount.
 
+**Amounts the provider leaves out.** A missing balance or remaining amount means that the provider did not say, never 0. The last one given is kept with the time it was given, shown with that time, and marked stale after the same 48 hours if a total depends on it. Only an explicit 0 or "paid" clears it. A kept balance is compared with the bills by the rules above and never added to them, and it does not cover a bill of unknown amount. A new balance above the kept amounts of bills counts instead of them. An address for which neither a bill nor a balance was ever given makes the total `incomplete`, and so does an account for which no address was found.
+
 - `unknown` bills are listed and counted next to totals, never silently treated as zero.
 - A bill missing from a later response keeps its last state; absence alone does not mean paid.
 

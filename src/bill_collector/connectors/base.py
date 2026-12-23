@@ -156,5 +156,17 @@ class Connector(Protocol):
         ...
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
-        """Read the locations and bills."""
+        """Read the locations and bills.
+
+        ``None`` means that the provider did not say; the application then keeps showing what
+        it said before. If the provider does say that nothing is owed, report that as 0: a
+        location with neither bills nor a balance counts as unknown.
+
+        A location that could not be read in full must be left out of the snapshot, which is
+        then not ``complete``. A balance shared by several contracts is reported on one location
+        only, or it would be counted more than once.
+
+        A connector must not retry by itself. A failure is raised, and the application decides
+        whether and when to ask again.
+        """
         ...

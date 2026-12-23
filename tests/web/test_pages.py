@@ -864,7 +864,7 @@ def test_health_names_problems_without_a_category(
     home: Home, browser: Browser, outcome: RunOutcome, problem: str
 ) -> None:
     account = home.account(home.household(), "Digi", checked=None)
-    home.check(account, NOW, outcome=outcome)
+    home.check(account, NOW, place("Main", PAID), outcome=outcome)
     assert row(browser.get("/health"), "Problem").startswith(problem)
 
 

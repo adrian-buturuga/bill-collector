@@ -28,6 +28,8 @@ from bill_collector.connectors.base import (
     Snapshot,
 )
 from bill_collector.connectors.simulated import SimulatedConnector
+from bill_collector.domain.bills import LocationFacts
+from bill_collector.domain.money import Money
 from bill_collector.logs import configure_logging
 from bill_collector.scheduler import slot_for
 from bill_collector.storage.repo import AccountState, RunOutcome
@@ -106,7 +108,8 @@ class Scripted:
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
         self.fetched += 1
-        return Snapshot((), complete=True)
+        home = LocationFacts("home", "Home", (), Money(0, "RON"))
+        return Snapshot((home,), complete=True)
 
 
 @pytest.fixture

@@ -78,6 +78,9 @@
     {% if row.no_longer_listed %}
     <span class="note warn">{{ t("bill.not_listed") }}</span>
     {% endif %}
+    {% if row.remaining_from %}
+    <span class="note warn">{{ t("bill.amount_kept", moment=t.moment(row.remaining_from)) }}</span>
+    {% endif %}
     {% if row.status != "paid" and row.remaining and row.counted is none %}
     <span class="note">{{ t("bill.in_balance") }}</span>
     {% endif %}

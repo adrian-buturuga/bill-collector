@@ -134,12 +134,71 @@ def test_missing_location_is_left_untouched(repo: Repo, account: Account) -> Non
 def test_provided_balance_replaces_the_stored_one(repo: Repo, account: Account) -> None:
     repo.save_locations(account.id, [at(balance=ron(1_234))], NOW)
     [first] = repo.list_locations()
-    repo.save_locations(account.id, [at(balance=None)], LATER)
+    repo.save_locations(account.id, [at(balance=ron(0))], LATER)
     [second] = repo.list_locations()
 
-    assert (first.balance, first.balance_at) == (ron(1_234), NOW)
-    assert (second.balance, second.balance_at) == (None, LATER)
+    assert (first.balance, first.balance_at, first.balance_given_at) == (ron(1_234), NOW, NOW)
+    assert (second.balance, second.balance_at) == (ron(0), LATER)
+    assert second.balance_given_at == LATER and second.balance_from is None
     assert second.id == first.id
+
+
+def test_a_balance_that_is_left_out_is_kept_with_its_time(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at()], NOW - timedelta(days=1))
+    [never] = repo.list_locations()
+    assert (never.balance, never.balance_given_at, never.balance_from) == (None, None, None)
+    repo.save_locations(account.id, [at(balance=ron(1_234))], NOW)
+    repo.save_locations(account.id, [at(balance=None)], LATER)
+
+    [kept] = repo.list_locations()
+    assert (kept.balance, kept.balance_at, kept.balance_from) == (ron(1_234), LATER, NOW)
+
+
+def test_what_a_report_leaves_out_of_a_bill_is_kept(repo: Repo, account: Account) -> None:
+    full = bill(remaining=ron(500))
+    repo.save_locations(account.id, [at(full)], NOW)
+    [first] = repo.list_bills()
+    assert (first.remaining_given_at, first.remaining_from) == (NOW, None)
+    repo.save_locations(
+        account.id, [at(BillFacts("b1", None, None, None, None, None, provider_status="?"))], LATER
+    )
+
+    [kept] = repo.list_bills()
+    assert kept.facts == replace(full, provider_status="?")
+    assert (kept.last_seen, kept.remaining_from) == (LATER, NOW)
+
+
+@pytest.mark.parametrize(
+    ("before", "total", "after"),
+    [
+        (ron(0), ron(10_000), ron(0)),
+        (ron(0), None, ron(0)),
+        (ron(0), ron(12_000), None),
+        (ron(0), Money(10_000, "EUR"), None),
+        (ron(-5), ron(12_000), None),
+        (ron(500), ron(12_000), ron(500)),
+    ],
+)
+def test_a_settled_bill_with_another_total_is_unknown_again(
+    repo: Repo, account: Account, before: Money, total: Money | None, after: Money | None
+) -> None:
+    repo.save_locations(account.id, [at(bill(remaining=before))], NOW)
+    repo.save_locations(account.id, [at(replace(bill(), total=total))], LATER)
+
+    [stored] = repo.list_bills()
+    assert stored.remaining == after
+    assert stored.remaining_given_at == (None if after is None else NOW)
+
+
+def test_a_bill_called_paid_has_no_amount_left(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at(bill(remaining=ron(500)))], NOW)
+    repo.save_locations(account.id, [at(replace(bill(), explicitly_paid=True))], LATER)
+    [paid] = repo.list_bills()
+    assert (paid.remaining, paid.remaining_given_at, paid.explicitly_paid) == (None, None, True)
+    # Neither is known once the provider no longer says so.
+    repo.save_locations(account.id, [at(bill())], LATER)
+    [stored] = repo.list_bills()
+    assert (stored.remaining, stored.explicitly_paid) == (None, False)
 
 
 def test_same_bill_id_in_two_locations_is_two_bills(repo: Repo, account: Account) -> None:
@@ -202,7 +261,8 @@ def test_save_for_unknown_account_is_refused(repo: Repo) -> None:
         (ron(500), ron(0), False),
         (ron(500), Money(500, "EUR"), False),
         (None, ron(500), False),
-        (ron(500), None, False),
+        # Nothing was said, so nothing has changed.
+        (ron(500), None, True),
     ],
 )
 def test_manual_paid_survives_same_amount_but_not_changed_amount(

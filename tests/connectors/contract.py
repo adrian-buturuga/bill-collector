@@ -216,12 +216,13 @@ class ConnectorContract:
     ) -> None:
         """Fail one request of a fetch at a time.
 
-        The fetch must raise the matching error or report an incomplete snapshot. Retrying
-        is the application's job, so a connector does not ask again by itself.
+        The fetch must raise the matching error or report an incomplete snapshot, which leaves
+        out every location that could not be read in full. Retrying is the application's job,
+        so a connector does not ask again by itself.
         """
         harness, session = self._signed_in()
         before = len(harness.requests)
-        self._fetch(harness, session)
+        whole = self._fetch(harness, session)
         count = len(harness.requests) - before
         assert count
         for position in range(1, count + 1):
@@ -237,6 +238,8 @@ class ConnectorContract:
                 assert expected(error), f"request {position} of the fetch"
             else:
                 assert not snapshot.complete, f"request {position} of the fetch"
+                damaged = [item for item in snapshot.locations if item not in whole.locations]
+                assert not damaged, f"request {position} of the fetch: locations read in part"
 
     @pytest.mark.parametrize("handler, category", FAILURES)
     def test_failure_at_any_fetch_request(self, handler: Handler, category: ErrorCategory) -> None:
