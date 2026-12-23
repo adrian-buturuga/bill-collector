@@ -501,6 +501,35 @@ def test_rotation_in_the_keychain(
     assert with_keychain.opens_with(decode_key(stored))
 
 
+def test_rotation_on_windows_removes_the_old_key(
+    windows: Any, with_keychain: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ((_, before),) = windows.entries.values()
+    code, text = with_keychain.run("rotate-key", "--yes")
+    assert code == 0
+    assert "old key was removed" in text and "still" not in text.split("Their bills")[1]
+    assert windows.holding(before) == set() and len(windows.entries) == 1
+
+
+def test_rotation_says_where_an_old_key_remains(
+    windows: Any, with_keychain: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ((main, (_, before)),) = windows.entries.items()
+
+    def refuse(function: str, target: str) -> None:
+        if function == "CredDelete" and "@" in target:
+            raise windows.error(5, function)
+
+    monkeypatch.setattr(windows, "before", refuse)
+    code, text = with_keychain.run("rotate-key", "--yes")
+    # The rotation itself counts.
+    assert code == 0 and "now use the new key" in text
+    assert "was removed" not in text
+    assert f"master-key@{main}" in text and "old key" in text and "delete" in text.lower()
+    assert windows.holding(before) == {f"master-key@{main}"}
+    assert with_keychain.opens_with(decode_key(windows.entries[main][1]))
+
+
 def test_rotation_from_the_keychain_to_a_file(with_keychain: Home) -> None:
     code, text = with_keychain.run("rotate-key", "--new-key-file", with_keychain.new, "--yes")
     assert code == 0

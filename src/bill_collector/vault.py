@@ -45,9 +45,11 @@ _MARKER_BINDING = b"vault-marker"
 # Docker mounts secrets here, often readable by everyone inside the container.
 _SECRET_MOUNT = Path("/run/secrets")
 
-# Keychain services end in ":" and the database ID, so databases do not share a key. Neither
-# the ID nor "pending" can be in the username: with two usernames in one service, the Windows
-# backend moves entries around and would leave a copy of the old key behind after a rotation.
+# Keychain services end in ":" and the database ID, so databases do not share a key.
+#
+# Before the Windows backend of keyring replaces an entry, it copies what is there to an entry
+# named "master-key@<service>", also for the same username. After a rotation that is the old key,
+# so _forget_old_keys deletes it. The backend also reads the copy if the entry itself is missing.
 _USERNAME = "master-key"
 _CURRENT = "bill-collector"
 _PENDING = "bill-collector-pending"
@@ -389,6 +391,36 @@ def _write_entry(service: str, key: bytes) -> None:
         raise VaultError("the system keychain did not keep the key")
 
 
+def _copy_of(service: str) -> str:
+    """Where the Windows backend copies an entry to; the name also works as a service."""
+    return f"{_USERNAME}@{service}"
+
+
+def _forget_old_key(service: str, key: bytes) -> bool:
+    """Delete the entry unless it holds ``key``; whether it certainly holds no other key now."""
+
+    def holds_another() -> bool:
+        return _read_entry(service) not in (None, encode_key(key))
+
+    with suppress(VaultError):
+        if holds_another():
+            with suppress(VaultError):
+                _in_keychain(lambda backend: backend.delete_password(service, _USERNAME))
+        return not holds_another()
+    return False
+
+
+def _forget_old_keys(database_id: str, key: bytes) -> list[str]:
+    """Delete the copies of old keys; the names of entries where one may still be.
+
+    Only for a ``key`` that the current entry was just seen to hold and the database to use. A
+    copy of that same key is kept, because it could be the one that was read. A pending key is
+    kept too: a copy of the data folder may depend on it.
+    """
+    copies = [_copy_of(f"{name}:{database_id}") for name in (_CURRENT, _PENDING)]
+    return [copy for copy in copies if not _forget_old_key(copy, key)]
+
+
 def _promote(database_id: str, key: bytes) -> bool:
     """Make the pending key the current one; ``False`` if the keychain did not allow it."""
     with suppress(VaultError):
@@ -452,7 +484,8 @@ def load_or_create_key(settings: Settings, repo: Repo) -> bytes:
     """The master key, from the key file if one is set and the system keychain otherwise.
 
     A key is only ever created in the keychain, for a database that never had one. If a
-    keychain rotation was cut short, this finds which key the database uses and settles on it.
+    keychain rotation was cut short, this finds which key the database uses, settles on it and
+    deletes the old one.
     Two processes must not do this for one database at a time: each could create a key.
     """
     if settings.key_file is not None:
@@ -470,11 +503,22 @@ def load_or_create_key(settings: Settings, repo: Repo) -> bytes:
             raise VaultError("the system keychain has no key that matches the database")
         if not _promote(database_id, key):
             _log.warning("could not finish the key rotation in the keychain; will try again")
+            return key
+    if _forget_old_keys(database_id, key):
+        _log.warning(
+            "an old key may still be in the system keychain, because its entry could not be "
+            'deleted or checked; the name starts with "%s@%s"; the next start tries again',
+            _USERNAME,
+            _CURRENT,
+        )
     return key
 
 
-def rotate_keychain_key(settings: Settings, repo: Repo, clock: Callable[[], datetime]) -> None:
+def rotate_keychain_key(settings: Settings, repo: Repo, clock: Callable[[], datetime]) -> list[str]:
     """Replace the master key in the system keychain and re-encrypt everything with it.
+
+    Returns the names of keychain entries that may still hold an old key because they could not
+    be deleted or checked. The rotation counts all the same.
 
     The application must be stopped, as for :meth:`Vault.rotate`. The new key is kept as
     pending until the database uses it, so after a crash at any point
@@ -494,5 +538,6 @@ def rotate_keychain_key(settings: Settings, repo: Repo, clock: Callable[[], date
     if not _promote(database_id, new_key):
         raise VaultError(
             "the database already uses the new key, but the system keychain still lists it as "
-            "pending; the next start finishes the job"
+            "pending, and the old key is still there too; the next start finishes the job"
         )
+    return _forget_old_keys(database_id, new_key)

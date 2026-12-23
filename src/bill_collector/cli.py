@@ -408,11 +408,21 @@ def _rotate_in_keychain(args: argparse.Namespace, settings: Settings, repo: Repo
         "replaces the old one.\n"
         "- If you copied the data folder and use the copy with this keychain too, the copy will "
         "be locked out: both use the same keychain entry.\n"
-        "- Older backups need the old key, which is then gone. Their bills stay readable, but "
-        "their saved passwords do not.",
+        "- Older backups need the old key, which will be deleted. Their bills stay readable, "
+        "but their saved passwords do not.",
     )
-    rotate_keychain_key(settings, repo, now)
+    remaining = rotate_keychain_key(settings, repo, now)
     _say("The database and the system keychain now use the new key.")
+    if not remaining:
+        _say("The old key was removed from the system keychain.")
+        return
+    _complain(
+        "But an old key could not be removed, or this could not be checked. It may still be in "
+        "the system keychain, under:\n"
+        + "".join(f"    {name}\n" for name in remaining)
+        + "The next start tries again. You can also delete exactly that entry yourself; on "
+        "Windows it is in Credential Manager, under Windows Credentials."
+    )
 
 
 def _require_mounted_key(args: argparse.Namespace, old: Path) -> None:

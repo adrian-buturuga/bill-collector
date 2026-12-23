@@ -9,8 +9,9 @@ There are two things to keep safe, **apart from each other**:
 
 A backup holds your bills and addresses **not encrypted**. Keep it private.
 
-**A backup opens only with the key that was in use when it was made.** After a new key, keep the
-old key for as long as you keep older backups.
+**The saved passwords in a backup open only with the key that was in use when it was made.** After
+a new key file, keep the old one for as long as you keep older backups. A key in the system
+keychain is deleted when you replace it.
 
 In the commands below, use a new file name each time. Put the date in it.
 
@@ -99,7 +100,11 @@ Key in a file (write the new key to a new file):
 uv run --locked --no-dev bill-collector rotate-key --new-key-file /path/to/new.key
 ```
 
-Answer `yes`. Then set `BILL_COLLECTOR_KEY_FILE` to the new file. Copy the new file to a safe
+Answer `yes`. With the system keychain, the old key is deleted, so older backups no longer give
+you their saved passwords (their bills still open). If the old key could not be deleted, the
+command says so and names the entry; the next start tries again.
+
+With a key file, the old file stays. Set `BILL_COLLECTOR_KEY_FILE` to the new file. Copy the new file to a safe
 place.
 
 Docker: make the new key as in [step 2 of Docker](docker.md#2-create-the-encryption-key), except
@@ -166,7 +171,8 @@ your settings, run `reset-credentials` as above, and sign in to each provider ag
 ## Remove old keychain entries
 
 `reset-credentials` and deleting the data leave entries in the system keychain. Their names
-start with `bill-collector:` and `bill-collector-pending:`. An entry that your current database
+start with `bill-collector:` and `bill-collector-pending:`; on Windows there can also be copies
+with `master-key@` in front. An entry that your current database
 uses must stay: deleting it locks you out. Delete entries only if you no longer need that
 database, or the key has leaked and you have already made a new one.
 
@@ -177,16 +183,8 @@ cmdkey /list | Select-String bill-collector
 cmdkey /delete:bill-collector:THE-LONG-CODE
 ```
 
-!!! warning "Windows keeps the old key after a rotation"
-    After `rotate-key`, Windows still holds the **old** key in a second entry whose name starts
-    with `master-key@bill-collector:`. The program never reads it. Delete it, above all after a
-    leak:
-
-    ```powershell
-    cmdkey /delete:master-key@bill-collector:THE-LONG-CODE
-    ```
-
-    Delete it only if you no longer need to open older backups with the old key.
+You do not have to do this after `rotate-key`: it deletes the old key itself, also the copy that
+Windows makes, and one that an earlier version left there goes at the next start.
 
 Linux (GNOME keyring), not tested:
 
