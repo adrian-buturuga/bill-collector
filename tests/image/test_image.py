@@ -197,6 +197,8 @@ def test_compose_runs_it_restricted_and_healthy(installation: Installation) -> N
     assert [Path(folder).name for folder in host["Tmpfs"]] == ["tmp"]
     assert host["RestartPolicy"]["Name"] == "unless-stopped"
     assert found["Config"]["StopTimeout"] == 30
+    assert host["Memory"] == 512 * 1024 * 1024
+    assert host["LogConfig"]["Config"] == {"max-file": "3", "max-size": "10m"}
     (published,) = host["PortBindings"]["8080/tcp"]
     assert published["HostIp"] == "127.0.0.1"
     writable = [mount["Destination"] for mount in found["Mounts"] if mount["RW"]]
@@ -435,6 +437,17 @@ def test_the_restore_steps_in_docker(image: str, tmp_path: Path, state: str) -> 
             wrong = docker("run", "--label", LABEL, *shlex.split(command), check=False)
             assert wrong.returncode == 1 and "NOT moved." in wrong.stdout
             command = command.replace("before-restore-20260131-120000", folder)
+            holder = f"{RUN_ID}-{secrets.token_hex(3)}"
+            holds = ("flock", "/data/bill-collector.lock", "sleep", "60")
+            data = ("--volume", f"{volume}:/data", "--entrypoint", holds[0])
+            docker("run", "--detach", "--label", LABEL, "--name", holder, *data, image, *holds[1:])
+            try:
+                before = inside("cd /data; ls -d *; cat bill-collector.db")
+                running = docker("run", "--label", LABEL, *shlex.split(command), check=False)
+                assert running.returncode == 1 and "still running" in running.stdout
+                assert inside("cd /data; ls -d *; cat bill-collector.db") == before
+            finally:
+                docker("rm", "--force", holder)
             assert "Moved back." in docker("run", "--label", LABEL, *shlex.split(command)).stdout
             listing = inside("cd /data; ls -d *; cat bill-collector.db; cat replaced-*/*.db", "0")
             assert set(old.split()) <= set(listing.split()) and folder not in listing

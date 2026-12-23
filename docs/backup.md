@@ -150,6 +150,19 @@ docker compose up -d
 back. If it is there, either nothing was changed yet or the restore is complete. A file
 `restore.tmp` is a copy of your backup; delete it.
 
+### After a restore
+
+**The password for the page is the one from the backup.** A newer one no longer works. A browser
+that was signed in when the backup was made can be signed in again, even if you signed it out
+later. That happens if it signed in less than 7 days ago and if, according to the backup, it was
+used in the last 12 hours. So do this right after the start:
+
+1. Sign in with the password from the backup.
+2. Open **Settings** and change the password. This signs out every browser. Then sign in again.
+
+Do you not know the old password? Use `reset-admin`, see
+[Sign-in is locked](security.md#sign-in-is-locked). It also signs out every browser.
+
 ### Back to the data from before the restore
 
 **Key in the system keychain, and the program told you that the restored database uses an older
@@ -172,10 +185,11 @@ docker compose run --rm --entrypoint ls bill-collector /data
 Put that name in place of `before-restore-20260131-120000`:
 
 ```sh
-docker run --rm --user 0 -v bill-collector_data:/data --entrypoint sh bill-collector:local -c 'cd /data; old=before-restore-20260131-120000; f=bill-collector.db; name=replaced-$(date +%Y%m%d-%H%M%S); if ! test -f $old/$f; then echo NOT moved. Your data is as it was. Check the name of the folder.; exit 1; fi; if mkdir -m 700 $name && { ! ls -d $f* >/dev/null 2>&1 || mv $f* $name/; } && mv $old/* .; then rmdir $old $name 2>/dev/null; echo Moved back.; else echo NOT moved completely. Do not start the application. The previous files belong into /data, the restored ones are in /data/$name.; exit 1; fi'
+docker run --rm --user 0 -v bill-collector_data:/data --entrypoint sh bill-collector:local -c 'cd /data; old=before-restore-20260131-120000; f=bill-collector.db; name=replaced-$(date +%Y%m%d-%H%M%S); if ! test -f $old/$f; then echo NOT moved. Your data is as it was. Check the name of the folder.; exit 1; fi; if test -e bill-collector.lock && ! flock -n bill-collector.lock true; then echo NOT moved. The application is still running. Run docker compose down first.; exit 1; fi; if mkdir -m 700 $name && { ! ls -d $f* >/dev/null 2>&1 || mv $f* $name/; } && mv $old/* .; then rmdir $old $name 2>/dev/null; echo Moved back.; else echo NOT moved completely. Do not start the application. The previous files belong into /data, the restored ones are in /data/$name.; exit 1; fi'
 ```
 
-After `Moved back.`, run `docker compose up -d`. The restored data is now in a folder named
+`NOT moved.` means that nothing was changed; follow what it says. After `Moved back.`, run
+`docker compose up -d`. The restored data is now in a folder named
 `replaced-...`.
 
 ### The key of a restored database

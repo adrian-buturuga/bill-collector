@@ -57,7 +57,7 @@ class Place:
 
     def restore(self, *change: tuple[str, str]) -> str:
         """Run the block for this system and return what it says."""
-        [script] = blocks(LANGUAGE, "bill-collector.lock")
+        [script] = blocks(LANGUAGE, "$data")
         for old, new in change:
             assert script.count(old) == 1
             script = script.replace(old, new)
