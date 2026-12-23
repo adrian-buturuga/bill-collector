@@ -106,8 +106,9 @@ only malformed requests. That was wrong.
   your own instance, and count the lines of the log.
 - **Fix:** `logs.py` writes at most 10 messages an hour from the same place in a library. The last
   one says that more are left out, and the first one after that hour says how many. The same holds
-  for "request failed", counted for each kind of error, so that one kind does not hide another. There
-  are at most 100 such counts; any further kinds share one. `compose.yaml` keeps at most three log files of 10 MB.
+  for "request failed", counted for each kind of error, so that one kind does not hide another.
+  There are at most 100 such counts; any further kinds share one. `compose.yaml` keeps at most three
+  log files of 10 MB.
 - **Afterwards:** 230000 upgrade requests, 170000 WebSocket requests and 101000 malformed ones in
   two minutes gave 30 lines. Of 24 other kinds of request without a session, none wrote a line each
   time, apart from a malformed body, which has the same limit. Wrong passwords write a line only

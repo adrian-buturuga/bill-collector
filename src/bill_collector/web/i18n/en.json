@@ -197,6 +197,7 @@
   "overview.this_month": "To pay in {month}",
   "overview.title": "Overview",
   "overview.upcoming": "Upcoming",
+  "reason.balance_unexplained": "The provider's balance for {location} ({account}) is higher than the known bills, so a bill may be missing.",
   "reason.location_never": "{location} ({account}) was never reported by the provider.",
   "reason.never": "{account} was never read in full, so its bills may be missing.",
   "reason.no_addresses": "No addresses were found for {account}, so it is not known whether anything has to be paid. If you expect bills there, look on the provider's own site.",

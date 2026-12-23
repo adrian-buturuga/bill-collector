@@ -187,13 +187,15 @@ def _location_reason(t: Translator, account: AccountView, location: LocationView
 
 
 def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str]:
-    found = [
-        _location_reason(t, account, location)
-        for account in accounts
-        for location in account.locations
-        # The age of the whole account is told already, but not that nothing is known.
-        if not account.stale or location.nothing_known
-    ]
+    found = []
+    for account in accounts:
+        for location in account.locations:
+            # The age of the whole account is told already, but not that nothing is known.
+            if not account.stale or location.nothing_known:
+                found.append(_location_reason(t, account, location))
+            if location.balance_unexplained:
+                names = {"account": clean(account.label), "location": clean(location.label)}
+                found.append(t("reason.balance_unexplained", **names))
     return [reason for reason in found if reason is not None]
 
 

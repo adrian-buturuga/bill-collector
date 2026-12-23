@@ -1,9 +1,9 @@
 """What every output shows, worked out from the stored data.
 
 A total always says how far it can be trusted: ``complete``, ``stale`` (includes old data)
-or ``incomplete`` (an account has never been read in full, or something is unknown). Status
-and totals rules live in :mod:`bill_collector.domain.bills`. Results are plain values with
-no formatting or translated text.
+or ``incomplete`` (an account has never been read in full, or something is unknown or
+unexplained). Status and totals rules live in :mod:`bill_collector.domain.bills`. Results
+are plain values with no formatting or translated text.
 """
 
 from collections import defaultdict
@@ -101,7 +101,8 @@ class LocationView:
     out. ``balance_counted`` is set when it stands in for bills, and is then part of
     ``amounts.outstanding``. ``stale`` means the provider has not reported the location for too
     long, and ``old_since`` that it has left out for too long an amount that the totals depend
-    on, last given then. ``nothing_known`` means it never gave a bill or a balance.
+    on, last given then. ``nothing_known`` means it never gave a bill or a balance, and
+    ``balance_unexplained`` that the balance is higher than the known bills account for.
     """
 
     id: str
@@ -114,6 +115,7 @@ class LocationView:
     stale: bool
     old_since: datetime | None
     nothing_known: bool
+    balance_unexplained: bool
     balance_counted: Money | None
 
 
@@ -372,8 +374,8 @@ def _location(
         last_reported_at=location.balance_at,
         stale=stale,
         old_since=_old_since(location, bills, breakdown, now),
-        # One the provider dropped as well may be a cancelled contract.
-        nothing_known=not bills and location.balance is None and not stale,
+        nothing_known=not bills and location.balance is None,
+        balance_unexplained=breakdown.balance_unexplained,
         balance_counted=None if breakdown.balance is None else breakdown.balance.amount,
     )
 
@@ -427,7 +429,9 @@ def _account(
         location.old_since or (location.stale and owes(location.amounts)) for location in locations
     )
     # A provider with no address for us is more likely misread than without bills.
-    unknown = not locations or any(location.nothing_known for location in locations)
+    unknown = not locations or any(
+        location.nothing_known or location.balance_unexplained for location in locations
+    )
     if last_success is None or amounts.incomplete or unknown:
         completeness = Completeness.INCOMPLETE
     else:

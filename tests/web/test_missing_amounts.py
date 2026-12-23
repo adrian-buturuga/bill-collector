@@ -169,10 +169,13 @@ def test_a_balance_of_zero_does_not_mean_nothing_to_pay_for_ever(
 @COMPLETE
 def test_paid_bills_do_not_explain_away_a_balance(world: World, complete: bool) -> None:
     world.check(place(bill(ron(0)), balance=ron(25000)))
-    assert world.due() == "Total due now Unknown Data complete"
+    assert world.due() == "Total due now Unknown Data incomplete"
     world.later()
     world.check(place(bill(ron(0))), complete=complete)
-    assert world.due() == "Total due now Unknown Data complete"
+    assert world.due() == "Total due now Unknown Data incomplete"
+    reason = "is higher than the known bills"
+    assert f"for Main Street (Digi) {reason}" in part(world.page(), "reasons")
+    assert "decât facturile cunoscute" in part(world.page(language="ro"), "reasons")
     warning = part(world.page(), "mismatch")
     assert "250.00 RON" in warning and "23 Dec 2026, 10:00" in warning
 
@@ -221,7 +224,9 @@ def test_an_old_balance_and_new_bills_are_not_added_up(world: World) -> None:
     world.check(place(balance=ron(25000)))
     world.later(3)
     world.check(place(bill(ron(10000))))
-    assert world.due() == "Total due now 100.00 RON Old data"
+    assert world.due() == "Total due now 100.00 RON Data incomplete"
+    reasons = part(world.page(), "reasons")
+    assert "higher than the known bills" in reasons and "last amount is from 23 Dec" in reasons
     warning = part(world.page(), "mismatch")
     assert "250.00 RON" in warning and "100.00 RON" in warning and "23 Dec 2026" in warning
 
@@ -264,6 +269,22 @@ def test_the_owners_mark_survives_a_report_without_the_amount(world: World, comp
     world.later()
     world.check(place(bill(ron(9000))))
     assert "90.00 RON" in world.due()
+
+
+@COMPLETE
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_bill_that_changed_without_saying_what_is_left_is_unknown(
+    world: World, complete: bool, marked: bool
+) -> None:
+    world.check(place(bill(ron(10000))))
+    if marked:
+        world.mark()
+    for _ in range(2):
+        world.later()
+        world.check(place(bill(None, total=ron(15000))), complete=complete)
+        assert world.due() == "Total due now Unknown Data incomplete"
+        assert "1 bill has an unknown amount" in part(world.page(), "reasons")
+        assert "150.00 RON" in part(world.page(), "home-unknown")
 
 
 @COMPLETE
@@ -327,6 +348,16 @@ def test_an_overdue_bill_stays_overdue_without_its_date(world: World) -> None:
     world.later()
     world.check(place(bill(ron(10000), due=None)))
     assert "1 Dec 2026" in part(world.page(), "home-overdue")
+
+
+def test_an_address_that_was_never_explained_stays_unknown_when_it_vanishes(world: World) -> None:
+    known = place(balance=ron(0), name="Other")
+    world.check(known, place())
+    for _ in range(3):
+        world.later(3)
+        world.check(known)
+        assert world.due() == "Total due now Nothing known to be due Data incomplete"
+        assert "neither bills nor a balance" in part(world.page(), "reasons")
 
 
 # No address

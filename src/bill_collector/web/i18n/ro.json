@@ -197,6 +197,7 @@
   "overview.this_month": "De plătit în {month}",
   "overview.title": "Situație generală",
   "overview.upcoming": "Urmează",
+  "reason.balance_unexplained": "Soldul furnizorului pentru {location} ({account}) este mai mare decât facturile cunoscute, așa că poate lipsi o factură.",
   "reason.location_never": "{location} ({account}) nu a fost raportată niciodată de furnizor.",
   "reason.never": "{account} nu a fost citit niciodată complet, așa că pot lipsi facturi.",
   "reason.no_addresses": "Nu s-a găsit nicio adresă pentru {account}, așa că nu se știe dacă este ceva de plată. Dacă vă așteptați la facturi, verificați pe site-ul furnizorului.",

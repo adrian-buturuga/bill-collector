@@ -41,9 +41,9 @@ package it could not look up. Give the GHSA number for a Python package.
 
 Grype fails on high and critical findings that have a fix. Each of those without a fix **needs such
 an exception too**. Without one, the check of a pull request lists it and passes, so that nobody's
-work waits for a finding that is not theirs. The nightly scan and that of a release fail. To run those:
-`uv run nox -s scan -- --needs-exceptions`. CI keeps the full result as the artifact `grype-amd64`
-or `grype-arm64`.
+work waits for a finding that is not theirs. The nightly scan and that of a release fail. To run
+those: `uv run nox -s scan -- --needs-exceptions`. CI keeps the full result as the artifact
+`grype-amd64` or `grype-arm64`.
 
 The `dast` session fails on findings of high risk, and on those of medium risk without an exception
 for the scanner `zap`.

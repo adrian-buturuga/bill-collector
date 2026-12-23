@@ -176,10 +176,13 @@ def test_what_a_report_leaves_out_of_a_bill_is_kept(repo: Repo, account: Account
         (ron(0), ron(12_000), None),
         (ron(0), Money(10_000, "EUR"), None),
         (ron(-5), ron(12_000), None),
-        (ron(500), ron(12_000), ron(500)),
+        (ron(500), ron(10_000), ron(500)),
+        (ron(500), None, ron(500)),
+        (ron(500), ron(12_000), None),
+        (ron(500), ron(8_000), None),
     ],
 )
-def test_a_settled_bill_with_another_total_is_unknown_again(
+def test_a_bill_with_another_total_and_no_amount_is_unknown_again(
     repo: Repo, account: Account, before: Money, total: Money | None, after: Money | None
 ) -> None:
     repo.save_locations(account.id, [at(bill(remaining=before))], NOW)
@@ -188,6 +191,37 @@ def test_a_settled_bill_with_another_total_is_unknown_again(
     [stored] = repo.list_bills()
     assert stored.remaining == after
     assert stored.remaining_given_at == (None if after is None else NOW)
+
+
+@pytest.mark.parametrize("says_paid", [False, True])
+@pytest.mark.parametrize(
+    ("first", "total", "holds"),
+    [
+        (ron(10_000), ron(10_000), True),
+        (ron(10_000), None, True),
+        (ron(10_000), ron(15_000), False),
+        (ron(10_000), Money(10_000, "EUR"), False),
+        # Without an earlier total, the remaining amount is what the mark was made against.
+        (None, ron(500), True),
+        (None, ron(15_000), False),
+    ],
+)
+def test_a_mark_ends_with_another_total_and_no_amount(
+    repo: Repo,
+    account: Account,
+    first: Money | None,
+    total: Money | None,
+    holds: bool,
+    says_paid: bool,
+) -> None:
+    repo.save_locations(account.id, [at(replace(bill(remaining=ron(500)), total=first))], NOW)
+    repo.set_manual_paid(repo.list_bills()[0].id, True, NOW)
+    changed = replace(bill(), total=total, explicitly_paid=says_paid)
+    repo.save_locations(account.id, [at(changed)], LATER)
+
+    [stored] = repo.list_bills()
+    assert (stored.manual_paid_at is not None) is holds
+    assert stored.remaining == (ron(500) if holds and not says_paid else None)
 
 
 def test_a_bill_called_paid_has_no_amount_left(repo: Repo, account: Account) -> None:

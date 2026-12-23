@@ -243,14 +243,33 @@ def test_unknown_amount_makes_household_incomplete(repo: Repo) -> None:
     assert build_overview(repo, NOW).unknown_bills == 1
 
 
-def test_mismatch_is_flagged_but_complete(repo: Repo) -> None:
-    home = repo.add_household("Home")
-    connected(repo, home.id, place("a", fact("1", ron(100)), balance=ron(900)))
+@pytest.mark.parametrize(
+    ("balance", "mismatch", "expected"),
+    [
+        (ron(99), True, Completeness.COMPLETE),
+        (ron(100), False, Completeness.COMPLETE),
+        # Up to here the balance may still include the bill marked as paid.
+        (ron(140), False, Completeness.COMPLETE),
+        (ron(141), True, Completeness.INCOMPLETE),
+        (Money(1, "EUR"), True, Completeness.INCOMPLETE),
+    ],
+)
+def test_a_balance_above_the_bills_is_incomplete(
+    repo: Repo, balance: Money, mismatch: bool, expected: Completeness
+) -> None:
+    bills = (fact("1", ron(100)), fact("2", ron(40)))
+    connected(repo, repo.add_household("Home").id, place("a", *bills, balance=balance))
+    [marked] = [bill for bill in repo.list_bills() if bill.provider_bill_id == "2"]
+    repo.set_manual_paid(marked.id, True, NOW)
 
     household = only(repo)
 
-    assert household.amounts.mismatch
-    assert household.completeness is Completeness.COMPLETE
+    assert household.amounts.mismatch is mismatch
+    assert household.amounts.due_now == {"RON": 100}
+    assert household.completeness is expected
+    assert household.accounts[0].locations[0].balance_unexplained is (
+        expected is Completeness.INCOMPLETE
+    )
 
 
 def vanished_and_current(repo: Repo, vanished: LocationFacts) -> None:
@@ -294,8 +313,8 @@ def test_a_vanished_location_that_owes_makes_totals_old(
 
 @pytest.mark.parametrize(
     "vanished",
-    [place("gone"), place("gone", fact("1", ron(0))), place("gone", balance=ron(-3))],
-    ids=["empty", "paid-bill", "credit"],
+    [place("gone", fact("1", ron(0))), place("gone", balance=ron(-3))],
+    ids=["paid-bill", "credit"],
 )
 def test_a_vanished_location_that_owes_nothing_is_only_flagged(
     repo: Repo, vanished: LocationFacts
@@ -307,6 +326,15 @@ def test_a_vanished_location_that_owes_nothing_is_only_flagged(
 
     assert (current.stale, gone.stale) == (False, True)
     assert overview.completeness is only(repo).completeness is Completeness.COMPLETE
+
+
+def test_a_vanished_location_of_which_nothing_was_known_stays_incomplete(repo: Repo) -> None:
+    vanished_and_current(repo, place("gone"))
+
+    _, gone = only(repo).accounts[0].locations
+
+    assert gone.stale and gone.nothing_known
+    assert only(repo).completeness is Completeness.INCOMPLETE
 
 
 @pytest.mark.parametrize(

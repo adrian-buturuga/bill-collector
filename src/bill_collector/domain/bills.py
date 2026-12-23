@@ -100,12 +100,14 @@ class LocationBreakdown:
     ``bills`` is in the order the bills were given; ``None`` means a bill, or the balance,
     adds nothing to the totals. ``balance_used`` tells whether the result depends on the
     balance: it stands in for the bills, even if it is zero, or disagrees with them.
+    ``balance_unexplained`` says that it is higher than the bills and the owner's marks explain.
     """
 
     amounts: Amounts
     bills: tuple[Counted | None, ...]
     balance: Counted | None
     balance_used: bool
+    balance_unexplained: bool
 
 
 def _add(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
@@ -260,4 +262,12 @@ def location_breakdown(
     amounts = Amounts(
         unknown_bills=len(unknown), mismatch=mismatch, incomplete=incomplete, **groups
     )
-    return LocationBreakdown(amounts, lines, balance_line, stand_in is not None or mismatch)
+    return LocationBreakdown(
+        amounts=amounts,
+        bills=lines,
+        balance=balance_line,
+        balance_used=stand_in is not None or mismatch,
+        balance_unexplained=mismatch
+        and balance is not None
+        and balance.minor > _owed(open_bills, balance.currency),
+    )

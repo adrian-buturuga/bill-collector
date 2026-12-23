@@ -370,25 +370,27 @@ def _upsert_location(
     return str(connection.execute(statement).scalar_one())
 
 
-def _kept_remaining(new: Any) -> dict[str, Any]:
-    """The remaining amount of a bill that was reported without one: the last one given.
-
-    Except that a bill known as settled is unknown again if its total is another one now.
-    """
-    settled = bill.c.remaining_minor <= 0
-    changed = and_(
+def _has_new_total(new: Any) -> ColumnElement[bool]:
+    """Whether a report names another total than the one known, or than the remaining amount."""
+    return and_(
         new.total_minor.is_not(None),
         or_(
-            new.total_minor.is_distinct_from(bill.c.total_minor),
-            new.total_currency.is_distinct_from(bill.c.total_currency),
+            new.total_minor.is_distinct_from(
+                func.coalesce(bill.c.total_minor, bill.c.remaining_minor)
+            ),
+            new.total_currency.is_distinct_from(
+                func.coalesce(bill.c.total_currency, bill.c.remaining_currency)
+            ),
         ),
     )
-    names = ("remaining_minor", "remaining_currency", "remaining_given_at")
-    return {name: case((and_(settled, changed), None), else_=bill.c[name]) for name in names}
 
 
 def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now: datetime) -> None:
-    """Store a bill. What the provider did not say this time keeps its last value."""
+    """Store a bill. What the provider did not say this time keeps its last value.
+
+    Except that with another total, the last remaining amount and the owner's mark no longer
+    hold: how much is left is unknown until the provider says so.
+    """
     said: dict[str, Any] = {
         "number": facts.number,
         "issue_date": facts.issue_date,
@@ -417,8 +419,12 @@ def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now
             bill.c.remaining_currency.is_not_distinct_from(statement.excluded.remaining_currency),
         )
         reported["manual_paid_at"] = case((same_remaining, bill.c.manual_paid_at))
-    elif not facts.explicitly_paid:
-        reported |= _kept_remaining(statement.excluded)
+    else:
+        new_total = _has_new_total(statement.excluded)
+        kept = ["manual_paid_at"]
+        if not facts.explicitly_paid:
+            kept += ["remaining_minor", "remaining_currency", "remaining_given_at"]
+        reported |= {name: case((new_total, None), else_=bill.c[name]) for name in kept}
     connection.execute(
         statement.on_conflict_do_update(
             index_elements=[bill.c.location_id, bill.c.provider_bill_id], set_=reported
