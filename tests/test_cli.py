@@ -1,0 +1,697 @@
+import io
+import os
+import pkgutil
+import re
+import sqlite3
+import stat
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from filelock import FileLock
+
+from bill_collector import cli
+from bill_collector.config import Settings
+from bill_collector.domain.bills import LocationFacts
+from bill_collector.storage.repo import AccountState, Repo, WebSession, open_database
+from bill_collector.vault import (
+    Vault,
+    VaultError,
+    decode_key,
+    encode_key,
+    generate_key,
+    load_or_create_key,
+    read_key_file,
+)
+
+NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+HIDDEN = "correct-horse-battery"
+ANYWHERE = ".".join("0000")
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+# Commands that change data, which must not run beside "serve".
+CHANGING = ["rotate-key", "reset-admin", "reset-credentials"]
+
+type Keychain = dict[tuple[str, str], str]
+
+
+def clock() -> datetime:
+    return NOW
+
+
+class Home:
+    """An installation, reached the way its owner would."""
+
+    def __init__(self, folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        self.folder = folder
+        self.data = folder / "data"
+        self.key = folder / "old.key"
+        self.new = folder / "new.key"
+        self._capsys = capsys
+
+    def run(self, *args: str | Path) -> tuple[int, str]:
+        """The exit code and everything printed; no command may print a key."""
+        try:
+            code = cli.main([str(arg) for arg in args])
+        except SystemExit as error:
+            code = error.code if isinstance(error.code, int) else -1
+        printed = self._capsys.readouterr()
+        text = printed.out + printed.err
+        assert "Traceback" not in text
+        assert not re.search(r"[A-Za-z0-9_-]{43}=", text)
+        assert HIDDEN not in text
+        return code, " ".join(text.split())
+
+    def use[T](self, action: Callable[[Repo], T]) -> T:
+        engine = open_database(self.data)
+        try:
+            return action(Repo(engine))
+        finally:
+            engine.dispose()
+
+    def fill(self, key: bytes) -> None:
+        """An administrator who is signed in, and an account with a bill address and secrets."""
+
+        def write(repo: Repo) -> None:
+            home = repo.add_household("Home")
+            account = repo.add_account(home.id, "simulated", "Power", {})
+            repo.save_locations(account.id, [LocationFacts("place", "1 Example Street", ())], NOW)
+            repo.set_state(account.id, AccountState.OK)
+            vault = Vault(repo, key, clock)
+            vault.store(account.id, "credentials", {"password": HIDDEN})
+            vault.store(account.id, "session", {"token": HIDDEN})
+            repo.create_admin("hash", NOW)
+            assert repo.add_session(WebSession("token-hash", "csrf", NOW, NOW), "hash")
+
+        self.use(write)
+
+    def opens_with(self, key: bytes) -> bool:
+        """Whether this key opens every secret."""
+
+        def read(repo: Repo) -> bool:
+            try:
+                vault = Vault(repo, key, clock)
+            except VaultError:
+                return False
+            account = repo.list_accounts()[0].id
+            return vault.load(account, "credentials") == {"password": HIDDEN} and vault.load(
+                account, "session"
+            ) == {"token": HIDDEN}
+
+        return self.use(read)
+
+    def settings(self) -> Settings:
+        return Settings()
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in [name for name in os.environ if name.upper().startswith("BILL_COLLECTOR_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(tmp_path / "data"))
+
+
+@pytest.fixture
+def home(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Home:
+    return Home(tmp_path, capsys)
+
+
+@pytest.fixture
+def with_file(home: Home, monkeypatch: pytest.MonkeyPatch) -> Home:
+    """An installation with data and a key file."""
+    assert home.run("create-key", "--out", home.key)[0] == 0
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(home.key))
+    home.fill(read_key_file(home.key))
+    return home
+
+
+@pytest.fixture
+def with_keychain(home: Home) -> Home:
+    """An installation with data and its key in the (pretended) system keychain."""
+    home.fill(home.use(lambda repo: load_or_create_key(home.settings(), repo)))
+    return home
+
+
+@pytest.fixture
+def lock(home: Home) -> Iterator[None]:
+    """What another process holds while it serves."""
+    home.data.mkdir(exist_ok=True)
+    with FileLock(home.data / "bill-collector.lock"):
+        yield
+
+
+class Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def typing(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    monkeypatch.setattr(sys, "stdin", Terminal(text))
+
+
+# The command line itself
+
+
+def test_help_lists_every_command(home: Home) -> None:
+    code, text = home.run("--help")
+    assert code == 0
+    commands = ["serve", "create-key", "rotate-key", "reset-admin", "reset-credentials", "backup"]
+    assert all(command in text for command in commands)
+
+
+def test_help_says_how_to_move_to_the_keychain(home: Home) -> None:
+    code, text = home.run("reset-credentials", "--help")
+    assert code == 0
+    assert "from a key file to the system keychain" in text
+
+
+@pytest.mark.parametrize(
+    "words", [(), (HIDDEN,), ("serve", HIDDEN), ("serve", f"--key={HIDDEN}"), ("create-key",)]
+)
+def test_unknown_arguments_are_not_repeated(home: Home, words: tuple[str, ...]) -> None:
+    code, text = home.run(*words)
+    assert code == 2
+    assert "--help" in text
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "told"),
+    [
+        ("PORT", HIDDEN, "port"),
+        ("ALLOWED_HOSTS", HIDDEN, "allowed_hosts"),
+        ("WINDOW_START", "23:00", "window_start"),
+    ],
+)
+def test_wrong_settings_are_named_without_their_value(
+    home: Home, monkeypatch: pytest.MonkeyPatch, name: str, value: str, told: str
+) -> None:
+    monkeypatch.setenv(f"BILL_COLLECTOR_{name}", value)
+    code, text = home.run("serve")
+    assert code == 2
+    assert told in text
+    assert not home.data.exists()
+
+
+def test_unexpected_errors_are_told_without_their_text(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any) -> None:
+        raise RuntimeError(HIDDEN)
+
+    monkeypatch.setattr(cli, "back_up", broken)
+    home.use(lambda repo: None)
+    code, text = home.run("backup", "--out", home.folder / "copy.db")
+    assert code == 1
+    assert "RuntimeError" in text and "cli.py:" in text
+
+
+def test_a_path_the_console_cannot_show_is_no_error(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", console)
+    out = with_file.folder / "Părinți.db"
+    assert cli.main(["backup", "--out", str(out)]) == 0
+    assert out.is_file()
+
+
+# What needs the data for itself
+
+
+@pytest.mark.parametrize("command", ["serve", *CHANGING])
+def test_only_one_process_may_change_the_data(with_file: Home, lock: None, command: str) -> None:
+    before = with_file.key.read_bytes()
+    extra = ["--new-key-file", str(with_file.new)] if command == "rotate-key" else []
+    yes = [] if command == "serve" else ["--yes"]
+    code, text = with_file.run(command, *extra, *yes)
+    assert code == 2
+    assert "already" in text and "Stop" in text
+    assert with_file.key.read_bytes() == before and not with_file.new.exists()
+    assert with_file.opens_with(read_key_file(with_file.key))
+    assert with_file.use(Repo.has_admin)
+
+
+@pytest.mark.parametrize("command", [*CHANGING, "backup"])
+def test_a_wrong_data_folder_is_not_filled(home: Home, command: str) -> None:
+    extra = ["--out", home.folder / "copy.db"] if command == "backup" else ["--yes"]
+    code, text = home.run(command, *extra)
+    assert code == 2
+    assert "BILL_COLLECTOR_DATA_DIR" in text
+    assert not home.data.exists()
+
+
+@pytest.mark.parametrize("command", CHANGING)
+@pytest.mark.parametrize("answer", [None, "", "y\n", "no\n"])
+def test_nothing_happens_without_confirmation(
+    with_keychain: Home, monkeypatch: pytest.MonkeyPatch, command: str, answer: str | None
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO() if answer is None else Terminal(answer))
+    key = with_keychain.use(lambda repo: load_or_create_key(with_keychain.settings(), repo))
+    code, text = with_keychain.run(command)
+    assert code == 2
+    assert "Nothing was changed" in text
+    assert ("--yes" in text) == (not answer)
+    assert with_keychain.opens_with(key)
+    assert with_keychain.use(Repo.has_admin)
+
+
+# create-key
+
+
+def test_create_key_writes_a_usable_key(home: Home) -> None:
+    code, text = home.run("create-key", "--out", home.key)
+    assert code == 0
+    assert "BILL_COLLECTOR_KEY_FILE" in text and str(home.key) in text
+    assert len(read_key_file(home.key)) == 32
+    assert not home.data.exists()
+
+
+def test_create_key_never_overwrites(home: Home) -> None:
+    home.key.write_text("precious")
+    code, text = home.run("create-key", "--out", home.key)
+    assert code == 2
+    assert "exists" in text
+    assert home.key.read_text() == "precious"
+
+
+@POSIX_ONLY
+def test_create_key_is_private(home: Home) -> None:
+    previous = os.umask(0)
+    try:
+        assert home.run("create-key", "--out", home.key)[0] == 0
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(home.key.stat().st_mode) == 0o600
+
+
+def test_create_key_needs_an_existing_folder(home: Home) -> None:
+    code, text = home.run("create-key", "--out", home.folder / HIDDEN / "file")
+    assert code == 2
+    assert "folder" in text
+
+
+def test_create_key_stays_out_of_the_data_folder(home: Home) -> None:
+    home.data.mkdir()
+    code, text = home.run("create-key", "--out", home.data / "my.key")
+    assert code == 2
+    assert "outside the data" in text
+    assert list(home.data.iterdir()) == []
+
+
+# rotate-key
+
+
+def test_rotation_with_a_key_file(with_file: Home) -> None:
+    old = read_key_file(with_file.key)
+    code, text = with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")
+    assert code == 0
+    assert "older backups" in text
+    assert f"BILL_COLLECTOR_KEY_FILE to {with_file.new}" in text
+    assert read_key_file(with_file.key) == old
+    assert with_file.opens_with(read_key_file(with_file.new))
+    assert not with_file.opens_with(old)
+
+
+def test_rotation_in_the_keychain(
+    with_keychain: Home, keychain: Keychain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = decode_key(next(iter(keychain.values())))
+    typing(monkeypatch, "yes\n")
+    code, text = with_keychain.run("rotate-key")
+    assert code == 0
+    assert "copy" in text and "keychain" in text and "Older backups" in text
+    (stored,) = keychain.values()
+    assert decode_key(stored) != before
+    assert with_keychain.opens_with(decode_key(stored))
+
+
+def test_rotation_from_the_keychain_to_a_file(with_keychain: Home) -> None:
+    code, text = with_keychain.run("rotate-key", "--new-key-file", with_keychain.new, "--yes")
+    assert code == 0
+    assert "BILL_COLLECTOR_KEY_FILE" in text
+    assert with_keychain.opens_with(read_key_file(with_keychain.new))
+
+
+def test_rotation_with_a_key_file_needs_a_new_file(with_file: Home) -> None:
+    code, text = with_file.run("rotate-key", "--yes")
+    assert code == 2
+    assert "--new-key-file" in text
+    assert with_file.opens_with(read_key_file(with_file.key))
+
+
+@pytest.mark.parametrize("existing", ["new", "old"])
+def test_rotation_never_overwrites_a_key_file(with_file: Home, existing: str) -> None:
+    path = with_file.new if existing == "new" else with_file.key
+    if existing == "new":
+        path.write_text(encode_key(generate_key()))
+    before = path.read_bytes()
+    code, text = with_file.run("rotate-key", "--new-key-file", path, "--yes")
+    assert code == 2
+    assert "exists" in text
+    assert path.read_bytes() == before
+    assert with_file.opens_with(read_key_file(with_file.key))
+
+
+def test_rotation_keeps_the_key_out_of_the_data_folder(with_file: Home) -> None:
+    code, text = with_file.run("rotate-key", "--new-key-file", with_file.data / "n.key", "--yes")
+    assert code == 2
+    assert "outside the data" in text
+    assert not (with_file.data / "n.key").exists()
+
+
+def test_rotation_can_use_a_key_file_made_before(with_file: Home) -> None:
+    assert with_file.run("create-key", "--out", with_file.new)[0] == 0
+    made = read_key_file(with_file.new)
+    code, _ = with_file.run(
+        "rotate-key", "--new-key-file", with_file.new, "--use-existing", "--yes"
+    )
+    assert code == 0
+    assert read_key_file(with_file.new) == made
+    assert with_file.opens_with(made)
+
+
+@pytest.mark.parametrize("new", ["the old one", "missing", "damaged"])
+def test_rotation_refuses_an_unusable_new_key(with_file: Home, new: str) -> None:
+    if new == "the old one":
+        with_file.new.write_bytes(with_file.key.read_bytes())
+        with_file.new.chmod(0o600)
+    elif new == "damaged":
+        with_file.new.touch(mode=0o600)
+    code, _ = with_file.run(
+        "rotate-key", "--new-key-file", with_file.new, "--use-existing", "--yes"
+    )
+    assert code == 2
+    assert with_file.opens_with(read_key_file(with_file.key))
+
+
+class Crash(BaseException):
+    """The process ends here, as far as the data can tell."""
+
+
+@pytest.mark.parametrize(
+    ("place", "when", "in_force"),
+    [
+        ("bill_collector.vault.os.open", "after", "old"),
+        ("bill_collector.vault.os.fsync", "before", "old"),
+        ("bill_collector.cli.write_key_file", "before", "old"),
+        ("bill_collector.cli.write_key_file", "after", "old"),
+        ("bill_collector.cli.Vault.rotate", "before", "old"),
+        ("bill_collector.storage.repo.Repo.replace_secrets", "before", "old"),
+        ("bill_collector.storage.repo.Repo.replace_secrets", "after", "new"),
+        ("bill_collector.cli.Vault.rotate", "after", "new"),
+    ],
+)
+def test_a_crash_during_rotation_leaves_a_usable_key(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch, place: str, when: str, in_force: str
+) -> None:
+    owner, _, name = place.rpartition(".")
+    target: Any = pkgutil.resolve_name(owner)
+    real = getattr(target, name)
+
+    def step(*args: Any, **options: Any) -> Any:
+        if when == "after":
+            real(*args, **options)
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, name, step)
+        with pytest.raises(Crash):
+            cli.main(["rotate-key", "--new-key-file", str(with_file.new), "--yes"])
+    usable = with_file.new if in_force == "new" else with_file.key
+    assert with_file.opens_with(read_key_file(usable))
+    # Trying again never destroys the key in force, and says how to go on.
+    code, text = with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")
+    if with_file.new.exists() and in_force == "old" and code == 2:
+        assert "--use-existing" in text
+    assert with_file.opens_with(
+        read_key_file(with_file.new if code == 0 or in_force == "new" else with_file.key)
+    )
+
+
+def test_a_finished_rotation_is_recognised(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The command was cut short after the database had changed over."""
+    assert with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")[0] == 0
+    code, text = with_file.run(
+        "rotate-key", "--new-key-file", with_file.new, "--use-existing", "--yes"
+    )
+    assert code == 0
+    assert f"BILL_COLLECTOR_KEY_FILE to {with_file.new}" in text
+    assert with_file.opens_with(read_key_file(with_file.new))
+
+
+def test_a_failed_rotation_says_which_key_is_valid(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*args: Any) -> None:
+        raise OSError(HIDDEN)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Repo, "replace_secrets", full)
+        code, text = with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")
+    assert code == 1
+    assert f"still uses {with_file.key}" in text
+    assert with_file.opens_with(read_key_file(with_file.key))
+
+
+# reset-credentials
+
+
+def assert_reset(home: Home) -> None:
+    def check(repo: Repo) -> None:
+        assert repo.list_secrets() == []
+        assert [a.state for a in repo.list_accounts()] == [AccountState.ACTION_REQUIRED]
+        assert [place.label for place in repo.list_locations()] == ["1 Example Street"]
+        assert repo.has_admin()
+        # The next start finds the key the database now expects.
+        Vault(repo, load_or_create_key(home.settings(), repo), clock)
+
+    home.use(check)
+
+
+def test_reset_with_a_lost_keychain_entry(
+    with_keychain: Home, keychain: Keychain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keychain.clear()
+    typing(monkeypatch, "reset credentials\n")
+    code, text = with_keychain.run("reset-credentials")
+    assert code == 0
+    assert "saved passwords" in text and "bills" in text
+    assert_reset(with_keychain)
+    assert len(keychain) == 1
+
+
+def test_reset_needs_more_than_a_yes(with_keychain: Home, monkeypatch: pytest.MonkeyPatch) -> None:
+    typing(monkeypatch, "yes\n")
+    assert with_keychain.run("reset-credentials")[0] == 2
+    assert len(with_keychain.use(Repo.list_secrets)) == 2
+
+
+def test_reset_creates_the_missing_key_file(with_file: Home) -> None:
+    with_file.key.unlink()
+    code, text = with_file.run("reset-credentials", "--yes")
+    assert code == 0
+    assert str(with_file.key) in text
+    assert_reset(with_file)
+
+
+def test_reset_uses_a_new_key_file(with_file: Home) -> None:
+    with_file.key.unlink()
+    assert with_file.run("create-key", "--out", with_file.key)[0] == 0
+    before = with_file.key.read_bytes()
+    assert with_file.run("reset-credentials", "--yes")[0] == 0
+    assert with_file.key.read_bytes() == before
+    assert_reset(with_file)
+
+
+@pytest.mark.parametrize("why", ["damaged", "no folder", "a key instead of a path"])
+def test_reset_changes_nothing_without_a_new_key(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    monkeypatch.chdir(with_file.folder)
+    old = read_key_file(with_file.key)
+    if why == "damaged":
+        with_file.key.write_text("damaged")
+    elif why == "no folder":
+        monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.folder / "none" / "k"))
+    else:
+        monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", encode_key(generate_key()))
+    files = set(with_file.folder.iterdir())
+    code, text = with_file.run("reset-credentials", "--yes")
+    assert code == 2
+    assert "Nothing was changed" in text
+    assert set(with_file.folder.iterdir()) == files
+    assert with_file.opens_with(old)
+
+
+def test_reset_changes_nothing_while_the_keychain_is_locked(
+    with_keychain: Home, keychain: Keychain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key may not be lost at all."""
+
+    def locked() -> None:
+        raise RuntimeError("locked")
+
+    key = decode_key(next(iter(keychain.values())))
+    with monkeypatch.context() as patch:
+        patch.setattr("keyring.get_keyring", locked)
+        code, text = with_keychain.run("reset-credentials", "--yes")
+    assert code == 2
+    assert "Nothing was changed" in text
+    assert with_keychain.opens_with(key)
+
+
+def test_moving_from_a_key_file_to_the_keychain(
+    with_file: Home, keychain: Keychain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BILL_COLLECTOR_KEY_FILE")
+    assert with_file.run("reset-credentials", "--yes")[0] == 0
+    assert_reset(with_file)
+    assert len(keychain) == 1
+    assert with_file.key.is_file()
+
+
+# reset-admin
+
+
+def test_reset_admin_ends_every_session(with_file: Home, monkeypatch: pytest.MonkeyPatch) -> None:
+    typing(monkeypatch, "yes\n")
+    code, text = with_file.run("reset-admin")
+    assert code == 0
+    assert "setup token" in text
+    assert not with_file.use(Repo.has_admin)
+    assert with_file.use(lambda repo: repo.get_session("token-hash")) is None
+    assert with_file.opens_with(read_key_file(with_file.key))
+
+
+# backup
+
+
+def test_backup_beside_a_running_app(with_file: Home, lock: None) -> None:
+    out = with_file.folder / "copy.db"
+    engine = open_database(with_file.data)
+    try:
+        # Not yet in the main file, only in the write-ahead log.
+        Repo(engine).add_household("Written just now")
+        code, text = with_file.run("backup", "--out", out)
+    finally:
+        engine.dispose()
+    assert code == 0
+    assert "key" in text
+    with closing(sqlite3.connect(out)) as copy:
+        names = {row[0] for row in copy.execute("SELECT name FROM household")}
+    assert names == {"Home", "Written just now"}
+    content = out.read_bytes()
+    key = read_key_file(with_file.key)
+    assert key not in content and encode_key(key).encode() not in content
+
+
+def test_backup_never_overwrites(with_file: Home) -> None:
+    out = with_file.folder / "copy.db"
+    out.write_text("precious")
+    code, text = with_file.run("backup", "--out", out)
+    assert code == 2
+    assert "exists" in text
+    assert out.read_text() == "precious"
+
+
+@pytest.mark.parametrize("out", ["none/copy.db", "data/bill-collector.db-wal"])
+def test_backup_refuses_a_useless_place(with_file: Home, out: str) -> None:
+    code, _ = with_file.run("backup", "--out", with_file.folder / out)
+    assert code == 2
+    assert not (with_file.folder / out).exists()
+
+
+# serve, up to where the server starts
+
+
+@pytest.mark.parametrize(
+    ("changes", "warned"),
+    [
+        ({}, False),
+        ({"HOST": "::1"}, False),
+        ({"HOST": ANYWHERE}, True),
+        ({"HOST": "192.168.1.5"}, True),
+        ({"HOST": ANYWHERE, "PUBLIC_URL": "https://bills.lan"}, False),
+        ({"HOST": ANYWHERE, "PUBLISHED_LOCALLY": "true"}, False),
+        (
+            {"HOST": ANYWHERE, "PUBLISHED_LOCALLY": "true", "PUBLIC_URL": "http://bills.lan"},
+            True,
+        ),
+    ],
+)
+def test_warning_about_an_unencrypted_way_in(
+    home: Home, monkeypatch: pytest.MonkeyPatch, changes: dict[str, str], warned: bool
+) -> None:
+    for name, value in changes.items():
+        monkeypatch.setenv(f"BILL_COLLECTOR_{name}", value)
+    # Without a key file the command ends before it listens anywhere.
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(home.folder / "missing"))
+    code, text = home.run("serve")
+    assert code == 2
+    assert ("not encrypted" in text) == warned
+
+
+def test_first_start_without_a_key_file_says_how_to_make_one(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(home.key))
+    code, text = home.run("serve")
+    assert code == 2
+    assert "missing" in text and "create-key" in text
+    assert "reset-credentials" not in text
+
+
+def test_first_start_with_a_damaged_key_file_only_names_that(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home.key.touch(mode=0o600)
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(home.key))
+    code, text = home.run("serve")
+    assert code == 2
+    assert "malformed" in text and "create-key" not in text
+
+
+def test_start_with_the_wrong_key_says_what_to_do(with_file: Home) -> None:
+    right = read_key_file(with_file.key)
+    with_file.key.unlink()
+    with_file.run("create-key", "--out", with_file.key)
+    code, text = with_file.run("serve")
+    assert code == 2
+    assert "does not match" in text and "reset-credentials" in text and "rotate-key" in text
+    assert with_file.opens_with(right)
+
+
+def test_a_database_of_a_newer_version_is_refused(with_file: Home) -> None:
+    with closing(sqlite3.connect(with_file.data / "bill-collector.db")) as raw, raw:
+        raw.execute("UPDATE alembic_version SET version_num = 'from-the-future'")
+    code, text = with_file.run("serve")
+    assert code == 2
+    assert "newer version" in text
+
+
+def test_a_damaged_database_is_not_touched(home: Home) -> None:
+    home.data.mkdir()
+    path = home.data / "bill-collector.db"
+    path.write_bytes(b"this is not a database at all" * 100)
+    before = path.read_bytes()
+    code, text = home.run("serve")
+    assert code == 2
+    assert "cannot be opened" in text
+    assert path.read_bytes() == before
+
+
+@POSIX_ONLY
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root may write anywhere")
+def test_a_data_folder_of_someone_else_is_explained(home: Home) -> None:
+    home.data.mkdir()
+    home.folder.chmod(0o500)
+    try:
+        code, text = home.run("create-key", "--out", home.key)
+        assert code == 2 and "folder" in text
+    finally:
+        home.folder.chmod(0o700)

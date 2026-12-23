@@ -26,3 +26,6 @@ site/
 
 # Throwaway database of the alembic command
 /alembic-dev.db
+
+# Encryption keys of a local Docker installation, see compose.yaml
+/secrets/

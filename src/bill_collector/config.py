@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default_factory=_default_data_dir)
     key_file: Path | None = Field(default=None, repr=False)
     host: str = "127.0.0.1"
+    # For a container whose port is published on this machine only, as compose.yaml does.
+    published_locally: bool = False
     port: int = 8080
     public_url: str = "http://localhost:8080"
     allowed_hosts: list[str] = ["localhost", "127.0.0.1"]
@@ -84,11 +86,23 @@ class Settings(BaseSettings):
             ip_network(item)
         return value
 
+    def in_data_dir(self, path: Path) -> bool:
+        """Whether the path leads into the data folder, where no key may be.
+
+        A copy of the data folder must not carry the key that decrypts it.
+        """
+        return path.resolve().is_relative_to(self.data_dir.resolve())
+
     @model_validator(mode="after")
     def _key_file_is_kept_apart(self) -> Self:
-        # A copy of the data folder must not carry the key that decrypts it.
-        if self.key_file and self.key_file.resolve().is_relative_to(self.data_dir.resolve()):
+        if self.key_file and self.in_data_dir(self.key_file):
             raise ValueError("key_file must be outside the data directory")
+        return self
+
+    @model_validator(mode="after")
+    def _public_url_follows_the_port(self) -> Self:
+        if "public_url" not in self.model_fields_set:
+            self.public_url = f"http://localhost:{self.port}".removesuffix(":80")
         return self
 
     @model_validator(mode="after")

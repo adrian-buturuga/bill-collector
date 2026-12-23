@@ -49,6 +49,16 @@ def tests(session: nox.Session) -> None:
 
 
 @nox.session
+def image(session: nox.Session) -> None:
+    """Build the Docker image and test it in containers.
+
+    Not part of the default gate: it needs Docker, downloads the base image and the
+    dependencies, and takes minutes.
+    """
+    _module(session, "pytest", "tests/image", "-m", "image", "-rs")
+
+
+@nox.session
 def security(session: nox.Session) -> None:
     """Scan the code and the dependencies for known security problems."""
     sources = [name for name in ("src", "tools") if Path(name).is_dir()]

@@ -3,7 +3,9 @@
 A self-hosted app that collects household bills from Romanian providers and shows
 what has to be paid. It only reads from providers; it never pays anything.
 
-Early development: there is nothing to run yet.
+Early development: the application runs, but real providers are still missing.
+`compose.yaml` explains how to run it with Docker, and `bill-collector --help` lists the
+commands of an installed copy.
 
 ## Development
 

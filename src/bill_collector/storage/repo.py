@@ -838,15 +838,25 @@ def _tighten_folder(folder: Path) -> None:
         _log.warning("data folder belongs to another user and is open to others; mode unchanged")
 
 
-def _private_database_file(data_dir: Path) -> Path:
-    """Create the folder and file readable by their owner only (Windows ignores modes).
-
-    SQLite gives new WAL files the mode of the database file; leftover ones are tightened.
-    """
+def private_folder(data_dir: Path) -> Path:
+    """Create the data folder for its owner only (Windows ignores modes)."""
     folder = data_dir.resolve()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     _tighten_folder(folder)
-    path = folder / _DATABASE
+    return folder
+
+
+def database_path(data_dir: Path) -> Path:
+    """Where the database is, whether it exists or not."""
+    return data_dir.resolve() / _DATABASE
+
+
+def _private_database_file(data_dir: Path) -> Path:
+    """Create the folder and file readable by their owner only.
+
+    SQLite gives new WAL files the mode of the database file; leftover ones are tightened.
+    """
+    path = private_folder(data_dir) / _DATABASE
     path.touch(mode=0o600)
     path.chmod(0o600)
     for suffix in ("-wal", "-shm"):

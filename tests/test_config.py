@@ -39,6 +39,13 @@ def test_values_come_from_prefixed_environment(monkeypatch: pytest.MonkeyPatch) 
     assert s.port == 9000 and s.allowed_hosts == ["bills.lan"]
 
 
+def test_public_address_follows_the_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_PORT", "9000")
+    assert Settings().public_url == "http://localhost:9000"
+    assert Settings(port=80).public_url == "http://localhost"
+    assert Settings(public_url="http://localhost:8080").public_url == "http://localhost:8080"
+
+
 @pytest.mark.parametrize("relative", ["key", "nested/key", "../data/key", "."])
 def test_key_file_inside_data_dir_is_rejected(tmp_path: Path, relative: str) -> None:
     data_dir = tmp_path / "data"

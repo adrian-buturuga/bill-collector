@@ -80,6 +80,20 @@ def decode_key(text: str) -> bytes:
     raise VaultError("malformed key: expected 32 bytes as URL-safe base64")
 
 
+def current_user() -> str:
+    """How to call the user this process runs as; in a container only the number is known."""
+    if sys.platform == "win32":
+        return "this user"
+    return f"this user (UID {os.geteuid()})"
+
+
+def _denied(path: Path, setting: str) -> str:
+    text = f"the key file set by {setting} cannot be read by {current_user()}"
+    if path.is_relative_to(_SECRET_MOUNT):
+        text += "; the comments in compose.yaml say how to let the container read it"
+    return text
+
+
 def read_key_file(path: Path, setting: str = "BILL_COLLECTOR_KEY_FILE") -> bytes:
     """Read a key file, refusing one that other users can access.
 
@@ -88,12 +102,19 @@ def read_key_file(path: Path, setting: str = "BILL_COLLECTOR_KEY_FILE") -> bytes
     may be a key pasted by mistake.
     """
     content = None
-    with suppress(OSError):
+    denied = False
+    try:
         path = path.resolve()
         if path.is_file():
             with path.open("rb") as file:
                 mode = os.fstat(file.fileno()).st_mode
                 content = file.read(_KEY_FILE_LIMIT)
+    except PermissionError:
+        denied = True
+    except OSError:
+        pass
+    if denied:
+        raise VaultError(_denied(path, setting))
     if content is None:
         raise VaultError(f"the key file set by {setting} is missing or cannot be read")
     exposed = sys.platform != "win32" and stat.S_IMODE(mode) & 0o077
@@ -101,6 +122,52 @@ def read_key_file(path: Path, setting: str = "BILL_COLLECTOR_KEY_FILE") -> bytes
         raise VaultError(f"key file {path} is open to other users; run: chmod 600 {path}")
     # Latin-1 accepts any byte, so decode_key gives the only error there is.
     return decode_key(content.decode("latin-1"))
+
+
+def _keep(descriptor: int, content: bytes) -> None:
+    """Write and close, and return only when the content is on disk."""
+    with os.fdopen(descriptor, "wb") as file:
+        file.write(content)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _sync_folder(folder: Path) -> None:
+    """See new names in a folder safely on disk, where the system has a way to ask for it."""
+    if sys.platform != "win32":
+        with suppress(OSError):
+            descriptor = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+
+def write_key_file(path: Path, key: bytes) -> None:
+    """Write a key to a new file for its owner only; an existing file is never touched.
+
+    When this returns, the file is on disk and was read back, so data may depend on it.
+    """
+    content = encode_key(key).encode() + b"\n"
+    try:
+        # Exclusive: also refuses a link, and a file that appears at the last moment.
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise VaultError("the file exists already, and a key file is never overwritten") from None
+    except OSError:
+        raise VaultError(
+            "cannot create the key file: its folder must exist and be writable"
+        ) from None
+    try:
+        _keep(descriptor, content)
+        kept = path.read_bytes().split() == content.split()
+    except OSError:
+        kept = False
+    if not kept:
+        with suppress(OSError):
+            path.unlink()
+        raise VaultError("cannot write the key file; is the disk full?")
+    _sync_folder(path.parent)
 
 
 # Sealing
@@ -275,6 +342,11 @@ def _promote(database_id: str, key: bytes) -> bool:
             _in_keychain(lambda backend: backend.delete_password(pending, _USERNAME))
         return True
     return False
+
+
+def check_keychain() -> None:
+    """Raise :class:`VaultError` unless the system keychain can be used at the moment."""
+    _read_entry(_CURRENT)
 
 
 def _database_id(repo: Repo) -> str:

@@ -18,6 +18,8 @@ dependencies = [
     # The telemetry option that create_app turns off exists since 0.142. Releases before 0.165.2
     # import a module that current OpenTelemetry deprecates, which our tests treat as an error.
     "fastapi>=0.165.2",
+    # The first release with preserve_lock_file.
+    "filelock>=3.30",
     "httpx>=0.28",
     "jinja2>=3.1",
     "keyring>=25",
@@ -29,7 +31,12 @@ dependencies = [
     "uvicorn>=0.34",
 ]
 
+[project.scripts]
+bill-collector = "bill_collector.cli:main"
+
 [dependency-groups]
+# What the build backend needs, locked, so that the image is built without isolation.
+build = ["hatchling>=1.27"]
 dev = [
     "bandit[toml]>=1.8",
     "defusedxml>=0.7.1",
@@ -64,8 +71,9 @@ select = ["E", "F", "B", "S", "C90", "UP", "SIM", "ASYNC", "DTZ", "D1"]
 max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
-# Tests need no docstrings, and pytest is built around plain asserts (S101).
-"tests/**" = ["D1", "S101"]
+# Tests need no docstrings, pytest is built around plain asserts (S101), and the commands that
+# tests start are fixed in the tests themselves (S603).
+"tests/**" = ["D1", "S101", "S603"]
 "src/bill_collector/storage/migrations/**" = ["D1"]
 
 [tool.mypy]
@@ -78,7 +86,9 @@ plugins = ["pydantic.mypy"]
 testpaths = ["tests"]
 # The discovery scripts are run as files, not installed.
 pythonpath = ["tools/discovery"]
-addopts = ["--strict-markers", "--strict-config"]
+# The image tests build and start containers, which takes minutes: python -m uv run nox -s image
+addopts = ["--strict-markers", "--strict-config", "-m", "not image"]
+markers = ["image: builds the Docker image and starts containers"]
 filterwarnings = ["error"]
 xfail_strict = true
 

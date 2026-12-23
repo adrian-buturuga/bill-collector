@@ -26,6 +26,10 @@ from bill_collector.web.rendering import Cookies, Renderer
 from bill_collector.web.shield import STATIC_PATH, Shield
 from bill_collector.web.signin import SignIns
 
+# Seconds. The scheduler gives running checks as long, and both together must fit into the
+# 30 seconds after which compose.yaml has the application killed.
+_STOP_WAIT = 10
+
 health = APIRouter()
 
 
@@ -128,4 +132,6 @@ def server_config(app: FastAPI, settings: Settings) -> uvicorn.Config:
         # The application decides itself which proxies to believe.
         proxy_headers=False,
         ws="none",
+        # A request may take longer, but must not hold up the end of the application.
+        timeout_graceful_shutdown=_STOP_WAIT,
     )

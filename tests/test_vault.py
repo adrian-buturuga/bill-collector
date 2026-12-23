@@ -1,4 +1,5 @@
 import base64
+import os
 import sys
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from keyring.backends import fail, null
 from keyring.core import load_keyring
 from sqlalchemy import Engine
 
+from bill_collector import vault
 from bill_collector.config import Settings
 from bill_collector.storage.repo import Account, NotFoundError, Repo, SecretKind, open_database
 from bill_collector.vault import (
@@ -453,7 +455,70 @@ def test_mounted_secret_may_be_open_but_not_point_elsewhere(
             load_or_create_key(with_key_file(settings, path), repo)
 
 
+def test_unreadable_key_file_is_not_called_missing(
+    settings: Settings, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As in a container whose user may not read the owner's file."""
+
+    def denied(*args: Any, **options: Any) -> Any:
+        raise PermissionError
+
+    path = write_key_file(tmp_path / "key", encode_key(KEY).encode())
+    monkeypatch.setattr(Path, "open", denied)
+    with pytest.raises(VaultError, match=r"cannot be read by this user( \(UID \d+\))?$"):
+        load_or_create_key(with_key_file(settings, path), repo)
+    monkeypatch.setattr("bill_collector.vault._SECRET_MOUNT", tmp_path)
+    with pytest.raises(VaultError, match=r"compose\.yaml"):
+        load_or_create_key(with_key_file(settings, path), repo)
+
+
+def test_new_key_file_is_flushed_and_read_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flushed: list[int] = []
+    real = os.fsync
+
+    def fsync(descriptor: int) -> None:
+        flushed.append(os.fstat(descriptor).st_size)
+        real(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    vault.write_key_file(tmp_path / "key", KEY)
+    # The whole key, not an empty file, was there when it was flushed.
+    assert flushed[0] == 45
+    assert vault.read_key_file(tmp_path / "key") == KEY
+
+
+@pytest.mark.parametrize("fault", ["disk full", "content lost"])
+def test_unusable_new_key_file_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    def full(descriptor: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    def lost(path: Path) -> bytes:
+        return b""
+
+    if fault == "disk full":
+        monkeypatch.setattr(os, "fsync", full)
+    else:
+        monkeypatch.setattr(Path, "read_bytes", lost)
+    with pytest.raises(VaultError, match="cannot write the key file"):
+        vault.write_key_file(tmp_path / "key", KEY)
+    assert not (tmp_path / "key").exists()
+
+
 # Keychain
+
+
+def test_checking_the_keychain_changes_nothing(
+    keychain: Keychain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault.check_keychain()
+    assert not keychain
+    monkeypatch.setattr(keyring, "get_keyring", fail.Keyring)
+    with pytest.raises(VaultError, match="keychain"):
+        vault.check_keychain()
 
 
 def test_first_start_creates_one_key(settings: Settings, repo: Repo, keychain: Keychain) -> None:

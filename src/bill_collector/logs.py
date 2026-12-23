@@ -21,6 +21,8 @@ _TEMPLATE_LIMIT = 200
 
 # These print URLs, rows of the database or request details when allowed to be chatty.
 _THIRD_PARTY = ("httpx", "httpcore", "sqlalchemy", "asyncio", "uvicorn.access")
+# Their progress reports say nothing once the values are left out of them.
+_NOISY = ("alembic", "uvicorn.error")
 
 
 def _escape(text: str) -> str:
@@ -141,5 +143,5 @@ def configure_logging(level: int = logging.INFO, stream: TextIO | None = None) -
         logger.handlers = []
         logger.propagate = True
         logger.setLevel(logging.NOTSET)
-    for name in _THIRD_PARTY:
+    for name in (*_THIRD_PARTY, *_NOISY):
         logging.getLogger(name).setLevel(max(level, logging.WARNING))
