@@ -26,7 +26,7 @@ from bill_collector.connectors.base import (
 )
 from bill_collector.connectors.registry import Registry
 from bill_collector.domain.bills import LocationFacts
-from bill_collector.runner import Runner
+from bill_collector.runner import Refresh, Runner
 from bill_collector.scheduler import Scheduler, can_check_now, next_action, slot_for
 from bill_collector.storage.repo import (
     Account,
@@ -71,7 +71,7 @@ def decide(
     keep_alive: timedelta | None = None,
     saved: datetime | None = None,
     kept: datetime | None = None,
-    answer: tuple[datetime, ErrorCategory] | None = None,
+    answer: tuple[datetime, Refresh | ErrorCategory] | None = None,
 ) -> str | None:
     return next_action(
         account(state),
@@ -349,6 +349,36 @@ def test_a_session_saved_far_in_the_future_is_still_kept_alive() -> None:
     ahead = NOW + 365 * DAY
     assert decide(runs, NOW, keep_alive=HOUR, saved=ahead) == "keep_alive"
     assert decide(runs, NOW, keep_alive=HOUR, saved=ahead, kept=NOW) is None
+
+
+# A finish time from a wrong clock
+
+
+@pytest.mark.parametrize("took", [365 * DAY, -365 * DAY, HOUR + MINUTE])
+def test_an_implausible_finish_time_is_not_trusted(took: timedelta) -> None:
+    blocked = run(SLOT - 10 * MINUTE, RunOutcome.FAILED, ErrorCategory.BLOCKED, took=took)
+    end = blocked.started_at + 6 * HOUR
+    assert decide([blocked], end - MINUTE) is None
+    assert decide([blocked], end) == "check"
+    assert decide([blocked], end - MINUTE, keep_alive=HOUR, saved=SLOT - DAY) is None
+    down = run(SLOT, RunOutcome.FAILED, ErrorCategory.PROVIDER_UNAVAILABLE, took=took)
+    assert decide([down], SLOT + 4 * MINUTE) is None
+    assert decide([down], SLOT + 5 * MINUTE) == "check"
+
+
+def test_a_check_of_up_to_an_hour_counts_from_its_finish() -> None:
+    down = run(SLOT, RunOutcome.FAILED, ErrorCategory.PROVIDER_UNAVAILABLE, took=HOUR)
+    assert decide([down], SLOT + HOUR + 4 * MINUTE) is None
+    assert decide([down], SLOT + HOUR + 5 * MINUTE) == "check"
+
+
+def test_an_answer_dated_far_ahead_is_ignored() -> None:
+    runs = [run(SLOT)]
+    for result in (Refresh.REFUSED, ErrorCategory.BLOCKED):
+        far = (NOW + 365 * DAY, result)
+        assert decide(runs, NOW, keep_alive=HOUR, saved=NOW - DAY, answer=far) == "keep_alive"
+        near = (NOW + HOUR, result)
+        assert decide(runs, NOW, keep_alive=HOUR, saved=NOW - DAY, answer=near) is None
 
 
 # The loop
@@ -805,7 +835,7 @@ def test_unknown_connectors_and_database_errors_do_not_stop_the_loop(
         await world.time.advance(30)
         assert world.scripted.fetched == ["fine"]
         world.repo.no_runs.clear()
-        await world.time.advance(30)
+        await world.time.advance(300)
         assert world.scripted.fetched == ["fine", "broken"]
         await world.finish(task)
 
@@ -865,6 +895,50 @@ def test_many_runs_ahead_of_the_clock_do_not_cause_repeated_checks(world: World)
             await world.time.advance(30)
         assert world.scripted.fetched == ["first"]
         assert not world.scheduler.check_now(account_id)
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_a_clock_that_jumps_during_a_blocked_check_does_not_stop_the_checks(
+    world: World,
+) -> None:
+    account_id = world.account("first")
+    world.scripted.failing.add("first")
+    world.scripted.category = ErrorCategory.BLOCKED
+
+    async def script() -> None:
+        held = world.hold("first")
+        task = await world.start()
+        world.time.now += 365 * DAY
+        held.set()
+        await settle()
+        world.time.now -= 365 * DAY
+        world.scripted.failing.clear()
+        await world.time.advance(DAY.total_seconds())
+        assert world.scripted.fetched == ["first", "first"]
+        await world.finish(task)
+
+    play(world, script)
+    assert [item.outcome for item in world.runs(account_id)] == [RunOutcome.OK, RunOutcome.FAILED]
+
+
+def test_an_error_while_looking_is_not_repeated_for_five_minutes(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken = world.account("broken")
+    world.repo.no_runs.add(broken)
+
+    def reports() -> int:
+        return caplog.messages.count("could not tell what is due")
+
+    async def script() -> None:
+        task = await world.start()
+        for _ in range(9):
+            await world.time.advance(30)
+        assert reports() == 1
+        await world.time.advance(30)
+        assert reports() == 2
         await world.finish(task)
 
     play(world, script)

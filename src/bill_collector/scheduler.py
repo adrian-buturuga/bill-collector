@@ -37,6 +37,8 @@ _REFUSALS = frozenset({ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED})
 _STAND_OFF = timedelta(hours=6)
 # After an error of our own, so that a fault such as a full disk is not met every look.
 _HOLD = timedelta(minutes=5)
+# Longer than any check can take, so a finish time beyond it comes from a wrong clock.
+_LONGEST = timedelta(hours=1)
 # Covers every attempt that can start within the stand-off.
 _ENOUGH = 32
 
@@ -78,7 +80,11 @@ def _temporary(run: CheckRun) -> bool:
 
 
 def _over(run: CheckRun) -> datetime:
-    return run.finished_at or run.started_at
+    """When a run ended, or its start if the recorded end cannot be right."""
+    finished = run.finished_at
+    if finished is None or not timedelta() <= finished - run.started_at <= _LONGEST:
+        return run.started_at
+    return finished
 
 
 def _check_due(
@@ -110,12 +116,19 @@ def _standing_off(
     if answer is None:
         return False
     answered, result = answer
-    return result in _REFUSALS and answered <= now + _AHEAD and now < answered + _STAND_OFF
+    return result in _REFUSALS and now < answered + _STAND_OFF
 
 
 def _unrenewed(session_saved: datetime, answer: tuple[datetime, KeepAlive] | None) -> bool:
     """Whether the session a refresh was refused for is still the latest one."""
     return answer is not None and answer[1] is Refresh.REFUSED and session_saved <= answer[0]
+
+
+def _trusted(
+    answer: tuple[datetime, KeepAlive] | None, now: datetime
+) -> tuple[datetime, KeepAlive] | None:
+    """The answer, unless it is dated so far ahead that the clock must have been wrong."""
+    return answer if answer is not None and answer[0] <= now + _AHEAD else None
 
 
 def next_action(
@@ -138,6 +151,7 @@ def next_action(
     if account.state in PAUSED:
         return None
     runs = _believable(runs, now)
+    last_answer = _trusted(last_answer, now)
     if _standing_off(runs, now, last_answer):
         return None
     if _check_due(account.id, runs, now, window):
@@ -251,6 +265,7 @@ class Scheduler:
                 last_answer=self._answers.get(account.id),
             )
         except Exception as error:
+            self._held[account.id] = self._clock() + _HOLD
             self._report("could not tell what is due", account, error)
             return None
 
