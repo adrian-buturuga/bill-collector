@@ -22,6 +22,7 @@ from bill_collector.domain.money import Money
 from bill_collector.storage.repo import (
     Account,
     AccountState,
+    DuplicateIdError,
     HouseholdInUseError,
     NotFoundError,
     Repo,
@@ -168,9 +169,11 @@ def test_two_accounts_keep_their_own_locations(repo: Repo, account: Account) -> 
 def test_duplicate_ids_are_refused_and_nothing_is_saved(
     repo: Repo, account: Account, items: list[LocationFacts]
 ) -> None:
-    with pytest.raises(ValueError, match="twice"):
+    with pytest.raises(DuplicateIdError, match="twice") as error:
         repo.save_locations(account.id, items, NOW)
 
+    assert isinstance(error.value, ValueError)
+    assert not any(value in str(error.value) for value in ("b1", "b2", "loc1"))
     assert repo.list_locations() == [] and repo.list_bills() == []
 
 
@@ -556,12 +559,37 @@ def test_new_data_is_private(tmp_path: Path, umask: int) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
-def test_loose_database_file_is_tightened_and_existing_folder_left(tmp_path: Path) -> None:
-    open_database(tmp_path).dispose()
+def test_loose_folder_and_files_are_tightened(tmp_path: Path) -> None:
+    running = open_database(tmp_path)
+    Repo(running).add_household("Home")
+    names = ["bill-collector.db" + suffix for suffix in ("", "-wal", "-shm")]
     tmp_path.chmod(0o750)
-    (tmp_path / "bill-collector.db").chmod(0o644)
+    for name in names:
+        (tmp_path / name).chmod(0o644)
 
     open_database(tmp_path).dispose()
 
-    assert stat.S_IMODE((tmp_path / "bill-collector.db").stat().st_mode) == 0o600
-    assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o750
+    assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o700
+    assert [stat.S_IMODE((tmp_path / name).stat().st_mode) for name in names] == [0o600] * 3
+    running.dispose()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+@pytest.mark.parametrize(("mode", "warned"), [(0o750, True), (0o700, False)])
+def test_folder_of_another_user_is_left_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: int,
+    warned: bool,
+) -> None:
+    tmp_path.chmod(mode)
+    someone_else = tmp_path.stat().st_uid + 1
+    monkeypatch.setattr(os, "getuid", lambda: someone_else)
+
+    open_database(tmp_path).dispose()
+
+    assert stat.S_IMODE(tmp_path.stat().st_mode) == mode
+    records = [r for r in caplog.records if r.name.startswith("bill_collector")]
+    assert [r.levelno for r in records] == ([logging.WARNING] if warned else [])
+    assert str(tmp_path) not in caplog.text and tmp_path.name not in caplog.text

@@ -4,11 +4,14 @@ Calls are synchronous and short. Writes take SQLite's write lock up front, so wh
 method reads inside its transaction cannot change before it writes.
 """
 
+import logging
+import os
 import re
 import secrets
-import sqlite3
+import sys
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum, auto
@@ -26,9 +29,7 @@ from sqlalchemy import (
     Table,
     and_,
     case,
-    create_engine,
     delete,
-    event,
     func,
     literal_column,
     select,
@@ -36,11 +37,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import ConnectionPoolEntry
 from sqlalchemy.sql.dml import Delete, Update
 
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
+from bill_collector.storage.engine import IMMEDIATE, sqlite_engine
 from bill_collector.storage.tables import (
     account,
     bill,
@@ -53,7 +54,7 @@ from bill_collector.storage.tables import (
 from bill_collector.storage.tables import meta as meta_table
 
 _DATABASE = "bill-collector.db"
-_IMMEDIATE = "sqlite_immediate"
+_log = logging.getLogger(__name__)
 
 SecretKind = Literal["credentials", "session"]
 
@@ -80,6 +81,10 @@ class RunOutcome(StrEnum):
 
 class NotFoundError(LookupError):
     """The row to read or change does not exist."""
+
+
+class DuplicateIdError(ValueError):
+    """A snapshot names the same location, or the same bill of one location, twice."""
 
 
 class HouseholdInUseError(ValueError):
@@ -191,7 +196,7 @@ def _require_unique(ids: Iterable[str], what: str) -> None:
     # Merging the two would silently drop one of them, and with it possibly a debt.
     seen = list(ids)
     if len(seen) != len(set(seen)):
-        raise ValueError(f"the same {what} was given twice")
+        raise DuplicateIdError(f"the same {what} was given twice")
 
 
 def _money_columns(prefix: str, amount: Money | None) -> dict[str, Any]:
@@ -313,7 +318,7 @@ class Repo:
     def __init__(self, engine: Engine) -> None:
         """Use an engine made by :func:`open_database`."""
         self._engine = engine
-        self._writer = engine.execution_options(**{_IMMEDIATE: True})
+        self._writer = engine.execution_options(**{IMMEDIATE: True})
 
     def _rows(self, query: Any) -> Sequence[RowMapping]:
         with self._engine.connect() as connection:
@@ -562,47 +567,51 @@ class Repo:
             _upsert_meta(connection, key, value)
 
 
-def _configure_connection(
-    dbapi_connection: sqlite3.Connection, record: ConnectionPoolEntry
-) -> None:
-    # sqlite3 would otherwise start transactions late and on its own; see _begin.
-    dbapi_connection.isolation_level = None
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.close()
-
-
-def _begin(connection: Connection) -> None:
-    immediate = connection.get_execution_options().get(_IMMEDIATE)
-    connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
+def _tighten_folder(folder: Path) -> None:
+    """Make our own folder private; another user's, such as a mounted volume, is left."""
+    if sys.platform == "win32":
+        return
+    status = folder.stat()
+    if status.st_uid == os.getuid():
+        folder.chmod(0o700)
+    elif status.st_mode & 0o077:
+        _log.warning("data folder belongs to another user and is open to others; mode unchanged")
 
 
 def _private_database_file(data_dir: Path) -> Path:
     """Create the folder and file readable by their owner only (Windows ignores modes).
 
-    An existing folder is left as it is; it may be a mounted volume we do not own.
-    SQLite gives its WAL files the mode of the database file.
+    SQLite gives new WAL files the mode of the database file; leftover ones are tightened.
     """
     folder = data_dir.resolve()
-    if not folder.exists():
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        folder.chmod(0o700)  # the umask may have removed owner bits
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _tighten_folder(folder)
     path = folder / _DATABASE
     path.touch(mode=0o600)
     path.chmod(0o600)
+    for suffix in ("-wal", "-shm"):
+        with suppress(FileNotFoundError):
+            path.with_name(_DATABASE + suffix).chmod(0o600)
     return path
+
+
+def migration_config() -> Config:
+    """Where the revisions are, wherever the package is installed."""
+    config = Config()
+    config.set_main_option("script_location", "bill_collector.storage:migrations")
+    return config
 
 
 def open_database(data_dir: Path) -> Engine:
     """Open the database in ``data_dir``, creating and migrating it as needed."""
     url = URL.create("sqlite", database=str(_private_database_file(data_dir)))
-    engine = create_engine(url, hide_parameters=True)
-    event.listen(engine, "connect", _configure_connection)
-    event.listen(engine, "begin", _begin)
-    config = Config()
-    config.set_main_option("script_location", "bill_collector.storage:migrations")
-    with engine.execution_options(**{_IMMEDIATE: True}).begin() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = sqlite_engine(url)
+    config = migration_config()
+    try:
+        with engine.execution_options(**{IMMEDIATE: True}).connect() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+    except BaseException:
+        engine.dispose()
+        raise
     return engine
