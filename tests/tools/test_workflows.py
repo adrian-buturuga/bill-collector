@@ -107,9 +107,14 @@ def test_scripts_take_no_text_from_the_event() -> None:
     assert [where for where, step in steps() if "${{" in step.get("run", "")] == []
 
 
-def test_only_the_nightly_scan_needs_an_exception_for_every_finding() -> None:
-    using = [path.name for path in WORKFLOWS if "--needs-exceptions" in path.read_text("utf-8")]
-    assert using == ["nightly.yml"]
+def test_all_scans_but_those_of_a_pull_request_need_an_exception_for_every_finding() -> None:
+    scans = [
+        (where, step["run"]) for where, step in steps() if "nox -s scan" in step.get("run", "")
+    ]
+    strict = [where for where, command in scans if "--needs-exceptions" in command]
+    lenient = [where for where, command in scans if "--needs-exceptions" not in command]
+    assert strict == ["nightly.yml: image", "release.yml: build", "release.yml: build"]
+    assert lenient and all(where.startswith("ci.yml: ") for where in lenient)
 
 
 def test_the_one_required_check_waits_for_every_job() -> None:

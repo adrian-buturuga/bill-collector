@@ -39,7 +39,9 @@ _PAGES = ("/", "/bills", "/accounts", "/health", "/settings", "/accounts/{accoun
 _NO_BROWSER = {"id": 40026, "name": "DOM XSS", "threshold": "off"}
 # A false alarm, for one field or another: the throttle answers later attempts otherwise than the
 # first, which this rule takes for the effect of its condition. No query gets anything from this
-# form. The other rules for SQL still try it. See docs/security/2026-m1-review.md.
+# form. The other rules for SQL are made for other databases than SQLite, and the throttle stops
+# most of their attempts, so ZAP does not guard this form. What does is in the default gate: Ruff
+# S608 and Bandit B608 refuse SQL put together from text. See docs/security/2026-m1-review.md.
 _FALSE_ALARMS = [
     {
         "ruleId": 40018,

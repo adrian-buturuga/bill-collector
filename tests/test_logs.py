@@ -2,12 +2,14 @@ import asyncio
 import io
 import logging
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
+from bill_collector.domain.bills import today_in_bucharest
 from bill_collector.domain.money import Money
-from bill_collector.logs import SafeLogger, configure_logging
+from bill_collector.logs import _MOST_KINDS, SafeLogger, _Limit, configure_logging
 
 THIRD_PARTY = ("httpx", "httpcore", "sqlalchemy", "asyncio", "uvicorn.access")
 
@@ -250,3 +252,60 @@ def test_failed_requests_are_limited_but_our_own_events_are_not(output: io.Strin
         SafeLogger().info("sign-in succeeded")
     assert output.getvalue().count("request failed") == 10
     assert output.getvalue().count("sign-in succeeded") == 50
+
+
+def fail_with(error: Callable[[], object]) -> None:
+    """What the web application does with a request that fails."""
+    try:
+        error()
+    except Exception:
+        logging.getLogger("bill_collector.web.shield").exception("request failed")
+
+
+def test_many_failures_of_one_kind_do_not_hide_another(output: io.StringIO) -> None:
+    def one_place() -> object:
+        return Money.parse("s3cret", "RON", decimal=",")
+
+    def another_place() -> object:
+        # The same type, from other code.
+        return today_in_bucharest(datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None))
+
+    def another_type() -> object:
+        raise KeyError("s3cret")
+
+    for _ in range(50):
+        fail_with(one_place)
+    for error in (another_place, another_type):
+        fail_with(error)
+    lines = output.getvalue().splitlines()
+    assert len(lines) == 12
+    assert lines[9].endswith("(more of these are left out for an hour)")
+    assert "ValueError at domain/bills.py" in lines[10] and "KeyError" in lines[11]
+    assert "s3cret" not in output.getvalue()
+
+
+def test_the_number_of_kinds_of_failures_is_bounded(
+    output: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1000.0
+    monkeypatch.setattr("bill_collector.logs.monotonic", lambda: now)
+    [limit] = [item for item in logging.getLogger().handlers[0].filters if isinstance(item, _Limit)]
+
+    def flood() -> int:
+        output.truncate(0)
+        output.seek(0)
+        for number in range(3 * _MOST_KINDS):
+
+            def raise_new_type(name: str = f"Error{number}") -> object:
+                raise type(name, (Exception,), {})
+
+            fail_with(raise_new_type)
+        return len(output.getvalue().splitlines())
+
+    # The rest share one limit of ten.
+    assert flood() == _MOST_KINDS + 10
+    assert len(limit._counts) == _MOST_KINDS + 1
+    # After an hour there is room for others again.
+    now += 3601
+    assert flood() == _MOST_KINDS + 10
+    assert len(limit._counts) == _MOST_KINDS + 1

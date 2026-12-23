@@ -57,14 +57,20 @@ The scan itself was tested with planted faults:
 | An error of the application for one address | Schemathesis fails |
 | A page that says "deleted" and deletes nothing | fails before the scan |
 | No content security policy | ZAP fails: two findings of medium risk |
-| An image finding without its exception | the nightly scan fails, that of a pull request lists it |
+| An image finding without its exception | the scans of every night and of a release fail, that of a pull request lists it |
 
 One alert of ZAP is switched off: rule 40018 (SQL injection) on the sign-in page. It came up in some
 runs, for `next` or for `password`, and is a false alarm. ZAP compares answers, and the throttle
 changes them after five attempts. By hand, a true and a false condition gave the same answer: in
 `password` before and during the lock, in `next` during it. No query gets anything from this form.
-The rules of ZAP that measure time still try it. The rule that needs a browser (40026, DOM XSS) is
-off as well, because it did not finish in reasonable time.
+
+ZAP therefore does not guard the sign-in page against SQL injection. Its rules that measure time
+still run there, but they are made for other databases, not for SQLite, and the throttle stops most
+of their attempts. The dependable guards are Ruff S608 and Bandit B608. Both are part of the default
+gate and refuse SQL that is put together from text.
+
+The rule that needs a browser (40026, DOM XSS) is off as well, because it did not finish in
+reasonable time.
 
 ## Findings
 
@@ -100,7 +106,8 @@ only malformed requests. That was wrong.
   your own instance, and count the lines of the log.
 - **Fix:** `logs.py` writes at most 10 messages an hour from the same place in a library. The last
   one says that more are left out, and the first one after that hour says how many. The same holds
-  for "request failed". `compose.yaml` keeps at most three log files of 10 MB.
+  for "request failed", counted for each kind of error, so that one kind does not hide another. There
+  are at most 100 such counts; any further kinds share one. `compose.yaml` keeps at most three log files of 10 MB.
 - **Afterwards:** 230000 upgrade requests, 170000 WebSocket requests and 101000 malformed ones in
   two minutes gave 30 lines. Of 24 other kinds of request without a session, none wrote a line each
   time, apart from a malformed body, which has the same limit. Wrong passwords write a line only

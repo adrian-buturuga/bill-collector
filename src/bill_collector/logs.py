@@ -31,8 +31,9 @@ _THIRD_PARTY = ("httpx", "httpcore", "sqlalchemy", "asyncio", "uvicorn.access")
 _NOISY = ("alembic", "uvicorn.error")
 
 # Our own messages are written on purpose and are few, except for this module's: it writes one
-# for each request that fails.
+# for each request that fails, always from the same line. So its errors are told apart.
 _LIMITED = "bill_collector.web.shield"
+_MOST_KINDS = 100
 _MOST = 10
 _PERIOD = 3600.0  # seconds; the text of the message says an hour
 
@@ -69,13 +70,18 @@ class SafeLogger:
         self._logger.info(" ".join(parts))
 
 
-def _frames(error: BaseException) -> str:
+def _places(error: BaseException) -> list[str]:
     """Where in this project the error passed, innermost last."""
     places = []
     for frame in traceback.extract_tb(error.__traceback__):
         path = Path(frame.filename)
         if path.is_relative_to(_PACKAGE):
             places.append(f"{path.relative_to(_PACKAGE).as_posix()}:{frame.lineno}")
+    return places
+
+
+def _frames(error: BaseException) -> str:
+    places = _places(error)
     return f" at {', '.join(places)}" if places else ""
 
 
@@ -123,6 +129,10 @@ def _foreign_message(record: logging.LogRecord) -> str:
     return record.msg.partition("\n")[0][:_TEMPLATE_LIMIT]
 
 
+# The file and line of the message and, for a failed request, the kind of error.
+type _Key = tuple[str, int, str, str]
+
+
 @dataclass(slots=True)
 class _Count:
     since: float
@@ -130,16 +140,25 @@ class _Count:
     left_out: int = 0
 
 
+def _kind(record: logging.LogRecord) -> tuple[str, str]:
+    """The type of the exception and where in our code it came from."""
+    error = record.exc_info[1] if record.exc_info else None
+    if error is None:
+        return ("", "")
+    return (type(error).__name__, "".join(_places(error)[-1:]))
+
+
 class _Limit(logging.Filter):
     """Lets only so many messages through from the same place in the code within an hour.
 
-    Counting by place keeps the table small, whatever the messages say.
+    Counting by place keeps the table small, whatever the messages say. Failed requests are
+    also counted by kind of error, up to a number of kinds; the others share one count.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._lock = threading.Lock()
-        self._counts: dict[tuple[str, int], _Count] = {}
+        self._counts: dict[_Key, _Count] = {}
 
     def filter(self, record: logging.LogRecord) -> bool:
         if _is_ours(record.name) and record.name != _LIMITED:
@@ -147,14 +166,31 @@ class _Limit(logging.Filter):
         with self._lock:
             return self._count(record)
 
+    def _key(self, record: logging.LogRecord, now: float) -> _Key:
+        shared = (record.pathname, record.lineno, "", "")
+        if record.name != _LIMITED:
+            return shared
+        key = (record.pathname, record.lineno, *_kind(record))
+        if key in self._counts:
+            return key
+        kinds = [known for known in self._counts if known[2]]
+        if len(kinds) >= _MOST_KINDS:
+            # Make room by forgetting those whose hour is over.
+            for known in kinds:
+                if now - self._counts[known].since >= _PERIOD:
+                    del self._counts[known]
+            kinds = [known for known in kinds if known in self._counts]
+        return key if len(kinds) < _MOST_KINDS else shared
+
     def _count(self, record: logging.LogRecord) -> bool:
-        now, place = monotonic(), (record.pathname, record.lineno)
-        count = self._counts.get(place)
+        now = monotonic()
+        key = self._key(record, now)
+        count = self._counts.get(key)
         note = ""
         if count is None or now - count.since >= _PERIOD:
             if count and count.left_out:
                 note = f" ({count.left_out} of these were left out before)"
-            count = self._counts[place] = _Count(now)
+            count = self._counts[key] = _Count(now)
         if count.written >= _MOST:
             count.left_out += 1
             return False
