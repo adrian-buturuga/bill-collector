@@ -85,7 +85,8 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
         redoc_url=None,
         # A redirect would be built from the request's own idea of our address.
         redirect_slashes=False,
-        # Could otherwise be made to send error messages elsewhere by the environment.
+        # With certain optional packages installed, an environment variable alone would make
+        # FastAPI send error messages elsewhere. Nothing here uses its telemetry.
         telemetry={
             "tracing": False,
             "metrics": False,

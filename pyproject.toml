@@ -15,7 +15,9 @@ dependencies = [
     "alembic>=1.14",
     "argon2-cffi>=23.1",
     "cryptography>=44",
-    "fastapi>=0.168",
+    # The telemetry option that create_app turns off exists since 0.142. Releases before 0.165.2
+    # import a module that current OpenTelemetry deprecates, which our tests treat as an error.
+    "fastapi>=0.165.2",
     "httpx>=0.28",
     "jinja2>=3.1",
     "keyring>=25",

@@ -1,12 +1,17 @@
 import asyncio
 import io
 import logging
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
 
 import httpx
 import pytest
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
 from fastapi.routing import iter_route_contexts
 from website import (
     LOCAL,
@@ -116,9 +121,24 @@ def test_wrong_setup_tokens_are_throttled(new_site: Site) -> None:
     browser = new_site.browser()
     for _ in range(5):
         assert browser.set_up("wrong").status_code == 401
-    assert browser.set_up().status_code == 429
+    assert browser.set_up("wrong").headers["retry-after"] == "30"
     new_site.wait(seconds=30)
-    assert browser.set_up().status_code == 303
+    assert browser.set_up("wrong").status_code == 401
+    assert browser.set_up("wrong").headers["retry-after"] == "60"
+
+
+def test_the_right_setup_token_is_accepted_while_wrong_ones_wait(new_site: Site) -> None:
+    for _ in range(5):
+        new_site.browser().set_up("wrong")
+    assert new_site.browser().set_up("wrong").status_code == 429
+    assert new_site.browser().set_up().status_code == 303
+    assert new_site.repo.has_admin()
+
+
+def test_a_token_is_dropped_at_start_if_there_is_an_administrator(site: Site) -> None:
+    site.repo.delete_admin()
+    assert site.browser().set_up().status_code == 401
+    assert not site.repo.has_admin()
 
 
 @pytest.mark.parametrize(
@@ -329,6 +349,15 @@ def test_use_is_recorded_at_most_once_a_minute(site: Site, browser: Browser) -> 
     assert last_seen() == timedelta(minutes=1)
 
 
+def test_expired_sessions_are_deleted_at_sign_in(site: Site, browser: Browser) -> None:
+    browser.sign_in()
+    stored = sha256((browser.cookie("session") or "").encode()).hexdigest()
+    assert site.repo.get_session(stored)
+    site.wait(hours=12)
+    site.browser().sign_in()
+    assert site.repo.get_session(stored) is None
+
+
 def test_changing_the_password_ends_all_sessions(site: Site, browser: Browser) -> None:
     browser.sign_in()
     site.repo.change_admin_password(RIGHT_HASH)
@@ -416,6 +445,201 @@ def test_a_password_that_is_too_long_counts_as_a_failure(site: Site, browser: Br
     assert browser.sign_in().status_code == 429
 
 
+# Known browsers
+
+
+def lock(browser: Browser) -> None:
+    """Fail until the throttle that applies to this browser is locked."""
+    while (status := browser.sign_in(WRONG).status_code) == 401:
+        pass
+    assert status == 429
+
+
+def test_strangers_cannot_lock_a_known_browser_out(site: Site, browser: Browser) -> None:
+    browser.sign_in()
+    answer = browser.post("/signout", csrf_token=csrf_in(browser.get("/")))
+    # The cookie survives, and gives nothing but the chance to type the password.
+    assert "known_browser" not in answer.headers["set-cookie"]
+    assert browser.cookie("known_browser")
+    assert browser.get("/").status_code == 303
+
+    lock(site.browser())
+    assert browser.sign_in(WRONG).status_code == 401
+    assert browser.sign_in().status_code == 303
+    # Neither the failure nor the success counted for the others.
+    assert site.browser().sign_in().headers["retry-after"] == "30"
+
+
+def test_known_browsers_share_a_throttle_of_their_own(site: Site, browser: Browser) -> None:
+    other = site.browser()
+    for known in (browser, other):
+        known.sign_in()
+    assert browser.cookie("known_browser") != other.cookie("known_browser")
+    fail(browser, 5)
+    assert other.sign_in().status_code == 429
+    assert site.browser().sign_in().status_code == 303
+    assert browser.sign_in().status_code == 429
+    site.wait(seconds=30)
+    assert browser.sign_in().status_code == 303
+
+
+def is_known(site: Site, value: str) -> bool:
+    """Whether a browser with this cookie is spared from the throttle for strangers."""
+    browser = site.browser()
+    browser.client.cookies.set("bill_collector_known_browser", value)
+    answer = browser.sign_in()
+    if answer.status_code == 303:
+        return True
+    # A bad cookie is not commented on in any way.
+    stranger = site.browser().sign_in()
+    assert (answer.status_code, stranger.status_code) == (429, 429)
+    assert answer.headers.keys() == stranger.headers.keys()
+    assert "known_browser" not in str(answer.headers)
+    return False
+
+
+def test_forged_known_browser_cookies_do_not_count(site: Site, browser: Browser) -> None:
+    browser.sign_in()
+    value = browser.cookie("known_browser") or ""
+    name, expiry, mac = value.split(".")
+    lock(site.browser())
+    forged = [
+        "",
+        "x",
+        "..",
+        f"{name}.{expiry}",
+        f"{name}.{expiry}.",
+        f"{name}.{int(expiry) + 1}.{mac}",
+        f"{'x' * len(name)}.{expiry}.{mac}",
+        f"{name}.{expiry}.{'0' * 64}",
+        f"{name}.{expiry}.{mac}.{mac}",
+        f"{name}{expiry}..{mac}",
+    ]
+    for item in forged:
+        assert not is_known(site, item), item
+    assert is_known(site, value)
+
+
+def test_a_known_browser_is_forgotten_after_180_days(site: Site, browser: Browser) -> None:
+    browser.sign_in()
+    first = browser.cookie("known_browser") or ""
+    site.wait(days=179)
+    browser.sign_in()
+    renewed = browser.cookie("known_browser") or ""
+    lock(site.browser())
+    assert is_known(site, first)
+    site.wait(days=1)
+    lock(site.browser())
+    assert not is_known(site, first)
+    assert is_known(site, renewed)
+
+
+def test_a_known_browser_from_the_future_does_not_count(site: Site, browser: Browser) -> None:
+    site.wait(days=365)
+    browser.sign_in()
+    site.wait(days=-365)
+    lock(site.browser())
+    assert not is_known(site, browser.cookie("known_browser") or "")
+
+
+def test_a_new_password_forgets_known_browsers(site: Site, browser: Browser) -> None:
+    browser.sign_in()
+    # The same password, but a new hash.
+    site.repo.change_admin_password(PasswordHasher().hash(RIGHT))
+    lock(site.browser())
+    assert not is_known(site, browser.cookie("known_browser") or "")
+
+
+class Hasher:
+    """Stands in for Argon2: compares, and reports how it was used."""
+
+    def __init__(self, during: Callable[[str], None] = lambda password: None) -> None:
+        self._during = during
+        self.seen: list[str] = []
+
+    def verify(self, password_hash: str, password: str) -> bool:
+        self.seen.append(password)
+        self._during(password)
+        if password != RIGHT:
+            raise VerifyMismatchError
+        return True
+
+
+def test_strangers_checks_do_not_delay_a_known_browser(
+    monkeypatch: pytest.MonkeyPatch, site: Site, browser: Browser
+) -> None:
+    browser.sign_in()
+    release = threading.Event()
+
+    def during(password: str) -> None:
+        if password == WRONG:
+            release.wait(10)
+
+    monkeypatch.setattr(site.app.state.auth, "_hasher", Hasher(during))
+
+    async def both() -> int:
+        stranger = site.browser().client
+        form = csrf_in(await stranger.get("/signin"))
+        data = {"csrf_token": form, "password": WRONG}
+        attack = [asyncio.create_task(stranger.post("/signin", data=data)) for _ in range(20)]
+        await asyncio.sleep(0.05)
+        browser.client.cookies.delete("bill_collector_session")
+        page = await browser.client.get("/signin")
+        right = {"csrf_token": csrf_in(page), "password": RIGHT}
+        try:
+            async with asyncio.timeout(5):
+                answer = await browser.client.post("/signin", data=right)
+            assert not any(task.done() for task in attack)
+        finally:
+            release.set()
+            await asyncio.gather(*attack)
+        return answer.status_code
+
+    assert asyncio.run(both()) == 303
+
+
+# Password checks
+
+
+def test_password_checks_run_one_at_a_time_and_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, site: Site
+) -> None:
+    active, most, threads = 0, 0, set()
+
+    def during(password: str) -> None:
+        nonlocal active, most
+        threads.add(threading.get_ident())
+        active += 1
+        most = max(most, active)
+        time.sleep(0.05)
+        active -= 1
+
+    hasher = Hasher(during)
+    monkeypatch.setattr(site.app.state.auth, "_hasher", hasher)
+
+    async def attack() -> int:
+        client = site.browser().client
+        data = {"csrf_token": csrf_in(await client.get("/signin")), "password": WRONG}
+        await asyncio.gather(*(client.post("/signin", data=data) for _ in range(4)))
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(attack())
+    assert len(hasher.seen) == 4
+    assert most == 1
+    assert loop_thread not in threads
+
+
+def test_a_password_that_is_too_long_never_reaches_the_hasher(
+    monkeypatch: pytest.MonkeyPatch, site: Site, browser: Browser
+) -> None:
+    hasher = Hasher()
+    monkeypatch.setattr(site.app.state.auth, "_hasher", hasher)
+    assert browser.sign_in("x" * 1025).status_code == 401
+    assert hasher.seen == []
+    assert browser.sign_in("x" * 1024).status_code == 401
+    assert hasher.seen == ["x" * 1024]
+
+
 # Redirects after sign-in
 
 
@@ -424,7 +648,7 @@ def test_local_targets_are_kept(path: str) -> None:
     assert local_path(path) == path
 
 
-@pytest.mark.parametrize(
+HOSTILE_TARGETS = pytest.mark.parametrize(
     "target",
     [
         "",
@@ -444,6 +668,17 @@ def test_local_targets_are_kept(path: str) -> None:
         "/" + "x" * 3000,
     ],
 )
+
+
+@HOSTILE_TARGETS
+def test_a_signed_in_visitor_is_not_led_elsewhere_either(site: Site, target: str) -> None:
+    browser = site.browser()
+    browser.sign_in()
+    answer = browser.get("/signin", params={"next": target})
+    assert (answer.status_code, answer.headers["location"]) == (303, "/")
+
+
+@HOSTILE_TARGETS
 def test_other_targets_lead_home(browser: Browser, target: str) -> None:
     assert local_path(target) == "/"
     page = browser.get("/signin", params={"next": target})

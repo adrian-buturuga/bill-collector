@@ -1,6 +1,7 @@
 import asyncio
 import http.client
 import io
+import json
 import logging
 import mimetypes
 import re
@@ -139,7 +140,7 @@ def test_cookie_attributes(tmp_path: Path, public_url: str, secure: bool) -> Non
         names = [cookie.partition("=")[0] for cookie in cookies]
         assert names == [
             f"{prefix}bill_collector_{purpose}"
-            for purpose in ("language", "form", "session", "form")
+            for purpose in ("language", "form", "session", "known_browser", "form")
         ]
         for cookie in cookies:
             attributes = {part.strip().lower() for part in cookie.split(";")[1:]}
@@ -147,6 +148,7 @@ def test_cookie_attributes(tmp_path: Path, public_url: str, secure: bool) -> Non
             assert ("secure" in attributes) is secure
             assert not any(attribute.startswith("domain") for attribute in attributes)
         assert "Max-Age=604800" in cookies[2]
+        assert "Max-Age=15552000" in cookies[3]
         assert browser.get("/").status_code == 200
 
 
@@ -247,6 +249,37 @@ def test_forwarding_headers_only_count_from_trusted_proxies(
         seen = site.browser(peer=peer).get("/seen", headers=headers).json()
         scheme = "http" if peer == "192.0.2.7" else "https"
         assert seen == {"client": client, "scheme": scheme, "headers": []}
+
+
+@pytest.mark.parametrize(
+    ("values", "scheme"),
+    [
+        (["https, http"], "http"),
+        (["http, https"], "https"),
+        (["http", "https"], "https"),
+        (["https, ftp"], "http"),
+    ],
+)
+def test_the_scheme_is_what_the_nearest_proxy_says(
+    tmp_path: Path, values: list[str], scheme: str
+) -> None:
+    with open_site(tmp_path, trusted_proxies=[PROXY]) as site:
+        add_probe(site.app)
+        headers = [("x-forwarded-proto", value) for value in values]
+        seen = site.browser(peer=PROXY).get("/seen", headers=headers).json()
+        assert seen["scheme"] == scheme
+
+
+@pytest.mark.parametrize("second", [LOCAL, "http://evil.example"])
+def test_two_origins_are_refused(site: Site, second: str) -> None:
+    browser = site.browser()
+    form = {"csrf_token": csrf_in(browser.get("/signin")), "password": RIGHT}
+    headers = [("origin", LOCAL), ("origin", second)]
+    assert browser.send("POST", "/signin", data=form, headers=headers).status_code == 403
+
+
+def test_a_trailing_slash_does_not_redirect(site: Site) -> None:
+    assert site.browser().get("/signin/").status_code == 404
 
 
 # Errors and limits
@@ -362,7 +395,7 @@ def test_the_schema_is_never_served(site: Site) -> None:
 def test_telemetry_cannot_be_turned_on_from_outside(
     monkeypatch: pytest.MonkeyPatch, site: Site
 ) -> None:
-    # It would send exception messages to whatever address the environment names.
+    # With an exporter installed it would send exception messages to an address set there.
     monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
     app = site.start()
     assert not any(
@@ -372,6 +405,7 @@ def test_telemetry_cannot_be_turned_on_from_outside(
 
 
 def test_the_real_server(site: Site) -> None:
+    add_probe(site.app)
     settings = Settings(data_dir=site.settings.data_dir, port=0)
     config = server_config(site.app, settings)
     assert config.log_config is None and config.host == "127.0.0.1"
@@ -384,11 +418,16 @@ def test_the_real_server(site: Site) -> None:
             time.sleep(0.01)
         port = server.servers[0].sockets[0].getsockname()[1]
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as connection:
-            connection.request("GET", "/healthz", headers={"X-Forwarded-For": "203.0.113.5"})
+            connection.request("GET", "/healthz")
             answer = connection.getresponse()
             assert (answer.status, answer.read()) == (200, b'{"status":"ok"}')
             assert answer.getheader("server") is None
             assert answer.getheader("content-security-policy") == POLICY
+            # Uvicorn would believe this of anything on the same machine.
+            forged = {"X-Forwarded-For": "203.0.113.5", "X-Forwarded-Proto": "https"}
+            connection.request("GET", "/seen", headers=forged)
+            seen = json.load(connection.getresponse())
+            assert seen == {"client": "127.0.0.1", "scheme": "http", "headers": []}
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as connection:
             chunks = iter([b"x" * LIMIT, b"x"])
             headers = {"Content-Type": "application/x-www-form-urlencoded"}

@@ -134,8 +134,7 @@ class Shield:
         self._public = settings.public_url
         self._https = settings.public_url.startswith("https://")
         self._public_host = urlsplit(settings.public_url).hostname or ""
-        allowed = (*settings.allowed_hosts, self._public_host)
-        self._hosts = frozenset(host.strip("[]").lower() for host in allowed)
+        self._hosts = frozenset((*settings.allowed_hosts, self._public_host))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Handle one request. There are no WebSockets, so those are refused."""

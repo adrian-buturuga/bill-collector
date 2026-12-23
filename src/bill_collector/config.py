@@ -1,7 +1,8 @@
 """Application settings, read from ``BILL_COLLECTOR_*`` environment variables."""
 
+import re
 from datetime import time
-from ipaddress import ip_network
+from ipaddress import IPv6Address, ip_network
 from pathlib import Path
 from typing import Self
 from urllib.parse import urlsplit
@@ -13,6 +14,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 def _default_data_dir() -> Path:
     return user_data_path("bill-collector", appauthor=False)
+
+
+def _host_name(text: str) -> str:
+    """A host as browsers send it: lower case, ASCII, and an IPv6 address without brackets."""
+    bare = text[1:-1] if text.startswith("[") and text.endswith("]") else text
+    if ":" in bare:
+        return str(IPv6Address(bare))
+    host = bare.encode("idna").decode().lower()
+    if not re.fullmatch(r"[a-z0-9._-]+", host):
+        raise ValueError("not a host name")
+    return host
 
 
 class Settings(BaseSettings):
@@ -43,12 +55,23 @@ class Settings(BaseSettings):
             raise ValueError("public_url must start with http:// or https:// and name a host")
         if url.path not in ("", "/") or url.query or url.fragment or "@" in url.netloc:
             raise ValueError("public_url must have no path, query or sign-in details")
-        host = url.hostname.encode("idna").decode()
+        host = _host_name(url.hostname)
         if ":" in host:
             host = f"[{host}]"
         default_port = 443 if url.scheme == "https" else 80
         port = "" if url.port in (None, default_port) else f":{url.port}"
         return f"{url.scheme}://{host}{port}"
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _allowed_hosts_are_names(cls, value: list[str]) -> list[str]:
+        try:
+            return [_host_name(item) for item in value]
+        except ValueError:
+            raise ValueError(
+                "each of allowed_hosts must be a host name or address, "
+                "without wildcard, scheme, port or path"
+            ) from None
 
     @field_validator("trusted_proxies")
     @classmethod

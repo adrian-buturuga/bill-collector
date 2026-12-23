@@ -6,6 +6,7 @@ import re
 import secrets
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from hashlib import sha256
 from math import ceil
@@ -34,6 +35,10 @@ _TOUCH = timedelta(minutes=1)
 _FREE_ATTEMPTS = 5
 _FIRST_WAIT = timedelta(seconds=30)
 _LONGEST_WAIT = timedelta(minutes=15)
+
+_KNOWN_FOR = timedelta(days=180)
+_KNOWN_LABEL = b"bill-collector known browser v1"
+_KNOWN = re.compile(r"([A-Za-z0-9_-]{22}\.([0-9]{1,12}))\.([0-9a-f]{64})")
 
 _NONCE = re.compile(r"[A-Za-z0-9_-]{43}")
 _LOCAL_PATH = re.compile(r"/(?![/\\])[!-\[\]-~]*")
@@ -86,7 +91,7 @@ def _normal(password: str) -> str:
 
 
 class Throttle:
-    """Makes everyone wait after repeated failures. There is one administrator to guess."""
+    """Makes everyone who shares it wait after repeated failures."""
 
     def __init__(self, clock: Callable[[], datetime]) -> None:
         """Start with no failures; the count does not survive a restart."""
@@ -129,6 +134,33 @@ class Throttle:
         self._since = None
 
 
+class Lane:
+    """Attempts that count, and wait, together.
+
+    One is checked at a time: this bounds the memory Argon2 takes, and no attempt can slip
+    past the throttle while others are still being checked.
+    """
+
+    def __init__(self, clock: Callable[[], datetime]) -> None:
+        """Start with no failures."""
+        self.throttle = Throttle(clock)
+        self.attempt = asyncio.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class SignedIn:
+    """What a browser gets to keep after signing in."""
+
+    session: str = field(repr=False)
+    known_browser: str = field(repr=False)
+
+
+def _known_browser_mac(password_hash: str, claim: str) -> str:
+    """Authenticates a known browser. A new password has a new hash, and so a new key."""
+    key = hmac.digest(password_hash.encode(), _KNOWN_LABEL, "sha256")
+    return hmac.digest(key, claim.encode(), "sha256").hex()
+
+
 class Auth:
     """Knows who the administrator is and which browsers are signed in."""
 
@@ -140,10 +172,9 @@ class Auth:
         self._clock = clock
         self._setup_token = None if repo.has_admin() else setup_token
         self._hasher = PasswordHasher()
-        self._throttle = Throttle(clock)
-        # One attempt at a time: this bounds the memory Argon2 takes, and no attempt can
-        # slip past the throttle while others are still being checked.
-        self._attempt = asyncio.Lock()
+        # Anyone on the network can lock the first. The second keeps the owner's way in open.
+        self._strangers = Lane(clock)
+        self._known_browsers = Lane(clock)
         self._form_key = secrets.token_bytes(32)
         self._events = SafeLogger()
 
@@ -151,29 +182,32 @@ class Auth:
         """Whether setup is done."""
         return self._repo.has_admin()
 
-    def _count_failure(self, event: str) -> None:
-        self._events.info(event, attempt=self._throttle.failures)
-        if self._throttle.delay():
-            self._events.info("sign-in locked for a while", attempt=self._throttle.failures)
+    def _report_failure(self, event: str, throttle: Throttle) -> None:
+        self._events.info(event, attempt=throttle.failures)
+        if throttle.delay():
+            self._events.info("sign-in locked for a while", attempt=throttle.failures)
 
     def _check_setup_token(self, token: str) -> None:
         if self.has_admin():
             raise AlreadySetUpError
-        self._throttle.check()
+        throttle = self._strangers.throttle
+        # Compared before the throttle: the token cannot be guessed, and whoever has it must
+        # not be kept out by others trying.
         if self._setup_token is None or not _same(token, self._setup_token):
-            self._throttle.count()
-            self._count_failure("setup token refused")
+            throttle.check()
+            throttle.count()
+            self._report_failure("setup token refused", throttle)
             raise WrongSecretError
-        self._throttle.clear()
+        throttle.clear()
 
     async def check_setup_token(self, token: str) -> None:
         """Raise unless this is the setup token; wrong ones are throttled like sign-ins."""
-        async with self._attempt:
+        async with self._strangers.attempt:
             self._check_setup_token(token)
 
     async def set_up(self, token: str, password: str) -> None:
         """Create the administrator with a password that :func:`password_problem` accepts."""
-        async with self._attempt:
+        async with self._strangers.attempt:
             self._check_setup_token(token)
             password_hash = await asyncio.to_thread(self._hasher.hash, _normal(password))
             if not self._repo.create_admin(password_hash, self._clock()):
@@ -181,22 +215,47 @@ class Auth:
             self._setup_token = None
             self._events.info("administrator created")
 
-    async def sign_in(self, password: str, old_token: str | None) -> str:
-        """Check the password and return the token of a new session, ending the old one."""
-        async with self._attempt:
-            self._throttle.check()
+    async def sign_in(
+        self, password: str, old_token: str | None, known_browser: str | None
+    ) -> SignedIn:
+        """Check the password and open a new session, ending the old one."""
+        is_known = self._is_known(known_browser)
+        lane = self._known_browsers if is_known else self._strangers
+        async with lane.attempt:
+            lane.throttle.check()
             # Counted before the slow check, so that an abandoned request still counts.
-            self._throttle.count()
+            lane.throttle.count()
             password_hash = self._repo.admin_password_hash()
             if password_hash is None or not await self._matches(password, password_hash):
-                self._count_failure("sign-in failed")
+                self._report_failure("sign-in failed", lane.throttle)
                 raise WrongSecretError
             token = self._open_session(password_hash)
-            self._throttle.clear()
+            lane.throttle.clear()
         if old_token:
             self._repo.delete_session(_hash_token(old_token))
         self._events.info("sign-in succeeded")
-        return token
+        return SignedIn(token, self._new_known_browser(password_hash))
+
+    def _new_known_browser(self, password_hash: str) -> str:
+        expiry = int((self._clock() + _KNOWN_FOR).timestamp())
+        claim = f"{secrets.token_urlsafe(16)}.{expiry}"
+        return f"{claim}.{_known_browser_mac(password_hash, claim)}"
+
+    def _is_known(self, value: str | None) -> bool:
+        """Whether this browser has signed in before with the current password.
+
+        That only earns it a throttle that strangers cannot lock.
+        """
+        match = _KNOWN.fullmatch(value or "")
+        password_hash = self._repo.admin_password_hash()
+        if match is None or password_hash is None:
+            return False
+        claim, expiry, mac = match.groups()
+        if not _same(mac, _known_browser_mac(password_hash, claim)):
+            return False
+        remaining = int(expiry) - self._clock().timestamp()
+        # One made while the clock was ahead would otherwise last longer.
+        return 0 < remaining <= (_KNOWN_FOR + _TOUCH).total_seconds()
 
     async def _matches(self, password: str, password_hash: str) -> bool:
         if len(password) > MAX_PASSWORD:
@@ -414,19 +473,23 @@ async def sign_in(
     if not auth.is_form_token(cookies.get(request, "form"), csrf_token):
         return _form_page(request, "signin.html", 403, errors={"": t("form.expired")})
     try:
-        token = await auth.sign_in(password, cookies.get(request, "session"))
+        signed_in = await auth.sign_in(
+            password, cookies.get(request, "session"), cookies.get(request, "known_browser")
+        )
     except (ThrottledError, WrongSecretError) as error:
         message = t("signin.wrong_password")
         return _refused_form(request, "signin.html", error, "password", message)
     response = RedirectResponse(local_path(target), 303)
-    cookies.set(response, "session", token, max_age=int(_LONGEST.total_seconds()))
+    cookies.set(response, "session", signed_in.session, max_age=int(_LONGEST.total_seconds()))
+    known_for = int(_KNOWN_FOR.total_seconds())
+    cookies.set(response, "known_browser", signed_in.known_browser, max_age=known_for)
     cookies.delete(response, "form")
     return response
 
 
 @private.post("/signout")
 async def sign_out(request: Request, session: Admin) -> Response:
-    """End the session."""
+    """End the session. The browser stays known."""
     _auth(request).sign_out(session)
     response = RedirectResponse("/signin", 303)
     _cookies(request).delete(response, "session")

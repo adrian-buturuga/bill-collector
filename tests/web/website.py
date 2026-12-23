@@ -56,6 +56,10 @@ class Browser:
         return self.post(path, csrf_token=csrf_in(self.get(path)), **data)
 
     def sign_in(self, password: str = RIGHT) -> httpx.Response:
+        """Sign in from the form, which is only shown without a session."""
+        for cookie in list(self.client.cookies.jar):
+            if cookie.name.endswith("_session"):
+                self.client.cookies.delete(cookie.name)
         return self.submit("/signin", password=password)
 
     def set_up(self, token: str = SETUP_CODE, password: str = RIGHT) -> httpx.Response:

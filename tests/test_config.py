@@ -116,3 +116,38 @@ def test_trusted_proxies_are_addresses_or_networks() -> None:
     for wrong in ("proxy", "*", "10.0.0.1/8"):
         with pytest.raises(ValidationError):
             Settings(trusted_proxies=[wrong])
+
+
+def test_allowed_hosts_are_normalised() -> None:
+    given = ["Bills.LAN", "părinți.example", "192.0.2.1", "::1", "[2001:DB8:0::1]", "my_nas"]
+    assert Settings(allowed_hosts=given).allowed_hosts == [
+        "bills.lan",
+        "xn--prini-rwa77q.example",
+        "192.0.2.1",
+        "::1",
+        "2001:db8::1",
+        "my_nas",
+    ]
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        "*",
+        "*.lan",
+        "bills.lan:8080",
+        "[::1]:8080",
+        "http://bills.lan",
+        "bills.lan/",
+        "bills.lan/app",
+        "user@bills.lan",
+        "bills lan",
+        "a..b",
+        "ț" * 70,
+    ],
+)
+def test_other_allowed_hosts_are_refused(host: str) -> None:
+    message = "a host name or address, without wildcard, scheme, port or path"
+    with pytest.raises(ValidationError, match=message):
+        Settings(allowed_hosts=["localhost", host])
