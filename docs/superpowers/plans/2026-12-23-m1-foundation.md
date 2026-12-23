@@ -25,6 +25,8 @@
 - Default listen address `127.0.0.1`.
 - MIT licence. Nothing copied from `cnecrea/*` or `nightfitth/facturi-romania`.
 - Database calls are synchronous and short; no network call happens inside a transaction.
+- `uv` is not on PATH on the owner's machine: read every `uv ...` command as `python -m uv ...`.
+- Linux-only behaviour is tested in a local `python:3.13-slim` container, since development is on Windows.
 - `uv run nox` passes before every commit. Commit messages end with the session's required attribution line.
 
 ## Review Focus
@@ -69,7 +71,7 @@ docs/                  user docs, security/, threat-model.md
 
 ### Task 1: Project skeleton and local quality gate
 
-**Files:** Create `pyproject.toml`, `noxfile.py`, `.gitignore`, `.gitattributes`, `LICENSE`, `README.md`, `src/bill_collector/__init__.py`, `src/bill_collector/config.py`, `tests/test_config.py`
+**Files:** Create `pyproject.toml`, `noxfile.py`, `.gitignore`, `.gitattributes`, `LICENSE`, `README.md`, `src/bill_collector/__init__.py`, `src/bill_collector/config.py`, `mkdocs.yml` (minimal, excludes `docs/superpowers`), `docs/index.md`, `tests/test_config.py`
 
 **Interfaces:**
 - Produces: `Settings` (pydantic-settings, prefix `BILL_COLLECTOR_`) with `data_dir: Path`, `key_file: Path | None = None`, `host: str = "127.0.0.1"`, `port: int = 8080`, `public_url: str = "http://localhost:8080"`, `allowed_hosts: list[str] = ["localhost", "127.0.0.1"]`, `trusted_proxies: list[str] = []`, `window_start: time = 06:00`, `window_end: time = 09:00`, `enable_simulated: bool = False`. `data_dir` defaults to the per-user folder from `platformdirs`.
@@ -93,7 +95,7 @@ def test_window_must_be_ordered():
 ```
 
 - [ ] **Step 4:** Run `uv run pytest tests/test_config.py`. Expected: FAIL (import error). Implement `Settings`. Expected: PASS.
-- [ ] **Step 5:** Create nox sessions, all run by default: `lint` (ruff check with `E,F,B,S,C90,UP,SIM,ASYNC,DTZ,D1` and max complexity 10; ruff format check), `types` (mypy strict), `tests` (coverage limits from Global Constraints), `security` (bandit at medium or higher, pip-audit), `docs` (mkdocs strict). Docstring rules are disabled for `tests/`. Sessions reuse the uv environment and may run in parallel.
+- [ ] **Step 5:** Create nox sessions, all run by default: `lint` (ruff check with `E,F,B,S,C90,UP,SIM,ASYNC,DTZ,D1` and max complexity 10; ruff format check), `types` (mypy strict), `tests` (coverage limits from Global Constraints), `security` (bandit at medium or higher, pip-audit), `docs` (mkdocs strict). Docstring rules are disabled for `tests/` and migrations. The 95% limits apply once the files exist. Sessions reuse the uv environment and may run in parallel.
 - [ ] **Step 6:** Run `uv run nox`. Expected: all pass. Commit `chore: project skeleton and quality gate`.
 
 ### Task 2: Money, status and totals
@@ -130,6 +132,10 @@ class Amounts:                         # currency -> minor units
     @property
     def due_now(self) -> dict[str, int]          # outstanding + this_month
     def __add__(self, other: "Amounts") -> "Amounts"
+
+@dataclass(frozen=True, slots=True)
+class LocationFacts:
+    provider_location_id: str; label: str; bills: tuple[BillFacts, ...]; balance: Money | None = None
 
 def today_in_bucharest(now: datetime) -> date
 def derive_status(bill: BillFacts, today: date, *, manually_paid: bool = False) -> BillStatus
@@ -194,16 +200,14 @@ def test_manual_paid_is_excluded():
 **Files:** Create `src/bill_collector/storage/tables.py`, `src/bill_collector/storage/repo.py`, `src/bill_collector/storage/migrations/`, `alembic.ini`, `tests/storage/test_repo.py`
 
 **Interfaces:**
-- Consumes: `BillFacts`, `Money`.
+- Consumes: `BillFacts`, `LocationFacts`, `Money`.
 - Produces: tables `household`, `account`, `secret`, `location`, `bill`, `check_run`, `admin`, `web_session`, `meta`; and:
 
 ```python
 class AccountState(StrEnum): NEW; OK; FAILING; ACTION_REQUIRED; INVALID_CREDENTIALS
 class RunOutcome(StrEnum): RUNNING; OK; PARTIAL; FAILED; INTERRUPTED
 
-@dataclass(frozen=True, slots=True)
-class LocationFacts:
-    provider_location_id: str; label: str; bills: tuple[BillFacts, ...]; balance: Money | None = None
+SecretKind = Literal["credentials", "session"]
 
 class Repo:
     def __init__(self, engine: Engine) -> None
@@ -217,8 +221,8 @@ class Repo:
     def start_run(self, account_id: str, now: datetime) -> str
     def finish_run(self, run_id: str, outcome: RunOutcome, category: str | None, bills: int, now: datetime) -> None
     def interrupt_open_runs(self, now: datetime) -> int
-    def put_secret(self, account_id: str, kind: Literal["credentials", "session"], sealed: bytes) -> None
-    def get_secret(self, account_id: str, kind: Literal["credentials", "session"]) -> bytes | None
+    def put_secret(self, account_id: str, kind: SecretKind, sealed: bytes) -> None
+    def get_secret(self, account_id: str, kind: SecretKind) -> bytes | None
 
 def open_database(data_dir: Path) -> Engine      # migrates; WAL; foreign keys on
 ```
@@ -272,7 +276,7 @@ Format: byte `0x01`, 12-byte random nonce, AES-256-GCM ciphertext. Associated da
 **Files:** Create `src/bill_collector/logs.py`, `src/bill_collector/connectors/{base,http,registry,simulated}.py`, `tests/connectors/{contract.py,test_http.py,test_simulated.py}`, `tests/test_logs.py`
 
 **Interfaces:**
-- Consumes: `LocationFacts`.
+- Consumes: `LocationFacts` from `domain/bills.py`. Connectors never import from `storage`; a test asserts this.
 - Produces:
 
 ```python
@@ -303,7 +307,10 @@ class Context:
 
 class Connector(Protocol):                  # login / answer / refresh / fetch exactly as spec 3.4
 def restricted_client(hosts: frozenset[str]) -> httpx.AsyncClient
-def get_connector(connector_id: str) -> Connector
+class Registry:
+    def __init__(self, *, enable_simulated: bool) -> None
+    def get(self, connector_id: str) -> Connector      # KeyError if unknown
+    def all(self) -> tuple[Connector, ...]
 ```
 
 `Credentials` is `dict[str, str]`; `Reply` is `str`. `SafeLogger.info(event: str, **fields)` accepts only `account`, `connector`, `category`, `outcome`, `duration_ms`, `bills`, `status`, `attempt`; other field names raise in tests and are dropped in production.
@@ -333,15 +340,15 @@ Runs as soon as Task 5 is done; later tasks do not wait for it. These are throwa
 **Files:** Create `src/bill_collector/runner.py`, `tests/test_runner.py`
 
 **Interfaces:**
-- Consumes: `Repo`, `Vault`, `get_connector`, `Context`.
-- Produces: `class Runner(repo, vault, clock)` with `async check(account_id: str) -> RunOutcome`, `async keep_alive(account_id: str) -> None`, `lock(account_id: str) -> asyncio.Lock`, `recover() -> int`.
+- Consumes: `Repo`, `Vault`, `Registry`, `Context`.
+- Produces: `class Runner(repo, vault, registry, clock)` with `async check(account_id: str) -> RunOutcome`, `async keep_alive(account_id: str) -> None`, `lock(account_id: str) -> asyncio.Lock`, `recover() -> int`.
 
 Flow: use the stored session; without one, log in. On `SessionExpired`, try `refresh` once, then `login` once, then fetch once more. If `interactive_login` is true, a background check **never** calls `login`. A `Challenge` during a background check means `ACTION_REQUIRED`.
 
 - [ ] **Step 1:** Write failing tests:
   - A normal check stores bills, sets `OK` and records one run.
   - `down` keeps the old bills, sets `FAILING` and records the category.
-  - `partial` stores what was returned with outcome `PARTIAL` and does not count as a full success.
+  - `partial` stores what was returned with outcome `PARTIAL`, sets `FAILING`, and does not count as a full success.
   - `wrong_password` sets `INVALID_CREDENTIALS`; login was called exactly once.
   - An expired session on an interactive connector sets `ACTION_REQUIRED` with zero login calls.
   - A session saved during `refresh` survives an exception raised immediately afterwards.
@@ -356,14 +363,14 @@ Flow: use the stored session; without one, log in. On `SessionExpired`, try `ref
 
 **Interfaces:**
 - Consumes: `Runner.check`, `Runner.keep_alive`, `Repo.list_runs`.
-- Produces: `slot_for(account_id: str, day: date, start: time, end: time) -> datetime` (UTC, from a SHA-256 of the ID); `next_action(account, runs, now) -> Literal["check", "keep_alive"] | None` (pure); `can_check_now(runs, now) -> bool`; `class Scheduler` with `async run(stop: asyncio.Event)`, evaluating every 30 seconds.
+- Produces: `slot_for(account_id: str, day: date, start: time, end: time) -> datetime` (UTC, from a SHA-256 of the ID); `next_action(account, runs, now, *, window: tuple[time, time], keep_alive: timedelta | None, last_session_save: datetime | None) -> Literal["check", "keep_alive"] | None` (pure; add `updated_at` to `secret` to supply the last value); `can_check_now(runs, now) -> bool`; `class Scheduler` with `async run(stop: asyncio.Event)`, evaluating every 30 seconds.
 
 Retries after a temporary failure: 5, 15 and 45 minutes after the previous attempt, then wait for the next daily slot.
 
 - [ ] **Step 1:** Write failing tests with a fake clock:
   - The slot is stable, lies inside the window, and stays at the same local time across both clock changes.
   - One check per day; a slot missed while off runs at startup; two missed days cause one check.
-  - `PROVIDER_UNAVAILABLE` and `FORMAT_CHANGED` retry on the schedule above, at most three times.
+  - `PROVIDER_UNAVAILABLE`, `FORMAT_CHANGED` and `PARTIAL` or `INTERRUPTED` runs retry on the schedule above, at most three times.
   - `RATE_LIMITED` and `BLOCKED` wait for the next slot.
   - `INVALID_CREDENTIALS` and `ACTION_REQUIRED` cause no checks and no keep-alives.
   - "Check now" is refused 14 minutes after the last attempt and allowed after 15.
@@ -395,7 +402,7 @@ Retries after a temporary failure: 5, 15 and 45 minutes after the previous attem
 **Files:** Create `src/bill_collector/web/{app,auth}.py`, base and sign-in templates, `web/i18n/{en,ro}.json`, `tests/web/test_auth.py`, `tests/web/test_headers.py`, `tests/web/test_i18n.py`
 
 **Interfaces:**
-- Produces: `create_app(settings: Settings, services: Services) -> FastAPI`, where `Services` holds `repo`, `vault`, `runner`, `clock`; dependency `require_admin`; `require_csrf`; template function `t(key, **values)`; `GET /healthz` returning only `{"status": "ok"}`.
+- Produces: `create_app(settings: Settings, services: Services) -> FastAPI`, where `Services` holds `repo`, `vault`, `registry`, `runner`, `clock`; dependency `require_admin`; `require_csrf`; template function `t(key, **values)`; `GET /healthz` returning only `{"status": "ok"}`.
 
 Settled values: Argon2id library defaults; password at least 12 characters; session cookie `HttpOnly`, `SameSite=Strict`, 12 hours idle and 7 days at most; `Secure` when `public_url` is HTTPS; session tokens stored as SHA-256. After 5 failed sign-ins, wait 30 seconds, doubling up to 15 minutes, applied globally because there is one administrator.
 
