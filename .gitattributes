@@ -1,3 +1,5 @@
 * text=auto eol=lf
+# Vendored files must stay byte for byte what was released.
+*.min.js -text
 *.png binary
 *.ico binary

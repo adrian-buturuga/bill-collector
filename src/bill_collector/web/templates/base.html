@@ -8,6 +8,11 @@
   <meta name="referrer" content="same-origin">
   <title>{% block title %}{% endblock %} - Bill Collector</title>
   <link rel="stylesheet" href="/static/app.css">
+  {% if csrf_token %}
+  {# No code from pages, no styles added, no pages kept in the browser, and errors are shown. #}
+  <meta name="htmx-config" content='{"allowEval": false, "allowScriptTags": false, "includeIndicatorStyles": false, "selfRequestsOnly": true, "historyCacheSize": 0, "responseHandling": [{"code": "204", "swap": false}, {"code": "[23]..", "swap": true}, {"code": "[45]..", "swap": true, "error": true}]}'>
+  <script src="/static/htmx.min.js" defer></script>
+  {% endif %}
 </head>
 <body>
   <header>
@@ -19,6 +24,13 @@
     </form>
     {% endif %}
   </header>
+  {% if csrf_token %}
+  <nav class="menu" aria-label="{{ t('base.menu') }}">
+    {% for link, text in [("/", t("overview.title")), ("/bills", t("bills.title")), ("/accounts", t("accounts.title")), ("/health", t("health.title")), ("/settings", t("settings.title"))] %}
+    <a href="{{ link }}"{% if path == link %} aria-current="page"{% endif %}>{{ text }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
   <main>
     {% block content %}{% endblock %}
   </main>

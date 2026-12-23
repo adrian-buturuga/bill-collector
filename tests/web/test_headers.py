@@ -112,7 +112,9 @@ def test_pages_use_nothing_the_policy_forbids(site: Site) -> None:
     browser = site.browser()
     browser.sign_in()
     for page in (browser.get("/"), site.browser().get("/signin"), browser.get("/nothing")):
-        assert not re.search(r"<script|<style|\sstyle=|\son\w+=|https?://", page.text)
+        assert not re.search(
+            r"<script(?! src=\"/static/)|<style|\sstyle=|\son\w+=|https?://", page.text
+        )
         # Without this, browsers would send "Origin: null" with our own forms.
         assert '<meta name="referrer" content="same-origin">' in page.text
 

@@ -1,5 +1,6 @@
 import re
 from collections.abc import Iterator
+from datetime import UTC, date, datetime
 from pathlib import Path
 from string import Formatter
 
@@ -11,6 +12,7 @@ from bill_collector.web.translations import (
     LANGUAGES,
     Translator,
     load_texts,
+    load_translators,
     preferred_language,
 )
 
@@ -24,15 +26,20 @@ def site(tmp_path: Path) -> Iterator[Site]:
         yield site
 
 
-def placeholders(text: str) -> list[str]:
-    return sorted(name for _, name, _, _ in Formatter().parse(text) if name is not None)
+def placeholders(text: str) -> list[set[str]]:
+    """What each form of a text needs; one that depends on a number has several forms."""
+    forms = text.split("|")
+    return [{name for _, name, _, _ in Formatter().parse(form) if name} for form in forms]
 
 
 def used_keys() -> set[str]:
     """Every key passed to ``t``, and every text that looks like a key of a known group."""
     groups = "|".join({key.partition(".")[0] for key in ENGLISH})
-    pattern = re.compile(rf"""\bt\(\s*["']([^"']+)["']|["']((?:{groups})\.(?!html\b)[a-z_]+)["']""")
-    files = [*WEB.rglob("*.html"), *WEB.rglob("*.py")]
+    pattern = re.compile(
+        rf"""\bt\(\s*["']([^"']+)["']|["']((?:{groups})\.(?!html\b)[a-z_]+(?:\.[a-z_]+)*)["']"""
+    )
+    # Connectors name the texts of their own fields and questions.
+    files = [*WEB.rglob("*.html"), *WEB.rglob("*.py"), *(WEB.parent / "connectors").glob("*.py")]
     found = [pattern.findall(path.read_text("utf-8")) for path in files]
     return {first or second for matches in found for first, second in matches}
 
@@ -43,11 +50,73 @@ def test_languages_have_the_same_keys_and_placeholders(language: str) -> None:
     assert texts.keys() == ENGLISH.keys()
     for key, text in texts.items():
         assert text.strip(), key
-        assert placeholders(text) == placeholders(ENGLISH[key]), key
+        assert text.count("|") in (0, 2, 11), key
+        if key.startswith("date."):
+            assert text.count("|") == 11
+            continue
+        # One form for a single thing, and in every form the same values.
+        assert all(form == placeholders(ENGLISH[key])[0] for form in placeholders(text)), key
 
 
 def test_every_key_exists_and_is_used() -> None:
     assert used_keys() == ENGLISH.keys()
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("en", {0: "0 bills", 1: "1 bill", 2: "2 bills", 19: "19 bills", 101: "101 bills"}),
+        (
+            "ro",
+            {
+                0: "0 facturi",
+                1: "1 factură",
+                2: "2 facturi",
+                19: "19 facturi",
+                20: "20 de facturi",
+                100: "100 de facturi",
+                101: "101 facturi",
+                119: "119 facturi",
+                120: "120 de facturi",
+            },
+        ),
+    ],
+)
+def test_plurals(language: str, expected: dict[int, str]) -> None:
+    forms = {
+        "en": "{count} bill|{count} bills",
+        "ro": "{count} factură|{count} facturi|{count} de facturi",
+    }
+    t = Translator(language, {"n": forms[language]}, {})
+    assert {number: t.count("n", number) for number in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("minor", "english", "romanian"),
+    [
+        (123456, "1,234.56 RON", "1.234,56 RON"),
+        (5, "0.05 RON", "0,05 RON"),
+        (-123456, "-1,234.56 RON", "-1.234,56 RON"),
+        (100000000, "1,000,000.00 RON", "1.000.000,00 RON"),
+    ],
+)
+def test_amounts_follow_the_language(minor: int, english: str, romanian: str) -> None:
+    translators = load_translators()
+    assert translators["en"].amount(minor, "RON") == english
+    assert translators["ro"].amount(minor, "RON") == romanian
+
+
+def test_dates_follow_the_language_and_moments_are_in_bucharest() -> None:
+    translators = load_translators()
+    day = date(2026, 5, 3)
+    assert translators["en"].day(day) == "3 May 2026"
+    assert translators["ro"].day(day) == "3 mai 2026"
+    # Still 2026 in UTC.
+    moment = datetime(2026, 12, 31, 22, 5, tzinfo=UTC)
+    assert translators["en"].moment(moment) == "1 Jan 2027, 00:05"
+    assert translators["ro"].moment(moment) == "1 ian. 2027, 00:05"
+    assert translators["en"].month(date(2026, 12, 1)) == "December"
+    assert translators["ro"].month(date(2026, 12, 1)) == "decembrie"
 
 
 def test_every_file_is_offered() -> None:

@@ -1,10 +1,15 @@
-"""The web application with a real database, and browsers to visit it with."""
+"""The web application with a real database, and browsers to visit it with.
+
+Requests of one site share an event loop, so what a request starts in the background goes on
+during later requests, as on a real server.
+"""
 
 import asyncio
 import re
-from collections.abc import Iterator
+from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from html import unescape
 from pathlib import Path
 from typing import Any
 
@@ -35,15 +40,35 @@ def csrf_in(page: httpx.Response) -> str:
     return match[1]
 
 
+def words(page: httpx.Response | str) -> str:
+    """The text a visitor reads, on one line."""
+    html = page if isinstance(page, str) else page.text
+    html = re.sub(r"(?s)<head>.*?</head>", "", html)
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
+
+
+def part(page: httpx.Response, element_id: str) -> str:
+    """The text inside one element."""
+    start = re.search(rf'<(\w+)[^>]*\sid="{re.escape(element_id)}"[^>]*>', page.text)
+    assert start is not None, f"nothing on the page has the id {element_id}"
+    depth, rest = 1, page.text[start.end() :]
+    for tag in re.finditer(rf"<(/?){start[1]}\b[^>]*>", rest):
+        depth += -1 if tag[1] else 1
+        if depth == 0:
+            return words(rest[: tag.start()])
+    raise AssertionError(f"{element_id} is never closed")
+
+
 class Browser:
     """Keeps cookies like a browser. Redirects are returned, not followed."""
 
-    def __init__(self, app: FastAPI, url: str, peer: str) -> None:
+    def __init__(self, app: FastAPI, url: str, peer: str, loop: asyncio.Runner) -> None:
+        self.loop = loop
         transport = httpx.ASGITransport(app, client=(peer, 50000))
         self.client = httpx.AsyncClient(transport=transport, base_url=url)
 
     def send(self, method: str, path: str, **options: Any) -> httpx.Response:
-        return asyncio.run(self.client.request(method, path, **options))
+        return self.loop.run(self.client.request(method, path, **options))
 
     def get(self, path: str, **options: Any) -> httpx.Response:
         return self.send("GET", path, **options)
@@ -54,6 +79,11 @@ class Browser:
     def submit(self, path: str, **data: str) -> httpx.Response:
         """Open the page and send its form."""
         return self.post(path, csrf_token=csrf_in(self.get(path)), **data)
+
+    def follow(self, answer: httpx.Response) -> httpx.Response:
+        """The page a change leads to."""
+        assert answer.status_code == 303, answer.status_code
+        return self.get(answer.headers["location"])
 
     def sign_in(self, password: str = RIGHT) -> httpx.Response:
         """Sign in from the form, which is only shown without a session."""
@@ -75,8 +105,9 @@ class Browser:
 class Site:
     """One installation. ``now`` is its clock."""
 
-    def __init__(self, repo: Repo, settings: Settings) -> None:
+    def __init__(self, repo: Repo, settings: Settings, loop: asyncio.Runner) -> None:
         self.now = NOW
+        self.loop = loop
         self.repo = repo
         self.settings = settings
         self.app = self.start()
@@ -101,13 +132,26 @@ class Site:
             clock=clock,
             setup_token=SETUP_CODE,
         )
+        self.services = services
         return create_app(self.settings, services)
+
+    def run[T](self, work: Coroutine[Any, Any, T]) -> T:
+        return self.loop.run(work)
+
+    def settle(self) -> None:
+        """Let everything in the background finish."""
+
+        async def wait() -> None:
+            while others := asyncio.all_tasks() - {asyncio.current_task()}:
+                await asyncio.wait(others, timeout=5)
+
+        self.run(wait())
 
     def wait(self, **time: float) -> None:
         self.now += timedelta(**time)
 
     def browser(self, url: str = LOCAL, peer: str = "192.0.2.7") -> Browser:
-        return Browser(self.app, url, peer)
+        return Browser(self.app, url, peer, self.loop)
 
 
 KEY = generate_key()
@@ -120,6 +164,7 @@ def open_site(tmp_path: Path, *, admin: bool = True, **settings: Any) -> Iterato
         repo = Repo(engine)
         if admin:
             repo.create_admin(RIGHT_HASH, NOW)
-        yield Site(repo, Settings(data_dir=tmp_path, **settings))
+        with asyncio.Runner() as loop:
+            yield Site(repo, Settings(data_dir=tmp_path, **settings), loop)
     finally:
         engine.dispose()

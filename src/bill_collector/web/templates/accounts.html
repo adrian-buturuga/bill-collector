@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% from "_forms.html" import field, select %}
+{% from "_parts.html" import account_action, csrf, notice_line, waiting_line with context %}
+{% block title %}{{ t("accounts.title") }}{% endblock %}
+{% block content %}
+<div id="live">
+  <h1>{{ t("accounts.title") }}</h1>
+  {{ notice_line() }}
+  {% if busy %}
+  {{ waiting_line() }}
+  {% endif %}
+  {% for account in accounts %}
+  <section class="card">
+    <div class="top">
+      <h2>{{ account.label }}</h2>
+      {{ account_action(account.id, account.label, account.state) }}
+    </div>
+    <dl class="facts">
+      <div><dt>{{ t("account.provider") }}</dt> <dd>{{ providers[account.connector] }}</dd></div>
+      <div><dt>{{ t("account.household") }}</dt> <dd>{{ names[records[account.id].household_id] }}</dd></div>
+      <div><dt>{{ t("account.state") }}</dt> <dd>{{ t(states[account.state]) }}</dd></div>
+      <div><dt>{{ t("account.last_success") }}</dt> <dd>{{ t.moment(account.last_success) if account.last_success else t("account.never") }}</dd></div>
+    </dl>
+    {% for location in locations[account.id] %}
+    <form method="post" class="inline" action="/accounts/{{ account.id }}/locations/{{ location.id }}">
+      {{ csrf() }}
+      <div class="field">
+        <label for="location-{{ location.id }}"><bdi>{{ location.label|clean }}</bdi></label>
+        <select id="location-{{ location.id }}" name="household">
+          <option value="">{{ t("accounts.follow", household=names[records[account.id].household_id]) }}</option>
+          {% for household in households %}
+          <option value="{{ household.id }}"{% if household.id == location.household_id %} selected{% endif %}>{{ household.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <button class="quiet">{{ t("accounts.move") }}</button>
+    </form>
+    {% endfor %}
+    <p class="links">
+      <a href="/accounts/{{ account.id }}/signin">{{ t("accounts.change_sign_in") }}</a>
+      <a href="/accounts/{{ account.id }}/delete">{{ t("accounts.delete") }}</a>
+    </p>
+  </section>
+  {% else %}
+  <p class="empty">{{ t("overview.no_accounts") if households else t("overview.no_households") }}</p>
+  {% endfor %}
+</div>
+{% if households %}
+<section class="card">
+  <h2>{{ t("accounts.add") }}</h2>
+  {% if connectors %}
+  <form method="post" action="/accounts">
+    {{ csrf() }}
+    {% set offered = [] %}
+    {% for connector in connectors %}{% set _ = offered.append((connector.manifest.id, connector.manifest.name)) %}{% endfor %}
+    {% set homes = [] %}
+    {% for household in households %}{% set _ = homes.append((household.id, household.name)) %}{% endfor %}
+    {{ select("connector", "connector", t("account.provider"), offered) }}
+    {{ select("account-household", "household", t("account.household"), homes) }}
+    {{ field("label", t("accounts.label"), hint=t("accounts.label_hint"), maxlength=longest_name) }}
+    <button>{{ t("accounts.add_and_sign_in") }}</button>
+  </form>
+  {% else %}
+  <p>{{ t("accounts.no_providers") }}</p>
+  {% endif %}
+</section>
+{% endif %}
+<section class="card">
+  <h2>{{ t("accounts.households") }}</h2>
+  <ul class="accounts">
+    {% for household in households %}
+    <li>
+      <span class="what"><strong>{{ household.name }}</strong></span>
+      <form method="post" action="/households/{{ household.id }}/delete">
+        {{ csrf() }}
+        <button class="quiet">{{ t("accounts.delete_household") }}<span class="hidden"> {{ household.name }}</span></button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  <form method="post" action="/households">
+    {{ csrf() }}
+    {{ field("name", t("accounts.household_name"), hint=t("accounts.household_hint"), maxlength=longest_name) }}
+    <button>{{ t("overview.add_household") }}</button>
+  </form>
+</section>
+{% endblock %}

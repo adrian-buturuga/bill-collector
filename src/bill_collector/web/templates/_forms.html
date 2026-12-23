@@ -1,5 +1,6 @@
-{# A labelled input. The error and hint are announced together with the field. #}
-{% macro field(name, label, error=none, hint=none, type="text", autocomplete="off", autofocus=false) %}
+{# A labelled input. The error and hint are announced together with the field. Give no value
+   for anything secret. #}
+{% macro field(name, label, error=none, hint=none, type="text", autocomplete="off", autofocus=false, required=true, value="", inputmode=none, maxlength=none) %}
 <div class="field">
   <label for="{{ name }}">{{ label }}</label>
   {% if hint %}
@@ -8,7 +9,11 @@
   {% if error %}
   <p class="error" id="{{ name }}-error">{{ error }}</p>
   {% endif %}
-  <input id="{{ name }}" name="{{ name }}" type="{{ type }}" autocomplete="{{ autocomplete }}" required
+  <input id="{{ name }}" name="{{ name }}" type="{{ type }}" autocomplete="{{ autocomplete }}"
+    {%- if required %} required{% endif %}
+    {%- if value and type != "password" %} value="{{ value }}"{% endif %}
+    {%- if inputmode %} inputmode="{{ inputmode }}"{% endif %}
+    {%- if maxlength %} maxlength="{{ maxlength }}"{% endif %}
     {%- if error or hint %} aria-describedby="{{ name ~ '-error' if error }}{{ ' ' if error and hint }}{{ name ~ '-hint' if hint }}"{% endif %}
     {%- if error %} aria-invalid="true"{% endif %}
     {%- if autofocus %} autofocus{% endif %}>
@@ -20,4 +25,15 @@
 {% if text %}
 <p class="error" role="alert">{{ text }}</p>
 {% endif %}
+{% endmacro %}
+
+{% macro select(id, name, label, options, chosen=none) %}
+<div class="field">
+  <label for="{{ id }}">{{ label }}</label>
+  <select id="{{ id }}" name="{{ name }}">
+    {% for value, text in options %}
+    <option value="{{ value }}"{% if value == chosen %} selected{% endif %}>{{ text }}</option>
+    {% endfor %}
+  </select>
+</div>
 {% endmacro %}

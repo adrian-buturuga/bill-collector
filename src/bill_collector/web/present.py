@@ -1,0 +1,299 @@
+"""What the pages say about the data: groups, reasons and notices. No amounts are computed."""
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import date
+
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+
+from bill_collector.connectors.base import ErrorCategory
+from bill_collector.domain.bills import Amounts, BillStatus, DueGroup
+from bill_collector.overview import (
+    AccountView,
+    BillRow,
+    Completeness,
+    HouseholdOverview,
+    LocationView,
+    NextStep,
+    Overview,
+)
+from bill_collector.runner import PAUSED
+from bill_collector.storage.repo import Account, AccountState
+from bill_collector.web.rendering import Renderer, clean, is_htmx, page_address
+from bill_collector.web.translations import Translator
+
+STATUSES = {
+    BillStatus.PAID: "status.paid",
+    BillStatus.OVERDUE: "status.overdue",
+    BillStatus.PARTIAL: "status.partial",
+    BillStatus.UNPAID: "status.unpaid",
+    BillStatus.UNKNOWN: "status.unknown",
+}
+COMPLETENESS = {
+    Completeness.COMPLETE: "data.complete",
+    Completeness.STALE: "data.stale",
+    Completeness.INCOMPLETE: "data.incomplete",
+}
+STATES = {
+    AccountState.NEW: "state.new",
+    AccountState.OK: "state.ok",
+    AccountState.FAILING: "state.failing",
+    AccountState.ACTION_REQUIRED: "state.action_required",
+    AccountState.INVALID_CREDENTIALS: "state.invalid_credentials",
+}
+STEPS = {
+    NextStep.NONE: "step.none",
+    NextStep.SIGN_IN: "step.sign_in",
+    NextStep.CHECK_CREDENTIALS: "step.check_credentials",
+    NextStep.WAIT: "step.wait",
+    NextStep.FIRST_CHECK: "step.first_check",
+}
+CATEGORIES = {
+    ErrorCategory.INVALID_CREDENTIALS: "category.invalid_credentials",
+    ErrorCategory.ACTION_REQUIRED: "category.action_required",
+    ErrorCategory.RATE_LIMITED: "category.rate_limited",
+    ErrorCategory.BLOCKED: "category.blocked",
+    ErrorCategory.PROVIDER_UNAVAILABLE: "category.provider_unavailable",
+    ErrorCategory.FORMAT_CHANGED: "category.format_changed",
+}
+# What a change led to, by the short name that travels in the address after a redirect.
+NOTICES = {
+    "account_busy": "notice.account_busy",
+    "account_deleted": "notice.account_deleted",
+    "check_not_now": "notice.check_not_now",
+    "check_paused": "notice.check_paused",
+    "check_started": "notice.check_started",
+    "check_too_soon": "notice.check_too_soon",
+    "household_added": "notice.household_added",
+    "household_deleted": "notice.household_deleted",
+    "household_in_use": "notice.household_in_use",
+    "location_moved": "notice.location_moved",
+    "name_invalid": "notice.name_invalid",
+    "paid_changed": "notice.paid_changed",
+    "paid_cleared": "notice.paid_cleared",
+    "paid_set": "notice.paid_set",
+    "signed_in": "notice.signed_in",
+    "signed_in_only": "notice.signed_in_only",
+}
+
+# With one every three seconds this outlasts the longest check.
+_MOST_POLLS = 120
+
+
+# Bills in groups
+
+
+@dataclass(slots=True)
+class Group:
+    """Lines of one kind. ``balances`` are locations whose balance stands in for bills."""
+
+    key: str
+    title: str
+    rows: list[BillRow] = field(default_factory=list)
+    balances: list[tuple[AccountView, LocationView]] = field(default_factory=list)
+
+
+def _group_of(row: BillRow, today: date) -> str:
+    if row.status is BillStatus.UNKNOWN:
+        return "unknown"
+    if row.status is BillStatus.OVERDUE:
+        return "overdue"
+    if row.group is not None:
+        return "upcoming" if row.group is DueGroup.UPCOMING else "due"
+    # A balance stands in for this one, so it belongs to no total; go by its date.
+    due = row.due_date
+    later = due is not None and (due.year, due.month) > (today.year, today.month)
+    return "upcoming" if later else "due"
+
+
+def groups(household: HouseholdOverview, today: date) -> list[Group]:
+    """The open bills and counted balances of a household, without empty groups."""
+    found = {
+        "overdue": Group("overdue", "group.overdue"),
+        "due": Group("due", "group.due"),
+        "upcoming": Group("upcoming", "group.upcoming"),
+        "unknown": Group("unknown", "group.unknown"),
+    }
+    for row in household.bills:
+        found[_group_of(row, today)].rows.append(row)
+    for account in household.accounts:
+        for location in account.locations:
+            if location.balance_counted is not None:
+                found["due"].balances.append((account, location))
+    return [group for group in found.values() if group.rows or group.balances]
+
+
+def overdue_bills(view: Overview) -> int:
+    """How many bills are past their due date."""
+    rows = (row for household in view.households for row in household.bills)
+    return sum(row.status is BillStatus.OVERDUE for row in rows)
+
+
+# How far the data can be trusted
+
+
+def _accounts(view: Overview) -> list[AccountView]:
+    """Each account once, with its locations in all the households shown."""
+    return [account for household in view.households for account in household.accounts]
+
+
+def _owes(amounts: Amounts) -> bool:
+    return bool(amounts.due_now or amounts.upcoming or amounts.unknown_bills)
+
+
+def _names(accounts: Iterable[AccountView]) -> str:
+    return ", ".join(dict.fromkeys(clean(account.label) for account in accounts))
+
+
+def _account_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str]:
+    reasons = []
+    for account in {account.id: account for account in accounts}.values():
+        label = clean(account.label)
+        if account.last_success is None:
+            reasons.append(t("reason.never", account=label))
+        elif account.stale:
+            moment = t.moment(account.last_success)
+            reasons.append(t("reason.stale_account", account=label, moment=moment))
+    return reasons
+
+
+def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str]:
+    """Addresses the provider stopped reporting although their account is up to date."""
+    reasons = []
+    for account in accounts:
+        for location in account.locations:
+            if account.stale or not location.stale or not _owes(location.amounts):
+                continue
+            names = {"account": clean(account.label), "location": clean(location.label)}
+            if location.last_reported_at is None:
+                reasons.append(t("reason.location_never", **names))
+            else:
+                moment = t.moment(location.last_reported_at)
+                reasons.append(t("reason.stale_location", moment=moment, **names))
+    return reasons
+
+
+def reasons(t: Translator, view: Overview) -> list[str]:
+    """Why the totals may not be the whole truth, in words."""
+    accounts = _accounts(view)
+    found = _account_reasons(t, accounts) + _location_reasons(t, accounts)
+    if view.unknown_bills:
+        found.append(t.count("reason.unknown_bills", view.unknown_bills))
+    known = [account for account in accounts if account.last_success is not None]
+    waiting = [account for account in known if account.state is AccountState.NEW]
+    troubled = [a for a in known if a.state not in (AccountState.NEW, AccountState.OK)]
+    if troubled:
+        found.append(t("reason.problems", accounts=_names(troubled)))
+    if waiting:
+        found.append(t("reason.not_checked_yet", accounts=_names(waiting)))
+    return found
+
+
+def mismatches(view: Overview) -> list[tuple[AccountView, LocationView]]:
+    """Locations whose bills and balance disagree."""
+    return [
+        (account, location)
+        for account in _accounts(view)
+        for location in account.locations
+        if location.amounts.mismatch
+    ]
+
+
+def is_uncertain(amounts: Amounts, completeness: Completeness | None) -> bool:
+    """Whether an amount that is not there could still exist."""
+    return completeness is Completeness.INCOMPLETE or amounts.incomplete or amounts.mismatch
+
+
+# Pages
+
+
+def renderer_of(request: Request) -> Renderer:
+    """The renderer of the application."""
+    renderer: Renderer = request.app.state.renderer
+    return renderer
+
+
+def find_account(request: Request, account_id: str) -> Account:
+    """The account with this ID; anything else is an address that does not exist."""
+    for account in request.app.state.services.repo.list_accounts():
+        if account.id == account_id:
+            found: Account = account
+            return found
+    raise HTTPException(404)
+
+
+def is_busy(request: Request, account_id: str) -> bool:
+    """Whether something is being done with an account. Only ask about one that exists."""
+    locked: bool = request.app.state.services.runner.lock(account_id).locked()
+    return locked
+
+
+def provider_name(request: Request, connector: str) -> str:
+    """The name of a provider, or its ID if it is not offered any more."""
+    try:
+        name: str = request.app.state.services.registry.get(connector).manifest.name
+    except KeyError:
+        return connector
+    return name
+
+
+def _polls(request: Request) -> int:
+    """Which refresh in a row this is, 0 for a page the visitor opened."""
+    text = request.query_params.get("poll", "")
+    if not is_htmx(request) or not (text.isascii() and text.isdigit()) or len(text) > 3:
+        return 0
+    return int(text)
+
+
+def live_page(
+    request: Request,
+    template: str,
+    busy: bool,
+    *,
+    status: int = 200,
+    **values: object,
+) -> Response:
+    """A page whose ``#live`` part refreshes itself, for a while, as long as ``busy``."""
+    renderer, polls = renderer_of(request), _polls(request)
+    again = page_address(request, poll=polls + 1) if busy and polls < _MOST_POLLS else None
+    if polls and again:
+        return renderer.page(request, "waiting.html", poll=again, here=page_address(request))
+    # The refresh was meant for the line that says to wait.
+    headers = {"HX-Retarget": "#live", "HX-Reselect": "#live"} if polls else None
+    return page(
+        request,
+        template,
+        status=status,
+        headers=headers,
+        busy=busy,
+        poll=again,
+        here=page_address(request),
+        **values,
+    )
+
+
+def page(
+    request: Request,
+    template: str,
+    *,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+    **values: object,
+) -> Response:
+    """A page for the administrator, with the notice a redirect may have brought."""
+    return renderer_of(request).page(
+        request,
+        template,
+        status=status,
+        headers=headers,
+        notice=NOTICES.get(request.query_params.get("notice", "")),
+        statuses=STATUSES,
+        completeness_texts=COMPLETENESS,
+        states=STATES,
+        steps=STEPS,
+        categories=CATEGORIES,
+        paused=PAUSED,
+        **values,
+    )

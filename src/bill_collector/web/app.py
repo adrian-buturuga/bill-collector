@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, Response
+from starlette.responses import Response
 
 from bill_collector.config import Settings
 from bill_collector.connectors.registry import Registry
@@ -20,12 +20,12 @@ from bill_collector.runner import Runner
 from bill_collector.scheduler import Scheduler
 from bill_collector.storage.repo import Repo
 from bill_collector.vault import Vault
-from bill_collector.web import auth
+from bill_collector.web import auth, pages, signin
 from bill_collector.web.auth import SIGNED_IN, Auth, SignInRequiredError, ask_to_sign_in
 from bill_collector.web.rendering import Cookies, Renderer
 from bill_collector.web.shield import STATIC_PATH, Shield
+from bill_collector.web.signin import SignIns
 
-home = APIRouter(default_response_class=HTMLResponse)
 health = APIRouter()
 
 
@@ -41,13 +41,6 @@ class Services:
     clock: Callable[[], datetime]
     # From new_setup_token; the caller shows it to the owner.
     setup_token: str | None = field(default=None, repr=False)
-
-
-@home.get("/")
-async def home_page(request: Request) -> Response:
-    """The first page after signing in."""
-    renderer: Renderer = request.app.state.renderer
-    return renderer.page(request, "home.html")
 
 
 @health.get("/healthz")
@@ -102,10 +95,11 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
     app.state.cookies = cookies
     app.state.renderer = renderer
     app.state.auth = Auth(services.repo, services.clock, services.setup_token)
+    app.state.signins = SignIns(services.repo, services.vault, services.runner, services.clock)
 
     for router in (health, auth.public):
         app.include_router(router, include_in_schema=describe)
-    for router in (home, auth.private):
+    for router in (pages.router, signin.router, auth.private):
         app.include_router(router, dependencies=SIGNED_IN, include_in_schema=describe)
 
     # Windows takes types from its registry, where a wrong one would disable the file.

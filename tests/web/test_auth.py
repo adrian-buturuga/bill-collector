@@ -173,7 +173,7 @@ def test_of_two_simultaneous_setups_one_wins(new_site: Site, processes: int) -> 
         return await client.post("/setup", data=form | both)
 
     async def race() -> list[httpx.Response]:
-        clients = [Browser(app, LOCAL, "192.0.2.7").client for app in apps]
+        clients = [Browser(app, LOCAL, "192.0.2.7", new_site.loop).client for app in apps]
         return await asyncio.gather(*map(set_up, clients, passwords))
 
     answers = asyncio.run(race())

@@ -1,0 +1,428 @@
+"""The pages the owner looks at, and the changes made from them."""
+
+import re
+import unicodedata
+from datetime import date
+from typing import Annotated
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+from fastapi import APIRouter, Form
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+
+from bill_collector.config import Settings
+from bill_collector.domain.bills import today_in_bucharest
+from bill_collector.overview import AccountView, Overview, build_overview, month_view
+from bill_collector.runner import PAUSED
+from bill_collector.scheduler import can_check_now
+from bill_collector.storage.repo import (
+    AccountState,
+    Bill,
+    CheckRun,
+    HouseholdInUseError,
+    NotFoundError,
+    Repo,
+)
+from bill_collector.web.auth import (
+    MIN_PASSWORD,
+    Auth,
+    ThrottledError,
+    WrongSecretError,
+    local_path,
+    password_problem,
+    remember_browser,
+)
+from bill_collector.web.present import (
+    find_account,
+    groups,
+    is_busy,
+    is_uncertain,
+    live_page,
+    mismatches,
+    overdue_bills,
+    page,
+    provider_name,
+    reasons,
+    renderer_of,
+)
+
+_LONGEST_NAME = 60
+_FIRST_YEAR, _LAST_YEAR = 2000, 2100
+_MONTH = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])")
+# As many as the scheduler looks at, to come to the same answer.
+_RUNS = 32
+
+router = APIRouter(default_response_class=HTMLResponse)
+
+
+def _repo(request: Request) -> Repo:
+    repo: Repo = request.app.state.services.repo
+    return repo
+
+
+def _overview(request: Request, household: str) -> Overview:
+    services = request.app.state.services
+    try:
+        return build_overview(services.repo, services.clock(), household or None)
+    except NotFoundError:
+        raise HTTPException(404) from None
+
+
+def _today(request: Request) -> date:
+    return today_in_bucharest(request.app.state.services.clock())
+
+
+def _last_run(request: Request, account_id: str) -> CheckRun | None:
+    return next(iter(_repo(request).list_runs(account_id, 1)), None)
+
+
+def _busy(request: Request) -> set[str]:
+    accounts = _repo(request).list_accounts()
+    return {account.id for account in accounts if is_busy(request, account.id)}
+
+
+def _once(view: Overview) -> list[AccountView]:
+    """Each account once, although it may be part of several households."""
+    accounts = {a.id: a for household in view.households for a in household.accounts}
+    return sorted(accounts.values(), key=lambda account: (account.label, account.id))
+
+
+def _provider_names(request: Request) -> dict[str, str]:
+    accounts = _repo(request).list_accounts()
+    return {a.connector: provider_name(request, a.connector) for a in accounts}
+
+
+# What is shown
+
+
+@router.get("/")
+async def overview_page(request: Request, household: str = "") -> Response:
+    """What has to be paid, and how far that can be trusted."""
+    view, today, busy = _overview(request, household), _today(request), _busy(request)
+    shown = _once(view)
+    runs = [run for account in shown if (run := _last_run(request, account.id))]
+    return live_page(
+        request,
+        "overview.html",
+        any(account.id in busy for account in shown),
+        view=view,
+        today=today,
+        selected=household,
+        households=_repo(request).list_households(),
+        sections=[(item, groups(item, today)) for item in view.households],
+        overdue=overdue_bills(view),
+        reasons=reasons(renderer_of(request).translator(request), view),
+        mismatches=mismatches(view),
+        uncertain=is_uncertain,
+        busy_accounts=busy,
+        last_check=max((run.started_at for run in runs), default=None),
+        providers=_provider_names(request),
+    )
+
+
+def _month(text: str, today: date) -> date:
+    if not text:
+        return today.replace(day=1)
+    match = _MONTH.fullmatch(text)
+    if match is None or not _FIRST_YEAR <= int(match[1]) <= _LAST_YEAR:
+        raise HTTPException(404)
+    return date(int(match[1]), int(match[2]), 1)
+
+
+def _months_away(month: date, step: int) -> str | None:
+    """The month before or after, as in the address."""
+    count = month.year * 12 + month.month - 1 + step
+    year = count // 12
+    return f"{year}-{count % 12 + 1:02}" if _FIRST_YEAR <= year <= _LAST_YEAR else None
+
+
+@router.get("/bills")
+async def bills_page(request: Request, month: str = "", household: str = "") -> Response:
+    """Every bill of one month, paid or not."""
+    today = _today(request)
+    first = _month(month, today)
+    view = _overview(request, household)
+    now = request.app.state.services.clock()
+    rows = month_view(_repo(request), first.year, first.month, household or None, now=now)
+    locations = [location for account in _all_accounts(view) for location in account.locations]
+
+    def address(to: str | None, slug: str = household) -> str | None:
+        """This page for another month or household."""
+        if to is None:
+            return None
+        query = {"month": to} | ({"household": slug} if slug else {})
+        return "/bills?" + urlencode(query)
+
+    return page(
+        request,
+        "bills.html",
+        rows=rows,
+        month=first,
+        this_month=f"{first:%Y-%m}",
+        earlier=address(_months_away(first, -1)),
+        later=address(_months_away(first, 1)),
+        address=address,
+        selected=household,
+        households=_repo(request).list_households(),
+        view=view,
+        reasons=reasons(renderer_of(request).translator(request), view),
+        balance_only=any(item.balance_counted is not None for item in locations),
+        here=address(f"{first:%Y-%m}"),
+    )
+
+
+def _all_accounts(view: Overview) -> list[AccountView]:
+    return [account for household in view.households for account in household.accounts]
+
+
+@router.get("/accounts")
+async def accounts_page(request: Request) -> Response:
+    """Households, accounts and addresses, and the forms that change them."""
+    repo, busy = _repo(request), _busy(request)
+    view = _overview(request, "")
+    return live_page(
+        request,
+        "accounts.html",
+        bool(busy),
+        accounts=_once(view),
+        records={account.id: account for account in repo.list_accounts()},
+        locations={a.id: repo.list_locations(a.id) for a in repo.list_accounts()},
+        runs={a.id: _last_run(request, a.id) for a in repo.list_accounts()},
+        households=repo.list_households(),
+        names={household.id: household.name for household in repo.list_households()},
+        busy_accounts=busy,
+        providers=_provider_names(request),
+        connectors=request.app.state.services.registry.all(),
+        longest_name=_LONGEST_NAME,
+    )
+
+
+@router.get("/health")
+async def health_page(request: Request) -> Response:
+    """How the checks went, without addresses or anything about bills."""
+    accounts = _once(_overview(request, ""))
+    return page(
+        request,
+        "health.html",
+        accounts=accounts,
+        runs={account.id: _last_run(request, account.id) for account in accounts},
+        providers=_provider_names(request),
+    )
+
+
+# Changes
+
+
+def _back_to(target: str, notice: str) -> Response:
+    """To a page of this site, which then says what happened."""
+    url = urlsplit(local_path(target))
+    query = [(k, v) for k, v in parse_qsl(url.query) if k not in ("notice", "poll", "lang")]
+    return RedirectResponse(f"{url.path}?{urlencode([*query, ('notice', notice)])}", 303)
+
+
+def _name(text: str) -> str | None:
+    """A name as stored, or ``None`` if it is empty, too long or has invisible characters."""
+    name = unicodedata.normalize("NFC", text.strip())
+    return name if 0 < len(name) <= _LONGEST_NAME and name.isprintable() else None
+
+
+@router.post("/households")
+async def add_household(request: Request, name: Annotated[str, Form()] = "") -> Response:
+    """Create a household."""
+    wanted = _name(name)
+    if wanted is None:
+        return _back_to("/accounts", "name_invalid")
+    _repo(request).add_household(wanted)
+    return _back_to("/accounts", "household_added")
+
+
+@router.post("/households/{household_id}/delete")
+async def delete_household(request: Request, household_id: str) -> Response:
+    """Delete a household nothing belongs to."""
+    repo = _repo(request)
+    if all(household.id != household_id for household in repo.list_households()):
+        raise HTTPException(404)
+    try:
+        repo.delete_household(household_id)
+    except HouseholdInUseError:
+        return _back_to("/accounts", "household_in_use")
+    return _back_to("/accounts", "household_deleted")
+
+
+@router.post("/accounts")
+async def add_account(
+    request: Request,
+    household: Annotated[str, Form()] = "",
+    connector: Annotated[str, Form()] = "",
+    label: Annotated[str, Form()] = "",
+) -> Response:
+    """Create an account and go on to its first sign-in."""
+    offered = {item.manifest.id for item in request.app.state.services.registry.all()}
+    if connector not in offered:
+        raise HTTPException(404)
+    wanted = _name(label)
+    if wanted is None:
+        return _back_to("/accounts", "name_invalid")
+    repo = _repo(request)
+    try:
+        account = repo.add_account(household, connector, wanted, {})
+    except NotFoundError:
+        raise HTTPException(404) from None
+    # Otherwise the scheduler would try to check it before there is a password.
+    repo.set_state(account.id, AccountState.ACTION_REQUIRED)
+    return RedirectResponse(f"/accounts/{account.id}/signin", 303)
+
+
+def _delete_page(request: Request, account_id: str, *, wrong: bool = False) -> Response:
+    account = find_account(request, account_id)
+    repo = _repo(request)
+    return page(
+        request,
+        "account_delete.html",
+        status=422 if wrong else 200,
+        account=account,
+        locations=len(repo.list_locations(account.id)),
+        bills=len(repo.list_bills(account.id)),
+        wrong=wrong,
+    )
+
+
+@router.get("/accounts/{account_id}/delete")
+async def delete_account_form(request: Request, account_id: str) -> Response:
+    """Say what would be removed and ask for the label."""
+    return _delete_page(request, account_id)
+
+
+@router.post("/accounts/{account_id}/delete")
+async def delete_account(
+    request: Request, account_id: str, label: Annotated[str, Form()] = ""
+) -> Response:
+    """Delete an account with everything that belongs to it."""
+    account = find_account(request, account_id)
+    typed, expected = (unicodedata.normalize("NFC", x).strip() for x in (label, account.label))
+    if typed != expected:
+        return _delete_page(request, account_id, wrong=True)
+    if is_busy(request, account.id):
+        return _back_to("/accounts", "account_busy")
+    async with request.app.state.services.runner.lock(account.id):
+        _repo(request).delete_account(account.id)
+        request.app.state.signins.forget_account(account.id)
+    return _back_to("/accounts", "account_deleted")
+
+
+@router.post("/accounts/{account_id}/locations/{location_id}")
+async def assign_location(
+    request: Request,
+    account_id: str,
+    location_id: str,
+    household: Annotated[str, Form()] = "",
+) -> Response:
+    """Count an address towards another household, or towards that of its account again."""
+    account, repo = find_account(request, account_id), _repo(request)
+    if all(location.id != location_id for location in repo.list_locations(account.id)):
+        raise HTTPException(404)
+    try:
+        repo.assign_location(location_id, household or None)
+    except NotFoundError:
+        raise HTTPException(404) from None
+    return _back_to("/accounts", "location_moved")
+
+
+@router.post("/accounts/{account_id}/check")
+async def check_now(
+    request: Request, account_id: str, target: Annotated[str, Form(alias="next")] = "/"
+) -> Response:
+    """Start a check that goes on without this request, or say why not."""
+    account, services = find_account(request, account_id), request.app.state.services
+    if services.scheduler.check_now(account.id):
+        notice = "check_started"
+    elif account.state in PAUSED:
+        notice = "check_paused"
+    elif is_busy(request, account.id):
+        notice = "account_busy"
+    elif not can_check_now(services.repo.list_runs(account.id, _RUNS), services.clock()):
+        notice = "check_too_soon"
+    else:
+        notice = "check_not_now"
+    return _back_to(target, notice)
+
+
+def _shown(bill: Bill) -> str:
+    """What the page showed as still to pay, to notice if it has changed since."""
+    return "" if bill.remaining is None else f"{bill.remaining.minor} {bill.remaining.currency}"
+
+
+@router.post("/bills/{bill_id}/paid")
+async def mark_paid(
+    request: Request,
+    bill_id: str,
+    paid: Annotated[str, Form()] = "",
+    shown: Annotated[str, Form()] = "",
+    target: Annotated[str, Form(alias="next")] = "/bills",
+) -> Response:
+    """Set or remove the owner's own mark on a bill."""
+    repo = _repo(request)
+    bill = next((item for item in repo.list_bills() if item.id == bill_id), None)
+    if bill is None or paid not in ("0", "1"):
+        raise HTTPException(404)
+    if paid == "1" and shown != _shown(bill):
+        # Otherwise an amount the owner has never seen would vanish from the totals.
+        return _back_to(target, "paid_changed")
+    repo.set_manual_paid(bill.id, paid == "1", request.app.state.services.clock())
+    return _back_to(target, "paid_set" if paid == "1" else "paid_cleared")
+
+
+# Settings
+
+
+def _settings_page(
+    request: Request,
+    status: int = 200,
+    errors: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+) -> Response:
+    settings: Settings = request.app.state.settings
+    return page(
+        request,
+        "settings.html",
+        status=status,
+        headers=headers,
+        settings=settings,
+        errors=errors or {},
+        minimum=MIN_PASSWORD,
+    )
+
+
+@router.get("/settings")
+async def settings_page(request: Request) -> Response:
+    """The language, the configuration without secrets, and the password form."""
+    return _settings_page(request)
+
+
+@router.post("/settings")
+async def change_password(
+    request: Request,
+    current_password: Annotated[str, Form()] = "",
+    password: Annotated[str, Form()] = "",
+    password_repeat: Annotated[str, Form()] = "",
+) -> Response:
+    """Change the administrator's password, which ends every session."""
+    auth: Auth = request.app.state.auth
+    cookies, t = request.app.state.cookies, renderer_of(request).translator(request)
+    if errors := password_problem(t, password, password_repeat):
+        return _settings_page(request, 422, errors)
+    try:
+        known_browser = await auth.change_password(
+            current_password, password, cookies.get(request, "known_browser")
+        )
+    except ThrottledError as error:
+        text = t("form.wait", seconds=error.seconds)
+        return _settings_page(request, 429, {"": text}, {"Retry-After": str(error.seconds)})
+    except WrongSecretError:
+        return _settings_page(request, 401, {"current_password": t("signin.wrong_password")})
+    request.app.state.signins.forget_all()
+    response = RedirectResponse("/signin", 303)
+    cookies.delete(response, "session")
+    remember_browser(request, response, known_browser)
+    return response

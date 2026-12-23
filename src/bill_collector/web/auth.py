@@ -22,7 +22,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from bill_collector.logs import SafeLogger
 from bill_collector.storage.repo import Repo, WebSession
-from bill_collector.web.rendering import Cookies, Renderer
+from bill_collector.web.rendering import Cookies, Renderer, is_htmx, page_address
 from bill_collector.web.shield import SAFE_METHODS
 from bill_collector.web.translations import Translator
 
@@ -241,6 +241,29 @@ class Auth:
         self._events.info("sign-in succeeded")
         return SignedIn(token, self._new_known_browser(password_hash))
 
+    async def change_password(self, current: str, new: str, known_browser: str | None) -> str:
+        """Replace the password with one that :func:`password_problem` accepts.
+
+        The current one is checked and throttled as at sign-in. Every session ends. Returns the
+        value that keeps this browser known.
+        """
+        lane = self._known_browsers if self._is_known(known_browser) else self._strangers
+        async with lane.attempt:
+            lane.throttle.check()
+            lane.throttle.count()
+            old_hash = self._repo.admin_password_hash()
+            if old_hash is None or not await self._matches(current, old_hash):
+                self._report_failure("password change refused", lane.throttle)
+                raise WrongSecretError
+            new_hash = await asyncio.to_thread(self._hasher.hash, _normal(new))
+            if self._repo.admin_password_hash() != old_hash:
+                # Changed from elsewhere meanwhile, so the current one was not current.
+                raise WrongSecretError
+            self._repo.change_admin_password(new_hash)
+            lane.throttle.clear()
+        self._events.info("password changed")
+        return self._new_known_browser(new_hash)
+
     def _new_known_browser(self, password_hash: str) -> str:
         expiry = int((self._clock() + _KNOWN_FOR).timestamp())
         claim = f"{secrets.token_urlsafe(16)}.{expiry}"
@@ -357,8 +380,11 @@ def ask_to_sign_in(request: Request) -> Response:
         return RedirectResponse("/setup", 303)
     if request.method not in SAFE_METHODS:
         return _renderer(request).error(request, 401)
-    target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    target = page_address(request)
     query = "" if target == "/" else "?" + urlencode({"next": target})
+    if is_htmx(request):
+        # It would follow a redirect by itself and put the form into the page.
+        return Response(status_code=401, headers={"HX-Redirect": "/signin" + query})
     return RedirectResponse("/signin" + query, 303)
 
 
@@ -400,7 +426,8 @@ def _refused_form(
     return _form_page(request, template, 401, errors={field: message})
 
 
-def _remember_browser(request: Request, response: Response, value: str) -> None:
+def remember_browser(request: Request, response: Response, value: str) -> None:
+    """Keep the value that marks this browser as known."""
     max_age = int(_KNOWN_FOR.total_seconds())
     _cookies(request).set(response, "known_browser", value, max_age=max_age)
 
@@ -453,7 +480,7 @@ async def set_up(
     except (ThrottledError, WrongSecretError) as error:
         return _refused_form(request, "setup.html", error, "setup_token", t("setup.wrong_token"))
     response = RedirectResponse("/signin", 303)
-    _remember_browser(request, response, known_browser)
+    remember_browser(request, response, known_browser)
     return response
 
 
@@ -493,7 +520,7 @@ async def sign_in(
         return _refused_form(request, "signin.html", error, "password", message)
     response = RedirectResponse(local_path(target), 303)
     cookies.set(response, "session", signed_in.session, max_age=int(_LONGEST.total_seconds()))
-    _remember_browser(request, response, signed_in.known_browser)
+    remember_browser(request, response, signed_in.known_browser)
     cookies.delete(response, "form")
     return response
 
@@ -502,6 +529,7 @@ async def sign_in(
 async def sign_out(request: Request, session: Admin) -> Response:
     """End the session. The browser stays known."""
     _auth(request).sign_out(session)
+    request.app.state.signins.forget_session(session.token_hash)
     response = RedirectResponse("/signin", 303)
     _cookies(request).delete(response, "session")
     return response

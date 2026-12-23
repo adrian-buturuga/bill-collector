@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% from "_forms.html" import field %}
+{% from "_parts.html" import csrf, waiting_line with context %}
+{% block title %}{{ t("connect.title") }}{% endblock %}
+{% block content %}
+<div id="live">
+  <h1>{{ t("connect.title") }}: {{ account.label }}</h1>
+  <p class="hint">{{ provider }}</p>
+  <div id="signin">
+  {% if busy %}
+  {{ waiting_line() }}
+  {% else %}
+  {% if note or attempts_left %}
+  <div class="notice" role="alert">
+    {% for text in note %}
+    <p>{{ t(text) }}</p>
+    {% endfor %}
+    {% if attempts_left %}
+    <p>{{ t.count("connect.attempts_left", attempts_left) }}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if not available %}
+  <p>{{ t("connect.not_available") }}</p>
+  {% elif challenge %}
+  <form method="post" action="/accounts/{{ account.id }}/signin/answer">
+    {{ csrf() }}
+    <input type="hidden" name="step" value="{{ step }}">
+    {% if challenge.kind == "choice" %}
+    <fieldset>
+      <legend>{{ t(challenge.prompt_key) }}</legend>
+      {% for _, text in challenge.options %}
+      <label class="choice"><input type="radio" name="reply" value="{{ loop.index0 }}" required> <bdi>{{ text|clean }}</bdi></label>
+      {% endfor %}
+    </fieldset>
+    <button>{{ t("connect.choose") }}</button>
+    {% elif challenge.kind == "code" %}
+    {{ field("reply", t(challenge.prompt_key), autocomplete="one-time-code", autofocus=true, maxlength=64) }}
+    <button>{{ t("connect.send_code") }}</button>
+    {% else %}
+    <div class="field">
+      <label for="reply">{{ t(challenge.prompt_key) }}</label>
+      <textarea id="reply" name="reply" rows="6" autocomplete="off" spellcheck="false" required></textarea>
+    </div>
+    <button>{{ t("connect.send_text") }}</button>
+    {% endif %}
+    <p class="hint">{{ t("connect.question_lifetime") }}</p>
+  </form>
+  <form method="post" action="/accounts/{{ account.id }}/signin/restart">
+    {{ csrf() }}
+    <button class="quiet">{{ t("connect.restart") }}</button>
+  </form>
+  {% else %}
+  <p>{{ t("connect.intro") }}</p>
+  <form method="post" action="/accounts/{{ account.id }}/signin">
+    {{ csrf() }}
+    <input type="hidden" name="step" value="{{ step }}">
+    {% for item in inputs %}
+    {% if item.saved %}
+    {% set hint = t("connect.saved") %}
+    {% elif not item.required %}
+    {% set hint = t("connect.optional") %}
+    {% else %}
+    {% set hint = none %}
+    {% endif %}
+    {{ field("field_" ~ item.name, t(item.label_key), t(item.error) if item.error else none, hint,
+             type="password" if item.secret else "text",
+             autocomplete="new-password" if item.secret else "off",
+             required=item.required and not item.saved, value=item.value) }}
+    {% endfor %}
+    <button>{{ t("signin.submit") }}</button>
+  </form>
+  <p class="hint">{{ t("connect.stored") }}</p>
+  {% endif %}
+  {% endif %}
+  </div>
+  <p><a href="/accounts">{{ t("connect.back") }}</a></p>
+</div>
+{% endblock %}

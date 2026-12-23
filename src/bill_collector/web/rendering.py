@@ -17,6 +17,12 @@ from bill_collector.web.translations import (
 
 _YEAR = 365 * 24 * 60 * 60
 
+# HTMX leaves an element alone unless told otherwise, so an error replaces the whole content.
+_WHOLE_CONTENT = {"HX-Retarget": "main", "HX-Reselect": "main", "HX-Reswap": "outerHTML"}
+# About this one request, so not part of a link to the same page.
+_PASSING = frozenset({"lang", "notice", "poll"})
+_LONGEST_TEXT = 120
+
 _ERRORS = {
     400: "error.bad_request",
     401: "error.signed_out",
@@ -26,6 +32,24 @@ _ERRORS = {
     409: "error.already_set_up",
     413: "error.too_large",
 }
+
+
+def is_htmx(request: Request) -> bool:
+    """Whether HTMX asks, which only changes how much of a page is needed."""
+    return request.headers.get("hx-request") == "true"
+
+
+def page_address(request: Request, **changes: object) -> str:
+    """The path and query of a page without what only concerned this request."""
+    kept = [(k, v) for k, v in request.query_params.multi_items() if k not in _PASSING]
+    query = urlencode([*kept, *changes.items()])
+    return request.url.path + (f"?{query}" if query else "")
+
+
+def clean(text: str) -> str:
+    """Provider text for display: no invisible or direction characters, and not endless."""
+    visible = "".join(c for c in text if c.isprintable())
+    return visible if len(visible) <= _LONGEST_TEXT else visible[: _LONGEST_TEXT - 1] + "…"
 
 
 class Cookies:
@@ -77,6 +101,7 @@ class Renderer:
             trim_blocks=True,
             lstrip_blocks=True,
         )
+        self._templates.filters["clean"] = clean
 
     def translator(self, request: Request) -> Translator:
         """Texts in the language just chosen, chosen earlier, or preferred by the browser."""
@@ -99,14 +124,14 @@ class Renderer:
         """Render a page. ``?lang=`` on any page also stores the choice."""
         t = self.translator(request)
         session = getattr(request.state, "session", None)
-        others = [(k, v) for k, v in request.query_params.multi_items() if k != "lang"]
         html = self._templates.get_template(template).render(
             t=t,
             csrf_token=session.csrf_token if session else None,
             languages=[
-                (code, name, "?" + urlencode([*others, ("lang", code)]))
+                (code, name, "?" + page_address(request, lang=code).partition("?")[2])
                 for code, name in LANGUAGES.items()
             ],
+            path=request.url.path,
             **values,
         )
         response = HTMLResponse(html, status, headers)
@@ -121,4 +146,6 @@ class Renderer:
         t = self.translator(request)
         general = "error.server" if status >= 500 else "error.bad_request"
         message = t(_ERRORS.get(status, general))
+        if is_htmx(request):
+            headers = {**(headers or {}), **_WHOLE_CONTENT}
         return self.page(request, "error.html", status=status, headers=headers, message=message)

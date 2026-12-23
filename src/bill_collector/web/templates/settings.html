@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% from "_forms.html" import field, form_error %}
+{% from "_parts.html" import csrf with context %}
+{% block title %}{{ t("settings.title") }}{% endblock %}
+{% block content %}
+<h1>{{ t("settings.title") }}</h1>
+<section class="card">
+  <h2>{{ t("base.language") }}</h2>
+  <p class="links">
+    {% for code, name, link in languages %}
+    {% if code == t.language %}
+    <span lang="{{ code }}" aria-current="true">{{ name }}</span>
+    {% else %}
+    <a lang="{{ code }}" hreflang="{{ code }}" href="{{ link }}">{{ name }}</a>
+    {% endif %}
+    {% endfor %}
+  </p>
+</section>
+<section class="card">
+  <h2>{{ t("settings.password") }}</h2>
+  <p>{{ t("settings.password_explained") }}</p>
+  {{ form_error(errors.get("")) }}
+  <form method="post">
+    {{ csrf() }}
+    {{ field("current_password", t("settings.current_password"), errors.get("current_password"), type="password", autocomplete="current-password") }}
+    {{ field("password", t("settings.new_password"), errors.get("password"), t("form.password_hint", minimum=minimum), type="password", autocomplete="new-password") }}
+    {{ field("password_repeat", t("form.password_repeat"), errors.get("password_repeat"), type="password", autocomplete="new-password") }}
+    <button>{{ t("settings.change_password") }}</button>
+  </form>
+</section>
+<section class="card">
+  <h2>{{ t("settings.configuration") }}</h2>
+  <p class="hint">{{ t("settings.configuration_explained") }}</p>
+  <dl class="facts">
+    <div><dt>{{ t("settings.address") }}</dt> <dd>{{ settings.public_url }}</dd></div>
+    <div><dt>{{ t("settings.listens_on") }}</dt> <dd>{{ settings.host }}:{{ settings.port }}</dd></div>
+    <div><dt>{{ t("settings.allowed_hosts") }}</dt> <dd>{{ settings.allowed_hosts|join(", ") }}</dd></div>
+    <div><dt>{{ t("settings.trusted_proxies") }}</dt> <dd>{{ settings.trusted_proxies|join(", ") or t("data.none") }}</dd></div>
+    <div><dt>{{ t("settings.window") }}</dt> <dd>{{ settings.window_start.strftime("%H:%M") }} - {{ settings.window_end.strftime("%H:%M") }}</dd></div>
+    <div><dt>{{ t("settings.data_folder") }}</dt> <dd>{{ settings.data_dir }}</dd></div>
+    <div><dt>{{ t("settings.key") }}</dt> <dd>{{ t("settings.key_file") if settings.key_file else t("settings.keychain") }}</dd></div>
+  </dl>
+</section>
+{% endblock %}

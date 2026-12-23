@@ -1,0 +1,900 @@
+import asyncio
+import io
+import logging
+import re
+from collections.abc import Awaitable, Callable, Iterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from website import NOW, RIGHT, Browser, Site, csrf_in, open_site, part, words
+
+import bill_collector.connectors
+from bill_collector.connectors.base import (
+    Challenge,
+    ConnectorError,
+    Context,
+    Credentials,
+    ErrorCategory,
+    Field,
+    Manifest,
+    Reply,
+    Session,
+    SessionExpired,
+    Snapshot,
+)
+from bill_collector.connectors.simulated import SimulatedConnector
+from bill_collector.logs import configure_logging
+from bill_collector.storage.repo import AccountState, RunOutcome
+from bill_collector.vault import VaultError
+from bill_collector.web import signin
+from bill_collector.web.present import CATEGORIES
+
+TYPED = "Hunter2-<&>-părolă"
+SAVED = "an-older-password"
+OLD = {"username": "owner", "password": SAVED}
+HOSTILE = "<script>alert(1)</script>\"'>\u202e"
+CODE = Challenge("code", "connector.simulated.enter_code", state={"login": "hidden-state"})
+CHOICE = Challenge(
+    "choice",
+    "connector.simulated.choose_phone",
+    (("key-1", "Phone 01"), ("key-2", HOSTILE)),
+    {"login": "hidden-state"},
+)
+
+type Step = Callable[[Context, Any], Awaitable[Session | Challenge]]
+
+
+def result(value: Session | Challenge | Exception) -> Step:
+    async def step(ctx: Context, given: Any) -> Session | Challenge:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    return step
+
+
+class Scripted:
+    """A provider that does what a test tells it and notes what it was sent."""
+
+    manifest = Manifest(
+        id="scripted",
+        name="Scripted",
+        hosts=frozenset({"scripted.invalid"}),
+        fields=(
+            Field("username", "connector.simulated.username", secret=False),
+            Field("password", "connector.simulated.password", secret=True),
+            Field(
+                "scenario",
+                "connector.simulated.scenario",
+                secret=False,
+                required=False,
+                pattern="[a-z]+",
+            ),
+        ),
+        interactive_login=True,
+    )
+
+    def __init__(self) -> None:
+        self.logins: list[Credentials] = []
+        self.answers: list[Reply] = []
+        self.on_login = result({"token": "new"})
+        self.on_answer = result({"token": "new"})
+        self.reached = asyncio.Event()
+
+    async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
+        self.logins.append(credentials)
+        self.reached.set()
+        return await self.on_login(ctx, credentials)
+
+    async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
+        self.answers.append(reply)
+        self.reached.set()
+        return await self.on_answer(ctx, reply)
+
+    async def refresh(self, ctx: Context, session: Session) -> Session:
+        raise SessionExpired
+
+    async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        return Snapshot((), complete=True)
+
+
+@pytest.fixture
+def site(tmp_path: Path) -> Iterator[Site]:
+    with open_site(tmp_path) as site:
+        yield site
+
+
+@pytest.fixture
+def provider(site: Site) -> Scripted:
+    scripted = Scripted()
+    site.services.registry._connectors["scripted"] = scripted
+    return scripted
+
+
+@pytest.fixture
+def browser(site: Site) -> Browser:
+    browser = site.browser()
+    browser.sign_in()
+    return browser
+
+
+def add_account(
+    site: Site,
+    connector: str = "scripted",
+    *,
+    saved: bool = False,
+    state: AccountState = AccountState.ACTION_REQUIRED,
+) -> str:
+    households = site.repo.list_households() or [site.repo.add_household("Home")]
+    account = site.repo.add_account(households[0].id, connector, "Digi", {})
+    if saved:
+        site.services.vault.store(account.id, "credentials", OLD)
+        site.services.vault.store(account.id, "session", {"token": "old"})
+    site.repo.set_state(account.id, state)
+    return account.id
+
+
+def step_in(page: httpx.Response) -> str:
+    match = re.search(r'name="step" value="([^"]+)"', page.text)
+    assert match is not None, "the page has no sign-in form"
+    return match[1]
+
+
+def path_of(account: str) -> str:
+    return f"/accounts/{account}/signin"
+
+
+def form_of(page: httpx.Response, **values: str) -> dict[str, str]:
+    return {"csrf_token": csrf_in(page), "step": step_in(page), **values}
+
+
+def log_in(browser: Browser, account: str, password: str = TYPED, **values: str) -> httpx.Response:
+    page = browser.get(path_of(account))
+    fields = {"field_username": "owner", "field_password": password, **values}
+    return browser.post(path_of(account), **form_of(page, **fields))
+
+
+def answer(browser: Browser, account: str, reply: str) -> httpx.Response:
+    form = form_of(browser.get(path_of(account)), reply=reply)
+    return browser.post(path_of(account) + "/answer", **form)
+
+
+def stored(site: Site, account: str) -> tuple[Any, Any, AccountState]:
+    vault = site.services.vault
+    [state] = [item.state for item in site.repo.list_accounts() if item.id == account]
+    return vault.load(account, "credentials"), vault.load(account, "session"), state
+
+
+def pending(site: Site) -> dict[str, Any]:
+    held: dict[str, Any] = site.app.state.signins._pending
+    return held
+
+
+def error(category: ErrorCategory, key: str = "rejected") -> ConnectorError:
+    return ConnectorError(category, key)
+
+
+REJECTED = error(ErrorCategory.INVALID_CREDENTIALS)
+UNTOUCHED = (OLD, {"token": "old"}, AccountState.OK)
+
+
+# From the form to a stored session
+
+
+def test_sms_sign_in_from_start_to_first_check(site: Site, browser: Browser) -> None:
+    account = add_account(site, "simulated_sms")
+    page = browser.follow(log_in(browser, account, field_scenario="normal"))
+    text = part(page, "signin")
+    assert "Phone ending 01" in text and "Phone ending 02" in text
+    assert stored(site, account)[:2] == (None, None)
+    page = browser.follow(answer(browser, account, "1"))
+    assert 'autocomplete="one-time-code"' in page.text
+    done = answer(browser, account, " 123456 ")
+    assert done.headers["location"] == "/?notice=signed_in"
+    credentials, session, state = stored(site, account)
+    assert credentials == {"username": "owner", "password": TYPED, "scenario": "normal"}
+    assert session["token"].startswith("sim.normal.")
+    assert pending(site) == {}
+    site.settle()
+    assert stored(site, account)[2] is AccountState.OK
+    [run] = site.repo.list_runs(account, 5)
+    assert run.outcome is RunOutcome.OK
+    assert "125.50 RON" in words(browser.get("/"))
+
+
+def test_a_sign_in_without_questions(site: Site, browser: Browser) -> None:
+    account = add_account(site, "simulated")
+    assert log_in(browser, account).headers["location"] == "/?notice=signed_in"
+    site.settle()
+    assert stored(site, account)[2] is AccountState.OK
+
+
+def test_success_resumes_a_paused_account_within_the_cooldown(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.INVALID_CREDENTIALS)
+    run = site.repo.start_run(account, NOW)
+    site.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.INVALID_CREDENTIALS, 0, NOW)
+    assert log_in(browser, account).headers["location"] == "/?notice=signed_in"
+    site.settle()
+    assert len(site.repo.list_runs(account, 5)) == 2
+    assert stored(site, account)[2] is AccountState.OK
+
+
+def test_a_check_that_cannot_start_is_not_promised(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    site.services.scheduler._stopping = True
+    done = log_in(browser, account)
+    assert done.headers["location"] == "/?notice=signed_in_only"
+    assert stored(site, account)[2] is AccountState.NEW
+
+
+def test_a_pasted_text_is_asked_for_in_a_large_field(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(Challenge("paste", "connector.simulated.enter_code"))
+    page = browser.follow(log_in(browser, account))
+    assert "<textarea" in page.text
+    assert answer(browser, account, "x" * 5000).headers["location"] == "/?notice=signed_in"
+    assert provider.answers == ["x" * 5000]
+
+
+# The form
+
+
+def test_the_form_follows_the_manifest(site: Site, browser: Browser, provider: Scripted) -> None:
+    page = browser.get(path_of(add_account(site)))
+    inputs = {
+        name: tag for tag, name in re.findall(r'(<input[^>]*name="field_(\w+)"[^>]*>)', page.text)
+    }
+    assert list(inputs) == ["username", "password", "scenario"]
+    assert 'type="password"' in inputs["password"] and " required" in inputs["password"]
+    # Or the browser would offer the administrator's own password.
+    assert 'autocomplete="new-password"' in inputs["password"]
+    assert " required" not in inputs["scenario"]
+
+
+@pytest.mark.parametrize(
+    ("values", "field"),
+    [
+        ({"field_username": " "}, "username"),
+        ({"field_password": ""}, "password"),
+        ({"field_scenario": "Not Allowed"}, "scenario"),
+        ({"field_username": "x" * 1025}, "username"),
+        ({"field_password": "x" * 1025}, "password"),
+    ],
+)
+def test_invalid_input_is_not_sent(
+    site: Site, browser: Browser, provider: Scripted, values: dict[str, str], field: str
+) -> None:
+    account = add_account(site)
+    page = browser.get(path_of(account))
+    fields = {"field_username": "owner", "field_password": TYPED, **values}
+    refused = browser.post(path_of(account), **form_of(page, **fields))
+    assert refused.status_code == 422 and f'id="field_{field}-error"' in refused.text
+    assert provider.logins == []
+    assert not leaks(refused.text)
+    # What was typed is still there, except for secrets, and the form still works.
+    if field != "username":
+        assert 'value="owner"' in refused.text
+    again = form_of(refused, field_username="owner", field_password=TYPED)
+    assert browser.post(path_of(account), **again).status_code == 303
+    assert len(provider.logins) == 1
+
+
+def leaks(text: str) -> bool:
+    variants = [TYPED, SAVED, "Hunter2", "hidden-state", "123456"]
+    return any(variant in text for variant in variants)
+
+
+def test_secrets_appear_in_no_response(site: Site, provider: Scripted) -> None:
+    seen: list[httpx.Response] = []
+
+    class Watching(Browser):
+        def send(self, method: str, path: str, **options: Any) -> httpx.Response:
+            seen.append(super().send(method, path, **options))
+            return seen[-1]
+
+    browser = Watching(site.app, "http://127.0.0.1:8080", "192.0.2.7", site.loop)
+    browser.sign_in()
+    account = add_account(site, saved=True)
+    provider.on_login = result(REJECTED)
+    browser.follow(log_in(browser, account))
+    log_in(browser, account, field_scenario="NO")
+    provider.on_login = result(CODE)
+    browser.follow(log_in(browser, account))
+    provider.on_answer = result(REJECTED)
+    browser.follow(answer(browser, account, "123456"))
+    provider.on_answer = result({"token": "hidden-state"})
+    answer(browser, account, "123456")
+    site.settle()
+    for path in ("/", "/bills", "/accounts", "/health", "/settings", path_of(account)):
+        browser.get(path)
+    browser.get(f"/accounts/{account}/delete")
+    assert len(seen) > 20
+    for response in seen:
+        assert not leaks(response.text)
+        assert not leaks(str(response.headers))
+
+
+def test_a_stored_secret_is_only_said_to_be_saved(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True)
+    page = browser.get(path_of(account))
+    assert "Saved" in part(page, "field_password-hint")
+    assert SAVED not in page.text
+    assert not re.search(r'<input[^>]*type="password"[^>]*\svalue=', page.text)
+    # Left empty, the stored one is used, and kept.
+    assert log_in(browser, account, password="").status_code == 303
+    assert provider.logins == [OLD]
+    assert stored(site, account)[0] == OLD
+
+
+def test_a_stored_secret_can_be_replaced(site: Site, browser: Browser, provider: Scripted) -> None:
+    account = add_account(site, saved=True)
+    log_in(browser, account)
+    assert stored(site, account)[0] == {"username": "owner", "password": TYPED}
+
+
+def test_credentials_that_cannot_be_read_are_asked_for_again(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    site.repo.put_secret(account, "credentials", b"damaged", NOW)
+    page = browser.get(path_of(account))
+    assert page.status_code == 200 and "Saved" not in words(page)
+    log_in(browser, account)
+    assert stored(site, account)[0] == {"username": "owner", "password": TYPED}
+
+
+# Rejected
+
+
+def test_a_rejected_password_changes_nothing(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = result(REJECTED)
+    page = browser.follow(log_in(browser, account))
+    assert "did not accept" in part(page, "signin")
+    assert stored(site, account) == UNTOUCHED
+    # Neither the rejected password nor the stored one is sent without typing something.
+    assert "Saved" not in words(page)
+    assert log_in(browser, account, password="").status_code == 422
+    assert len(provider.logins) == 1
+    provider.on_login = result({"token": "new"})
+    assert log_in(browser, account).status_code == 303
+    assert stored(site, account)[1] == {"token": "new"}
+
+
+@pytest.mark.parametrize("state", [AccountState.OK, AccountState.ACTION_REQUIRED])
+def test_rejected_stored_credentials_pause_the_account(
+    site: Site, browser: Browser, provider: Scripted, state: AccountState
+) -> None:
+    account = add_account(site, saved=True, state=state)
+    provider.on_login = result(REJECTED)
+    browser.follow(log_in(browser, account, password=""))
+    assert stored(site, account) == (OLD, {"token": "old"}, AccountState.INVALID_CREDENTIALS)
+    # Also after a restart, the same password is not sent again.
+    site.app = site.start()
+    site.services.registry._connectors["scripted"] = provider
+    visitor = site.browser()
+    visitor.sign_in()
+    assert log_in(visitor, account, password="").status_code == 422
+    assert len(provider.logins) == 1
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected"),
+    [
+        (error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error"), "could not be reached"),
+        (error(ErrorCategory.RATE_LIMITED, "http_status"), "too many requests"),
+        (error(ErrorCategory.BLOCKED, "http_status"), "refuses"),
+        (error(ErrorCategory.FORMAT_CHANGED, "surprise_key"), "different"),
+        (error(ErrorCategory.ACTION_REQUIRED, "surprise_key"), "needs"),
+        (SessionExpired(), "Start again"),
+        (RuntimeError(f"{HOSTILE} {TYPED}"), "unexpected"),
+        (VaultError(f"{HOSTILE} {TYPED}"), "unexpected"),
+    ],
+)
+def test_failures_are_explained_and_change_nothing(
+    site: Site, browser: Browser, provider: Scripted, raised: Exception, expected: str
+) -> None:
+    log = io.StringIO()
+    root = logging.getLogger()
+    before = (root.handlers, root.level)
+    configure_logging(logging.DEBUG, log)
+    try:
+        account = add_account(site, saved=True, state=AccountState.OK)
+        provider.on_login = result(raised)
+        page = browser.follow(log_in(browser, account))
+    finally:
+        root.handlers, root.level = before
+    assert expected.lower() in part(page, "signin").lower()
+    assert "surprise_key" not in page.text and not leaks(page.text)
+    assert stored(site, account) == UNTOUCHED
+    assert pending(site) == {}
+    assert len(provider.logins) == 1
+    assert not leaks(log.getvalue()) and "alert(1)" not in log.getvalue()
+
+
+def test_a_token_saved_during_a_failed_sign_in_is_not_kept(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    async def save_and_fail(ctx: Context, given: Any) -> Session:
+        ctx.save_session({"token": "half-way"})
+        raise error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
+
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = save_and_fail
+    log_in(browser, account)
+    assert stored(site, account) == UNTOUCHED
+
+
+def test_a_session_that_cannot_be_saved_leaves_the_old_one(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = result({"token": object()})
+    page = browser.follow(log_in(browser, account))
+    assert "unexpected" in part(page, "signin")
+    assert stored(site, account) == UNTOUCHED
+
+
+# Codes
+
+
+def test_three_wrong_codes_and_the_sign_in_starts_again(site: Site, browser: Browser) -> None:
+    account = add_account(site, "simulated_sms")
+    simulated = site.services.registry.get("simulated_sms")
+    assert isinstance(simulated, SimulatedConnector)
+    log_in(browser, account)
+    answer(browser, account, "0")
+    for left in ("2 attempts left", "1 attempt left"):
+        page = browser.follow(answer(browser, account, "000000"))
+        assert left in part(page, "signin")
+    page = browser.follow(answer(browser, account, "000000"))
+    assert "Start again" in part(page, "signin")
+    assert 'name="field_username"' in page.text and pending(site) == {}
+    # Nothing started again by itself.
+    assert simulated.provider.logins == 1
+    log_in(browser, account)
+    answer(browser, account, "0")
+    assert answer(browser, account, "123456").headers["location"] == "/?notice=signed_in"
+
+
+def test_a_failed_answer_may_be_repeated_by_the_owner_only(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CHOICE)
+    provider.on_answer = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error"))
+    log_in(browser, account)
+    for _ in range(3):
+        browser.get(path_of(account))
+    # No text message before the owner asks for one.
+    assert provider.answers == []
+    page = browser.follow(answer(browser, account, "0"))
+    assert "Phone 01" in page.text and provider.answers == ["key-1"]
+
+
+@pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
+def test_a_provider_that_refuses_is_left_alone(
+    site: Site, browser: Browser, provider: Scripted, category: ErrorCategory
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    provider.on_answer = result(error(category, "http_status"))
+    log_in(browser, account)
+    answer(browser, account, "1")
+    assert pending(site) == {}
+
+
+def test_an_answer_that_is_not_offered_is_not_sent(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CHOICE)
+    page = browser.follow(log_in(browser, account))
+    assert "<script>" not in page.text and "\u202e" not in page.text
+    assert "alert(1)" in part(page, "signin")
+    assert "key-1" not in page.text
+    for reply in ("2", "-1", "key-1", "", "٠"):
+        page = browser.follow(answer(browser, account, reply))
+        assert "Phone 01" in page.text
+    assert provider.answers == []
+    # That does not count as a wrong code.
+    provider.on_answer = result(CODE)
+    page = browser.follow(answer(browser, account, "1"))
+    assert provider.answers == ["key-2"] and 'autocomplete="one-time-code"' in page.text
+
+
+def test_a_provider_that_repeats_its_question_gets_three_answers(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = provider.on_answer = result(CODE)
+    log_in(browser, account)
+    for reply in ("1", "2", "3"):
+        page = browser.follow(answer(browser, account, reply))
+    assert "Start again" in part(page, "signin") and pending(site) == {}
+    assert len(provider.logins) == 1
+
+
+def test_a_question_without_answers_ends_the_sign_in(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(Challenge("choice", "connector.simulated.choose_phone"))
+    page = browser.follow(log_in(browser, account))
+    assert "different" in part(page, "signin") and pending(site) == {}
+
+
+# Whose challenge it is and how long it lives
+
+
+def test_another_session_cannot_answer(site: Site, browser: Browser, provider: Scripted) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    page = browser.follow(log_in(browser, account))
+    other = site.browser()
+    other.sign_in()
+    theirs = other.get(path_of(account))
+    assert 'name="field_username"' in theirs.text
+    form = form_of(page, reply="1") | {"csrf_token": csrf_in(theirs)}
+    answered = other.post(path_of(account) + "/answer", **form)
+    assert "Nothing was sent" in part(other.follow(answered), "signin")
+    assert provider.answers == []
+    # The owner of the challenge is not disturbed.
+    assert answer(browser, account, "1").headers["location"] == "/?notice=signed_in"
+
+
+def test_a_challenge_expires_after_ten_minutes(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = result(CODE)
+    page = browser.follow(log_in(browser, account))
+    site.wait(minutes=9, seconds=59)
+    assert "one-time-code" in browser.get(path_of(account)).text
+    site.wait(seconds=1)
+    late = browser.post(path_of(account) + "/answer", **form_of(page, reply="1"))
+    text = part(browser.follow(late), "signin")
+    assert "Nothing was sent" in text and "Start again" in text
+    assert provider.answers == [] and pending(site) == {}
+    assert stored(site, account) == UNTOUCHED
+    assert len(provider.logins) == 1
+    log_in(browser, account)
+    assert answer(browser, account, "1").headers["location"] == "/?notice=signed_in"
+
+
+def test_credentials_leave_the_memory_without_a_visit(
+    site: Site, browser: Browser, provider: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(signin, "LIFETIME", timedelta(milliseconds=20))
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    log_in(browser, account)
+    assert len(pending(site)) == 1
+    site.run(asyncio.sleep(0.1))
+    assert pending(site) == {}
+
+
+def test_a_restart_between_question_and_answer(site: Site, browser: Browser) -> None:
+    account = add_account(site, "simulated_sms")
+    page = browser.follow(log_in(browser, account))
+    app = site.start()
+    simulated = site.services.registry.get("simulated_sms")
+    assert isinstance(simulated, SimulatedConnector)
+    after = Browser(app, "http://127.0.0.1:8080", "192.0.2.7", site.loop)
+    after.client.cookies = browser.client.cookies
+    answered = after.post(path_of(account) + "/answer", **form_of(page, reply="0"))
+    page = after.follow(answered)
+    assert "Start again" in part(page, "signin") and 'name="field_username"' in page.text
+    assert simulated.provider.logins == 0
+    assert stored(site, account)[:2] == (None, None)
+
+
+def test_signing_out_drops_the_challenge(site: Site, browser: Browser, provider: Scripted) -> None:
+    first, second = add_account(site), add_account(site)
+    provider.on_login = result(CODE)
+    log_in(browser, first)
+    other = site.browser()
+    other.sign_in()
+    log_in(other, second)
+    browser.post("/signout", csrf_token=csrf_in(browser.get("/")))
+    assert list(pending(site)) == [second]
+
+
+def test_a_new_password_drops_every_challenge(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    provider.on_login = result(CODE)
+    log_in(browser, add_account(site))
+    form = {"password": "a new long password", "password_repeat": "a new long password"}
+    page = browser.get("/settings")
+    browser.post("/settings", csrf_token=csrf_in(page), current_password=RIGHT, **form)
+    assert pending(site) == {}
+
+
+def test_a_challenge_for_a_session_that_ended_meanwhile_is_dropped(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    async def sign_out_meanwhile(ctx: Context, given: Any) -> Challenge:
+        site.repo.delete_old_sessions(NOW, NOW)
+        return CODE
+
+    provider.on_login = sign_out_meanwhile
+    log_in(browser, add_account(site))
+    assert pending(site) == {}
+
+
+def test_only_a_few_can_be_pending(site: Site, browser: Browser, provider: Scripted) -> None:
+    provider.on_login = result(CODE)
+    accounts = [add_account(site) for _ in range(signin.MOST_PENDING + 2)]
+    for account in accounts:
+        log_in(browser, account)
+        site.wait(seconds=1)
+    # The oldest make way.
+    assert list(pending(site)) == accounts[2:]
+
+
+def test_the_step_of_a_question_does_not_sign_in_again(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    page = browser.follow(log_in(browser, account))
+    browser.post(path_of(account), **form_of(page, field_username="a", field_password=TYPED))
+    assert len(provider.logins) == 1
+
+
+def test_the_owner_can_start_again(site: Site, browser: Browser, provider: Scripted) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    page = browser.follow(log_in(browser, account))
+    again = browser.post(path_of(account) + "/restart", csrf_token=csrf_in(page))
+    assert 'name="field_username"' in browser.follow(again).text
+    assert pending(site) == {} and len(provider.logins) == 1
+
+
+# Twice, at once, and slowly
+
+
+def test_the_same_form_twice_signs_in_once(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(REJECTED)
+    form = form_of(browser.get(path_of(account)), field_username="a", field_password=TYPED)
+    for _ in range(2):
+        page = browser.follow(browser.post(path_of(account), **form))
+        # The second one still says how the first went.
+        assert "did not accept" in part(page, "signin")
+    assert len(provider.logins) == 1
+
+
+@pytest.mark.parametrize("what", ["login", "answer"])
+def test_a_double_click_is_one_step(
+    site: Site, browser: Browser, provider: Scripted, what: str
+) -> None:
+    account = add_account(site)
+    held = asyncio.Event()
+
+    async def slowly(ctx: Context, given: Any) -> Session:
+        await held.wait()
+        return {"token": "new"}
+
+    path = path_of(account)
+    if what == "login":
+        provider.on_login = slowly
+        form = form_of(browser.get(path), field_username="a", field_password=TYPED)
+    else:
+        provider.on_login, provider.on_answer = result(CODE), slowly
+        form = form_of(browser.follow(log_in(browser, account)), reply="1")
+        path += "/answer"
+    provider.reached.clear()
+
+    async def both() -> list[httpx.Response]:
+        first = asyncio.create_task(browser.client.post(path, data=form))
+        await provider.reached.wait()
+        # The second answer comes at once instead of waiting for the provider.
+        second = await asyncio.wait_for(browser.client.post(path, data=form), 5)
+        waiting = await asyncio.wait_for(browser.client.get(path_of(account)), 5)
+        held.set()
+        return [await first, second, waiting]
+
+    first, second, waiting = site.run(both())
+    assert first.headers["location"] == "/?notice=signed_in"
+    assert second.headers["location"] == path_of(account)
+    assert "An account is being worked on" in words(waiting)
+    assert 'name="step"' not in waiting.text
+    assert len(provider.logins) == 1 and len(provider.answers) == (what == "answer")
+
+
+def test_two_tabs_share_one_sign_in(site: Site, browser: Browser, provider: Scripted) -> None:
+    account = add_account(site)
+    provider.on_login, provider.on_answer = result(CODE), result(REJECTED)
+    second_tab = browser.get(path_of(account))
+    log_in(browser, account)
+    form = form_of(second_tab, field_username="a", field_password=SAVED)
+    page = browser.follow(browser.post(path_of(account), **form))
+    # No second login, so no second text message; the tab catches up instead.
+    assert len(provider.logins) == 1 and "one-time-code" in page.text
+    first_tab = browser.get(path_of(account))
+    assert step_in(first_tab) == step_in(page)
+    path = path_of(account) + "/answer"
+    browser.post(path, **form_of(first_tab, reply="1"))
+    late = browser.follow(browser.post(path, **form_of(page, reply="2")))
+    assert provider.answers == ["1"]
+    assert "2 attempts left" in part(late, "signin")
+    provider.on_answer = result({"token": "new"})
+    assert answer(browser, account, "3").headers["location"] == "/?notice=signed_in"
+    assert provider.answers == ["1", "3"]
+
+
+def test_a_sign_in_on_another_device_replaces_the_first(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    page = browser.follow(log_in(browser, account))
+    other = site.browser()
+    other.sign_in()
+    log_in(other, account)
+    browser.post(path_of(account) + "/answer", **form_of(page, reply="1"))
+    assert provider.answers == []
+    assert answer(other, account, "2").headers["location"] == "/?notice=signed_in"
+
+
+def test_a_busy_account_is_told_at_once(site: Site, browser: Browser, provider: Scripted) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    form = form_of(browser.get(path_of(account)), field_username="a", field_password=TYPED)
+    lock = site.services.runner.lock(account)
+    site.run(lock.acquire())
+    browser.post(path_of(account), **form)
+    assert provider.logins == []
+    lock.release()
+    page = browser.get(path_of(account))
+    assert "Nothing was sent" in part(page, "signin")
+    # The form was not used up.
+    page = browser.follow(browser.post(path_of(account), **form))
+    form = form_of(page, reply="1")
+    site.run(lock.acquire())
+    browser.post(path_of(account) + "/answer", **form)
+    browser.post(path_of(account) + "/restart", csrf_token=form["csrf_token"])
+    assert provider.answers == []
+    lock.release()
+    done = browser.post(path_of(account) + "/answer", **form)
+    assert done.headers["location"] == "/?notice=signed_in"
+
+
+@pytest.mark.parametrize("what", ["login", "answer"])
+def test_a_slow_provider_does_not_hold_the_account(
+    site: Site,
+    browser: Browser,
+    provider: Scripted,
+    monkeypatch: pytest.MonkeyPatch,
+    what: str,
+) -> None:
+    async def never(ctx: Context, given: Any) -> Session:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    account = add_account(site, saved=True, state=AccountState.OK)
+    monkeypatch.setattr(signin, "TIME_LIMIT", timedelta(milliseconds=50))
+    if what == "login":
+        provider.on_login = never
+        page = browser.follow(log_in(browser, account, password=""))
+    else:
+        provider.on_login, provider.on_answer = result(CODE), never
+        log_in(browser, account)
+        page = browser.follow(answer(browser, account, "1"))
+    assert "did not answer in time" in part(page, "signin")
+    assert not site.services.runner.lock(account).locked()
+    assert stored(site, account) == UNTOUCHED
+    assert len(provider.logins) == 1
+    # The code may have arrived, so it counts, and the owner may try once more.
+    assert ("2 attempts left" in words(page)) == (what == "answer")
+
+
+# Accounts and connectors that go away
+
+
+def test_an_account_deleted_between_question_and_answer(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    page = browser.follow(log_in(browser, account))
+    path = f"/accounts/{account}/delete"
+    browser.post(path, csrf_token=csrf_in(browser.get(path)), label="Digi")
+    assert pending(site) == {}
+    late = browser.post(path_of(account) + "/answer", **form_of(page, reply="1"))
+    assert late.status_code == 404 and provider.answers == []
+
+
+def test_an_account_deleted_while_an_answer_is_checked(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    async def delete_meanwhile(ctx: Context, given: Any) -> Session:
+        site.repo.delete_account(account)
+        return {"token": "new"}
+
+    account = add_account(site)
+    provider.on_login, provider.on_answer = result(CODE), delete_meanwhile
+    log_in(browser, account)
+    assert answer(browser, account, "1").status_code == 404
+    assert pending(site) == {} and site.repo.list_secrets() == []
+
+
+@pytest.mark.parametrize("ending", [{"token": "new"}, CODE, REJECTED])
+def test_an_account_deleted_while_the_provider_answers(
+    site: Site, browser: Browser, provider: Scripted, ending: Session | Challenge | Exception
+) -> None:
+    account = add_account(site, saved=True)
+
+    async def delete_meanwhile(ctx: Context, given: Any) -> Session | Challenge:
+        site.repo.delete_account(account)
+        return await result(ending)(ctx, given)
+
+    provider.on_login = delete_meanwhile
+    assert log_in(browser, account, password="").status_code == 404
+    assert pending(site) == {} and site.repo.list_secrets() == []
+
+
+def test_an_account_is_not_deleted_during_a_step(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    held = asyncio.Event()
+
+    async def slowly(ctx: Context, given: Any) -> Session:
+        await held.wait()
+        return {"token": "new"}
+
+    provider.on_login = slowly
+    page = browser.get(path_of(account))
+    form = form_of(page, field_username="a", field_password=TYPED)
+
+    async def delete_meanwhile() -> httpx.Response:
+        signing_in = asyncio.create_task(browser.client.post(path_of(account), data=form))
+        await provider.reached.wait()
+        data = {"csrf_token": form["csrf_token"], "label": "Digi"}
+        refused = await browser.client.post(f"/accounts/{account}/delete", data=data)
+        held.set()
+        await signing_in
+        return refused
+
+    assert "notice=account_busy" in site.run(delete_meanwhile()).headers["location"]
+    assert stored(site, account)[1] == {"token": "new"}
+
+
+def test_a_provider_that_is_not_offered_any_more(site: Site, browser: Browser) -> None:
+    account = add_account(site, "gone")
+    page = browser.get(path_of(account))
+    assert page.status_code == 200 and "not available" in words(page)
+    assert 'name="step"' not in page.text
+    for suffix in ("", "/answer"):
+        refused = browser.post(path_of(account) + suffix, csrf_token=csrf_in(page), step="x")
+        assert "not available" in words(browser.follow(refused))
+
+
+# Texts
+
+
+def test_every_text_a_connector_names_exists() -> None:
+    folder = Path(bill_collector.connectors.__file__).parent
+    source = "\n".join(path.read_text("utf-8") for path in folder.glob("*.py"))
+    details = set(re.findall(r'(?:ConnectorError\([\w.]+,|_unreadable\()\s*"([a-z_.]+)"', source))
+    assert {"rejected", "http_status", "network_error", "not_json"} <= details
+    assert details <= signin.DETAILS.keys()
+    assert set(ErrorCategory) == CATEGORIES.keys()
