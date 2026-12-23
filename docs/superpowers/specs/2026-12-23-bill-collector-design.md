@@ -162,7 +162,7 @@ Connectors ship inside the project and are added by pull request. Installing thi
 
 **Application**
 
-- One administrator, with an Argon2id password hash, secure session cookies, CSRF protection and login throttling. First-run setup needs a one-time token printed to the console.
+- One administrator, with an Argon2id password hash, secure session cookies, CSRF protection and login throttling. First-run setup needs a one-time token printed to the console. Browsers that have signed in before, or completed the setup, are throttled separately from unknown ones, so another device on the network cannot keep the owner out by failing on purpose. A correct setup token always works, even while wrong ones are throttled.
 - API and metrics use separate, revocable, read-only tokens, stored hashed.
 - Local installs listen on `127.0.0.1`. The sample Compose file publishes only to localhost. Remote access needs an HTTPS reverse proxy, with trusted proxies configured explicitly.
 - Outgoing requests only reach each connector's allowed hosts, with TLS verification on and redirects rechecked.
