@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from shape import STATUS_FIELDS, TYPE_NAMES, safe_key, shape
+from shape import STATUS_FIELDS, TYPE_NAMES, safe_key, shape, words
 
 STATUS = frozenset({"status"})
 
@@ -79,17 +79,62 @@ def test_nested_lists_and_mixed_items() -> None:
     }
 
 
-@pytest.mark.parametrize("value", ["Neachitată", "PARTIALLY_PAID", "in curs de plata", "not-paid"])
+@pytest.mark.parametrize(
+    "value",
+    ["Neachitată", "NEACHITATA", "PARTIALLY_PAID", "in curs de plată", "not-paid", "NotPaid"],
+)
 def test_status_words_are_kept_only_when_asked(value: str) -> None:
     assert shape({"status": value}, keep=STATUS) == {"status": value}
     assert shape({"status": value}) == {"status": "str:text"}
 
 
 @pytest.mark.parametrize(
-    "value", ["a" * 41, "cod 123", "unpaid 1", "ion@example.com", "12,50", "Str. Lalelelor", " - "]
+    "value",
+    [
+        "Ștefănescu",
+        "Client Ștefănescu",
+        "neachitata Ioana",
+        "paid " * 9,
+        "cod 123",
+        "unpaid 1",
+        "ion@example.com",
+        "Str. Lalelelor",
+        " - ",
+    ],
 )
-def test_unsafe_kept_values_are_replaced(value: str) -> None:
-    assert shape({"status": value}, keep=STATUS)["status"] in TYPE_NAMES
+def test_other_texts_in_a_status_are_replaced(value: str) -> None:
+    assert shape({"status": value}, keep=STATUS) == {"status": "str:unrecognised-status"}
+
+
+def test_known_formats_in_a_status_are_still_named() -> None:
+    answer = [{"status": v} for v in ("", "12,50", "31.12.2025", "true", "500123")]
+    assert set(shape(answer, keep=STATUS)["<items>"]["status"]) == {
+        "str:empty",
+        "str:decimal(,)",
+        "str:date(dd.mm.yyyy)",
+        "str:bool",
+        "str:digits",
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("status", 0, "code:0"),
+        ("status", 99, "code:99"),
+        ("status", "05", "code:05"),
+        ("status", 100, "int"),
+        ("status", -1, "int"),
+        ("status", "100", "str:digits"),
+        ("status", True, "bool"),
+        ("paid", 45, "int"),  # may be an amount
+        ("amount", 5, "int"),
+    ],
+)
+def test_status_codes(field: str, value: Any, expected: str) -> None:
+    keep = frozenset({"status", "paid", "amount"})
+    assert shape({field: value}, keep=keep, codes=True) == {field: expected}
+    assert not str(shape({field: value}, keep=keep)[field]).startswith("code:")
 
 
 def test_only_status_fields_can_be_kept() -> None:
@@ -112,6 +157,10 @@ def test_keeping_does_not_reach_into_nested_values() -> None:
         ("5001234567", "<id>"),
         ("contract_123", "<id>"),
         ("a1b2c3", "<id>"),
+        ("Bloc12", "<key>"),
+        ("B12ABC", "<key>"),
+        ("Bloc_7", "<key>"),
+        ("a_v2", "a_v2"),
         ("ion@example.com", "<key>"),
         ("Ștefănescu", "<key>"),
         ("Strada Lalelelor", "<key>"),
@@ -123,6 +172,31 @@ def test_keeping_does_not_reach_into_nested_values() -> None:
 def test_keys_that_could_be_data(key: str, expected: str) -> None:
     assert safe_key(key) == expected
     assert shape({key: 1}) == {expected: "int"}
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("Ioana_Stefanescu", "<key>"),
+        ("contactIoana", "<key>"),
+        ("IOANAStefan", "<key>"),
+        ("stefanescuioana", "<key>"),
+        ("electricitate", "electricitate"),
+        ("invoice_number", "invoice_number"),
+        ("numarFactura", "numarFactura"),
+        ("something_else", "something_else"),
+    ],
+)
+def test_field_names_with_a_received_word(key: str, expected: str) -> None:
+    private = frozenset({"ioana", "stefanescu", "electricitate", "invoice", "factura"})
+    assert safe_key(key, private) == expected
+    assert shape({key: 1}, private=private) == {expected: "int"}
+
+
+def test_words_ignore_case_and_diacritics() -> None:
+    assert set(words("Ștefănescu-ȚĂRANU, IoanaMaria 7B")) == {
+        *("stefanescu", "taranu", "ioanamaria", "ioana", "maria", "b"),
+    }
 
 
 def test_replaced_keys_are_merged() -> None:

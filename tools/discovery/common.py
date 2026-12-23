@@ -17,7 +17,17 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
-from shape import STATUS_FIELDS, TYPE_NAMES, is_kept, safe_key, shape
+from shape import (
+    ID_KEY,
+    OTHER_KEY,
+    STATUS_FIELDS,
+    TYPE_NAMES,
+    is_kept,
+    is_status_text,
+    safe_key,
+    shape,
+    words,
+)
 
 from bill_collector.connectors.base import ConnectorError
 from bill_collector.connectors.http import restricted_client
@@ -92,8 +102,10 @@ class Provider[F]:
     name: str
     hosts: frozenset[str]
     operations: tuple[str, ...]
-    facts: type[F]
+    facts: tuple[type[Any], ...]
     collect: "Callable[[Recorder], Awaitable[F]]"
+    words: tuple[str, ...] = ()
+    status_codes: bool = False
 
 
 def dicts(value: Any) -> Iterator[dict[str, Any]]:
@@ -145,10 +157,14 @@ def amount(value: Any) -> Decimal | None:
     return Decimal(text) if re.fullmatch(r"-?\d+(?:\.\d+)?", text, re.ASCII) else None
 
 
-def _page(response: httpx.Response) -> Outcome | None:
-    body = response.content.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n").casefold()
-    is_html = "text/html" in response.headers.get("content-type", "").lower()
-    is_html = is_html or body.startswith(("<!doctype html", "<html"))
+_HTML = re.compile(r"(?:\s|<\?xml[^>]*>|<!--.*?-->)*<(?:!doctype\s+html|html)\b", re.DOTALL)
+
+
+def _page(response: httpx.Response, readable: bool) -> Outcome | None:
+    """Recognise a page by its content; some services label their data as one."""
+    body = response.content.decode("utf-8", errors="replace").removeprefix("\ufeff").casefold()
+    labelled = "text/html" in response.headers.get("content-type", "").lower()
+    is_html = _HTML.match(body) is not None or (labelled and not readable and bool(body.strip()))
     # Imperva can also refuse with a small JSON answer. Data may well mention a captcha.
     marks = ("incapsula", "imperva", '"incidentid"')
     if any(mark in body for mark in (*marks, *(("captcha", "cf-chl") if is_html else ()))):
@@ -157,24 +173,25 @@ def _page(response: httpx.Response) -> Outcome | None:
 
 
 def _classify(response: httpx.Response, reader: Reader) -> tuple[Outcome, Any]:
-    page = _page(response)
-    if page is not None:
-        return page, None
     status = response.status_code
     readable, payload, reported = True, None, False
     try:
         payload, reported = reader(response.content)
     except UnreadableError:
         readable = False
+    page = _page(response, readable)
+    if page is not None:
+        return page, None
+    outcome = Outcome.OK if readable else Outcome.NOT_UNDERSTOOD
     if status == 429:
-        return Outcome.TOO_MANY, payload
-    if status in (401, 403):
-        return Outcome.REFUSED, payload
-    if reported and status <= 500:  # SOAP sends its errors with 500
-        return Outcome.PROVIDER_ERROR, payload
-    if not 200 <= status < 300:
-        return Outcome.HTTP_ERROR, payload
-    return (Outcome.OK if readable else Outcome.NOT_UNDERSTOOD), payload
+        outcome = Outcome.TOO_MANY
+    elif status in (401, 403):
+        outcome = Outcome.REFUSED
+    elif reported and status <= 500:  # SOAP sends its errors with 500
+        outcome = Outcome.PROVIDER_ERROR
+    elif not 200 <= status < 300:
+        outcome = Outcome.HTTP_ERROR
+    return outcome, payload
 
 
 # After any of these, more requests would be pointless or unwelcome.
@@ -190,22 +207,28 @@ class Recorder:
     password: str = field(repr=False)
     pause: Pause
     secrets: set[str] = field(default_factory=set, repr=False)
-    values: set[str] = field(default_factory=set, repr=False)
-    kept: set[str] = field(default_factory=set, repr=False)
-    elsewhere: set[str] = field(default_factory=set, repr=False)
+    received: set[str] = field(default_factory=set, repr=False)
+    numbers: set[str] = field(default_factory=set, repr=False)
     keys: set[str] = field(default_factory=set, repr=False)
     answers: dict[str, list[Any]] = field(default_factory=dict, repr=False)
     calls: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    ended: Outcome = Outcome.OK
 
     def __post_init__(self) -> None:
         """Protect the credentials from the start."""
         self.secrets |= {self.email, self.password}
-        self._see("", self.email.partition("@")[0])
+        self.received.update(words(self.email))
 
     @property
     def complete(self) -> bool:
         """Whether every request so far succeeded."""
-        return all(call["outcome"] == Outcome.OK for call in self.calls)
+        worked = all(call["outcome"] == Outcome.OK for call in self.calls)
+        return worked and self.ended is Outcome.OK
+
+    @property
+    def private(self) -> frozenset[str]:
+        """The words of everything received and of the email, except status texts."""
+        return frozenset(self.received)
 
     async def call(
         self,
@@ -215,7 +238,7 @@ class Recorder:
         *,
         reader: Reader,
         login: bool = False,
-        refresh: bool = False,
+        may_refuse: bool = False,
         **request: Any,
     ) -> Any:
         """Make one request, never repeated. ``None`` means there is no usable answer."""
@@ -237,8 +260,8 @@ class Recorder:
         self._note(operation, outcome, response)
         if login and outcome is not Outcome.OK:
             raise StoppedError(_login_outcome(outcome, response))
-        expired = response is not None and response.status_code == 401 and not refresh
-        if response is None or expired or outcome in _ALWAYS_STOP:
+        refused = outcome is Outcome.REFUSED and not may_refuse
+        if response is None or refused or outcome in _ALWAYS_STOP:
             raise StoppedError(outcome)
         return payload if outcome is Outcome.OK else None
 
@@ -252,30 +275,17 @@ class Recorder:
             return
         self.answers.setdefault(operation, []).append(payload)
         for found in dicts(payload):
-            self.keys.update(safe_key(str(key)) for key in found)
+            self.keys.update(map(str, found))
         for key, value in leaves(payload):
             if is_kept(key, value):
-                self.kept.add(value)
-            else:
-                self._see(key.casefold(), text_of(value))
-
-    def _see(self, key: str, text: str) -> None:
-        if len(text) >= 4:
-            self.values.add(text)
-            if "stat" not in key and "stare" not in key:
-                self.elsewhere.add(text.casefold())
-        if len(text) >= 8 and "token" in key and "type" not in key:
-            self.secrets.add(text)
-
-    def doubtful(self) -> set[str]:
-        """Status texts that contain something also seen in another field, such as a name."""
-        return {
-            word
-            for word in self.kept
-            for value in self.elsewhere
-            if value in word.casefold()
-            and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", word.casefold())
-        }
+                continue
+            text = text_of(value)
+            self.received.update(words(text))
+            if len(text) >= 4 and text.isdigit():
+                self.numbers.add(text)
+            name = key.casefold()
+            if "token" in name and "type" not in name and len(text) >= 8:
+                self.secrets.add(text)
 
 
 def _login_outcome(outcome: Outcome, response: httpx.Response | None) -> Outcome:
@@ -284,31 +294,25 @@ def _login_outcome(outcome: Outcome, response: httpx.Response | None) -> Outcome
     return Outcome.LOGIN_REFUSED if refused and outcome not in _ALWAYS_STOP else outcome
 
 
-def _without(value: Any, words: set[str]) -> Any:
-    if isinstance(value, dict):
-        return {key: _without(inner, words) for key, inner in value.items()}
-    if isinstance(value, list):
-        items = [_without(inner, words) for inner in value]
-        # Sorted again, since the old position would say something about the word.
-        return sorted(set(items)) if all(isinstance(item, str) for item in items) else items
-    return "str:text" if isinstance(value, str) and value in words else value
-
-
 def build_report(
     provider: Provider[Any], recorder: Recorder, outcome: Outcome, facts: Any
 ) -> dict[str, Any]:
     """Everything that may be written."""
     shapes = {}
     for operation, answers in recorder.answers.items():
-        merged = shape(answers, keep=STATUS_FIELDS)
+        merged = shape(
+            answers,
+            keep=STATUS_FIELDS,
+            private=recorder.private,
+            codes=provider.status_codes,
+        )
         shapes[operation] = {"answers": len(answers), "shape": merged["<items>"]}
-    doubtful = recorder.doubtful()
     return {
         "provider": provider.id,
         "result": outcome,
         "requests": recorder.calls,
-        "facts": None if facts is None else _without(asdict(facts), doubtful),
-        "shapes": _without(shapes, doubtful),
+        "facts": None if facts is None else asdict(facts),
+        "shapes": shapes,
     }
 
 
@@ -327,9 +331,12 @@ def _parts(value: Any) -> Iterator[str | int]:
 def _own_words(provider: Provider[Any]) -> set[str]:
     return {
         *TYPE_NAMES,
+        ID_KEY,
+        OTHER_KEY,
         *Outcome,
         *provider.operations,
-        *(item.name for item in fields(provider.facts)),
+        *(item.name for kind in provider.facts for item in fields(kind)),
+        *provider.words,
         *("provider", "result", "requests", "facts", "shapes", "answers", "shape"),
         *("operation", "outcome", "http_status", provider.id),
     }
@@ -339,16 +346,17 @@ def is_private(text: str, provider: Provider[Any], recorder: Recorder) -> bool:
     """Check the final text against everything that was entered or received.
 
     This does not rely on ``shape`` having worked: every text in the result must be one of the
-    script's own words, a field name or a kept status, and credentials may appear nowhere.
+    script's own words, a safe field name or a status text, and credentials may appear nowhere.
     """
     parts = list(_parts(json.loads(text)))
     everything = "\n".join([text, *map(str, parts)]).casefold()
     if any(secret and secret.casefold() in everything for secret in recorder.secrets):
         return False
-    allowed = _own_words(provider) | recorder.keys | (recorder.kept - recorder.doubtful())
+    allowed = _own_words(provider)
+    allowed |= {key for key in recorder.keys if safe_key(key, recorder.private) == key}
     numbers = {str(part) for part in parts if isinstance(part, int)}
-    unknown = [part for part in parts if isinstance(part, str) and part not in allowed]
-    return not unknown and not numbers & recorder.values
+    texts = {part for part in parts if isinstance(part, str)} - allowed
+    return all(map(is_status_text, texts)) and not numbers & recorder.numbers
 
 
 def _save(provider: Provider[Any], text: str, folder: Path) -> Path:
@@ -366,13 +374,19 @@ def _save(provider: Provider[Any], text: str, folder: Path) -> Path:
             return path
 
 
+def shown(path: Path) -> str:
+    """A path as printed: within the project, without the folders above it."""
+    project = OUTPUT.parent
+    return path.relative_to(project).as_posix() if path.is_relative_to(project) else path.name
+
+
 def _introduce(provider: Provider[Any], folder: Path) -> None:
     print(f"This script looks at how {provider.name} describes your bills.")
     print("It signs in once with your account and only reads; it never pays or submits anything.")
     print(f"It makes at most {MAX_REQUESTS} requests, one per second, and can take a minute.")
     print("Your email, password and bills are not saved. Only the structure of the answers is:")
     print("field names, types, counts and status words.")
-    print(f"The result goes to a new file in {folder}")
+    print(f"The result goes to a new file in {shown(folder)}")
     print("Press Ctrl+C to stop at any time.")
     print()
 
@@ -402,9 +416,10 @@ async def _collect[F](
     async with restricted_client(provider.hosts, transport=transport) as client:
         recorder = Recorder(client, *credentials, pause)
         try:
-            return recorder, Outcome.OK, await provider.collect(recorder)
+            facts = await provider.collect(recorder)
         except StoppedError as stopped:
             return recorder, stopped.outcome, None
+        return recorder, recorder.ended, facts
 
 
 def _run(
@@ -429,7 +444,7 @@ def _run(
         print("The redaction check failed, so nothing was written. Please report this.")
         return 1
     path = _save(provider, text, folder)
-    print(f"Written: {path}")
+    print(f"Written: {shown(path)}")
     print("Please look through the file before sharing it. It should contain no names,")
     print("addresses, amounts, dates or numbers from your account.")
     return 0 if outcome is Outcome.OK else 1

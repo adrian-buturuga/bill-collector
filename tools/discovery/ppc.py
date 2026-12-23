@@ -7,7 +7,8 @@ THIRD_PARTY_NOTICES.md.
 import base64
 import html
 import sys
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -48,9 +49,12 @@ class Facts:
     matched_balances_equal: int | None = None
     matched_balances_different: int | None = None
     matched_balances_unclear: int | None = None
-    unmatched_bills: int | None = None
-    every_unmatched_bill_in_payments_by_reference: bool | None = None
-    every_unmatched_bill_in_payments_by_amount: bool | None = None
+    payments_matched_by: str | None = None
+    listed_bills_with_payment: int | None = None
+    listed_bills_without_payment: int | None = None
+    unlisted_bills_with_payment: int | None = None
+    unlisted_bills_without_payment: int | None = None
+    listed_bills_with_zero_balance: int | None = None
 
 
 def _name(element: Any) -> str:
@@ -107,6 +111,11 @@ def _envelope(operation: str, data: dict[str, str], token: str) -> bytes:
     ).encode()
 
 
+def answer_rows(answer: Any) -> list[Row]:
+    """The rows of a whole answer. Without ``Rows`` there are none, only messages or codes."""
+    return rows(answer["Rows"]) if isinstance(answer, dict) and answer.get("Rows") else []
+
+
 def rows(value: Any) -> list[Row]:
     """The objects of a list, however the answer wraps them."""
     while isinstance(value, dict) and ("Rows" in value or "Row" in value):
@@ -150,7 +159,7 @@ class _Service:
         pair = f"{self.recorder.email}:{self.recorder.password}".encode()
         encoded = base64.b64encode(pair).decode()
         self.recorder.secrets.add(encoded)
-        found = rows(await self.call(LOGIN, userAuthentication=encoded))
+        found = answer_rows(await self.call(LOGIN, userAuthentication=encoded))
         token = text_of(found[0].get("access_token")) if found else ""
         customer = text_of(found[0].get("enelid")) if found else ""
         if not token or not customer:
@@ -161,7 +170,7 @@ class _Service:
 
 def _location_ids(answer: Any) -> list[str]:
     found: dict[str, None] = {}
-    for group in rows(answer):
+    for group in answer_rows(answer):
         for location in rows(group.get("consumptionLocations")):
             keys = ("idConsumptionLocation", "noConsumptionLocation", "pod")
             number = next(filter(None, (text_of(location.get(key)) for key in keys)), "")
@@ -184,7 +193,7 @@ def _status_texts(documents: list[Row]) -> list[str]:
             str(shape({key: value}, keep=STATUS_FIELDS)[key])
             for document in documents
             for key, value in document.items()
-            if key in STATUS_FIELDS
+            if key in STATUS_FIELDS and not isinstance(value, dict | list)
         }
     )
 
@@ -217,51 +226,93 @@ def _outstanding_facts(documents: list[Row], bills: list[Row]) -> dict[str, Any]
     }
 
 
+def _paid(bills: list[Row], payments: list[Row]) -> tuple[str, list[bool]]:
+    """Whether each bill has a payment: by reference if payments have one, else by amount."""
+    references = {text_of(value) for _, value in leaves(payments)} - {""}
+    paid = [bool({_bill_id(b), text_of(b.get("bill"))} & references) for b in bills]
+    if any(paid):
+        return "reference", paid
+    # A payment is used only once, since bills can have equal amounts.
+    totals = Counter(amount(payment.get("total")) for payment in payments)
+    del totals[None]
+    paid = []
+    for bill in bills:
+        total = _total(bill)
+        paid.append(totals[total] > 0)
+        totals[total] -= 1
+    return "amount", paid
+
+
 def _payment_facts(
     documents: list[Row], bills: list[Row], payments: list[Row] | None
 ) -> dict[str, Any]:
-    ids = {text_of(document.get("documentId")) for document in documents}
-    unmatched = [bill for bill in bills if _bill_id(bill) not in ids]
-    facts: dict[str, Any] = {"unmatched_bills": len(unmatched)}
-    if not unmatched or payments is None:
+    balances = {text_of(d.get("documentId")): amount(d.get("balance")) for d in documents}
+    listed = {number: balance for number, balance in balances.items() if number}
+    keys = [{_bill_id(bill), text_of(bill.get("bill"))} & listed.keys() for bill in bills]
+    facts: dict[str, Any] = {
+        "listed_bills_with_zero_balance": sum(any(listed[n] == 0 for n in k) for k in keys)
+    }
+    if payments is None:
         return facts
-    references = {text_of(value) for _, value in leaves(payments)} - {""}
-    paid = {amount(payment.get("total")) for payment in payments} - {None}
-    facts["every_unmatched_bill_in_payments_by_reference"] = all(
-        {_bill_id(bill), text_of(bill.get("bill"))} & references for bill in unmatched
-    )
-    facts["every_unmatched_bill_in_payments_by_amount"] = all(
-        _total(bill) in paid for bill in unmatched
-    )
-    return facts
+    method, paid = _paid(bills, payments)
+    counts = Counter((bool(key), has) for key, has in zip(keys, paid, strict=True))
+    return facts | {
+        "payments_matched_by": method,
+        "listed_bills_with_payment": counts[True, True],
+        "listed_bills_without_payment": counts[True, False],
+        "unlisted_bills_with_payment": counts[False, True],
+        "unlisted_bills_without_payment": counts[False, False],
+    }
+
+
+@dataclass(slots=True)
+class _Found:
+    locations: list[str] = field(default_factory=list)
+    outstanding: Any = None
+    bills: list[Row] = field(default_factory=list)
+    counts: list[int | None] = field(default_factory=list)
+    payments: list[Row] = field(default_factory=list)
+    all_payments: bool = False
+
+
+async def _read(service: _Service, found: _Found) -> None:
+    found.locations = _location_ids(await service.call(LOCATIONS))
+    found.outstanding = await service.call(OUTSTANDING)
+    worked = True
+    for number in found.locations[:MAX_LOCATIONS]:
+        answer = await service.call(BILLS, idConsumptionLocation=number)
+        found.counts.append(None if answer is None else len(answer_rows(answer)))
+        found.bills += answer_rows(answer)
+        answer = await service.call(PAYMENTS, idConsumptionLocation=number)
+        worked = worked and answer is not None
+        found.payments += answer_rows(answer)
+    found.all_payments = worked
 
 
 async def collect(recorder: Recorder) -> Facts:
     """Sign in once and read the lists of bills, outstanding documents and payments."""
     service = _Service(recorder, str(uuid4()))
     await service.sign_in()
-    ids = _location_ids(await service.call(LOCATIONS))
-    outstanding = await service.call(OUTSTANDING)
-    bills: list[Row] = []
-    counts: list[int | None] = []
-    payments: list[Row] | None = []
-    for number in ids[:MAX_LOCATIONS]:
-        answer = await service.call(BILLS, idConsumptionLocation=number)
-        counts.append(None if answer is None else len(rows(answer)))
-        bills += rows(answer)
-        answer = await service.call(PAYMENTS, idConsumptionLocation=number)
-        payments = None if payments is None or answer is None else payments + rows(answer)
+    found = _Found()
+    try:
+        await _read(service, found)
+    except StoppedError as stopped:
+        if not found.locations:
+            raise
+        recorder.ended = stopped.outcome
     known: dict[str, Any] = {}
-    if outstanding is not None:
-        documents = [d for client in rows(outstanding) for d in rows(client.get("documentList"))]
-        known |= _outstanding_facts(documents, bills)
-        known |= _payment_facts(documents, bills, payments)
+    if found.outstanding is not None:
+        clients = answer_rows(found.outstanding)
+        documents = [row for client in clients for row in rows(client.get("documentList"))]
+        known |= _outstanding_facts(documents, found.bills)
+        payments = found.payments if found.all_payments else None
+        known |= _payment_facts(documents, found.bills, payments)
     return Facts(
         complete=recorder.complete,
-        locations=len(ids),
-        locations_checked=len(counts),
-        bills=len(bills),
-        bills_per_location=counts,
+        locations=len(found.locations),
+        locations_checked=len(found.counts),
+        bills=len(found.bills),
+        bills_per_location=found.counts,
         **known,
     )
 
@@ -271,8 +322,9 @@ PROVIDER = Provider(
     name="PPC Energie",
     hosts=frozenset({"myppc.ppcenergy.ro"}),
     operations=(LOGIN, LOCATIONS, OUTSTANDING, BILLS, PAYMENTS),
-    facts=Facts,
+    facts=(Facts,),
     collect=collect,
+    words=("reference", "amount"),
 )
 
 if __name__ == "__main__":
