@@ -96,6 +96,11 @@ def _provider_names(request: Request) -> dict[str, str]:
     return {a.connector: provider_name(request, a.connector) for a in accounts}
 
 
+def _reasons(request: Request, view: Overview) -> list[str]:
+    t = renderer_of(request).translator(request)
+    return reasons(t, view, request.app.state.services.scheduler.next_check)
+
+
 # What is shown
 
 
@@ -104,7 +109,6 @@ async def overview_page(request: Request, household: str = "") -> Response:
     """What has to be paid, and how far that can be trusted."""
     view, today, busy = _overview(request, household), _today(request), _busy(request)
     shown = _once(view)
-    runs = [run for account in shown if (run := _last_run(request, account.id))]
     return live_page(
         request,
         "overview.html",
@@ -115,12 +119,12 @@ async def overview_page(request: Request, household: str = "") -> Response:
         households=_repo(request).list_households(),
         sections=[(item, groups(item, today)) for item in view.households],
         overdue=overdue_bills(view),
-        reasons=reasons(renderer_of(request).translator(request), view),
+        reasons=_reasons(request, view),
         mismatches=mismatches(view),
         nothing_text=nothing_text,
         due_text=due_text,
         busy_accounts=busy,
-        last_check=max((run.started_at for run in runs), default=None),
+        last_success=max((a.last_success for a in shown if a.last_success), default=None),
         providers=_provider_names(request),
     )
 
@@ -170,7 +174,7 @@ async def bills_page(request: Request, month: str = "", household: str = "") -> 
         selected=household,
         households=_repo(request).list_households(),
         view=view,
-        reasons=reasons(renderer_of(request).translator(request), view),
+        reasons=_reasons(request, view),
         balance_only=any(item.balance_counted is not None for item in locations),
         here=address(f"{first:%Y-%m}"),
     )

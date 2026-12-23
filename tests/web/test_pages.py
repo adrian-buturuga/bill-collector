@@ -13,6 +13,7 @@ from website import LOCAL, NOW, RIGHT, Browser, Site, csrf_in, open_site, part, 
 from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
+from bill_collector.runner import PAUSED
 from bill_collector.storage.repo import AccountState, RunOutcome
 from bill_collector.web.rendering import clean
 
@@ -262,6 +263,100 @@ def test_nothing_known_is_not_nothing_to_pay(home: Home, browser: Browser, why: 
     assert "None known" in totals if why == "stale" else "Unknown" in totals
     romanian = part(browser.get("/?lang=ro"), "totals")
     assert "Nimic de plată" not in romanian and "Nu se cunoaște nimic de plată" in romanian
+
+
+def due_now(page: httpx.Response, household: str = "home") -> tuple[str, str]:
+    """What the main tile and the household's line say, each with its label."""
+    tile = re.search(r'(?s)<div class="main">(.*?)</div>', page.text)
+    line = re.search(
+        r'(?s)<p class="subtotal">(.*?)</p>', part_html(page, f"household-{household}")
+    )
+    assert tile is not None and line is not None
+    return words(tile[1]), words(line[1])
+
+
+@pytest.mark.parametrize("age", [0, 3])
+def test_a_due_bill_without_an_amount_is_not_nothing(
+    home: Home, browser: Browser, age: int
+) -> None:
+    then = NOW - timedelta(days=age)
+    home.account(home.household(), "Digi", place("Main", UNKNOWN), checked=then)
+    home.account(home.household("Cabin"), "Fine", place("Other", PAID))
+    expected = {
+        "en": "Total due now Unknown Data incomplete",
+        "ro": "Total de plată acum Necunoscut Date incomplete",
+    }
+    for language, text in expected.items():
+        assert due_now(browser.get(f"/?lang={language}")) == (text, text)
+
+
+def test_a_known_amount_is_shown_beside_unknown_bills(home: Home, browser: Browser) -> None:
+    home.account(home.household(), "Digi", place("Main", UNKNOWN, OVERDUE))
+    home.account(home.household("Cabin"), "Fine", place("Other", PAID))
+    expected = {
+        "en": "Total due now 89.00 RON Data incomplete",
+        "ro": "Total de plată acum 89,00 RON Date incomplete",
+    }
+    for language, text in expected.items():
+        assert due_now(browser.get(f"/?lang={language}")) == (text, text)
+
+
+@pytest.mark.parametrize("why", ["stale", "never"])
+def test_missing_data_without_unknown_bills_is_nothing_known(
+    home: Home, browser: Browser, why: str
+) -> None:
+    then = NOW - timedelta(days=3) if why == "stale" else None
+    facts = () if then is None else (place("Main", PAID),)
+    home.account(home.household(), "Digi", *facts, checked=then)
+    home.account(home.household("Cabin"), "Fine", place("Other", PAID))
+    badges = {"stale": ("Old data", "Date vechi"), "never": ("Data incomplete", "Date incomplete")}
+    english, romanian = badges[why]
+    text = f"Total due now Nothing known to be due {english}"
+    assert due_now(browser.get("/?lang=en")) == (text, text)
+    text = f"Total de plată acum Nu se cunoaște nimic de plată {romanian}"
+    assert due_now(browser.get("/?lang=ro")) == (text, text)
+    assert due_now(browser.get("/?lang=en"), "cabin")[1] == (
+        "Total due now Nothing to pay Data complete"
+    )
+
+
+@pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
+@pytest.mark.parametrize("state", list(AccountState))
+def test_a_refusal_is_not_a_fresh_check(
+    site: Site, home: Home, browser: Browser, category: ErrorCategory, state: AccountState
+) -> None:
+    account = home.account(home.household(), "Digi", place("Main", OVERDUE), state=state)
+    site.wait(hours=1)
+    run = site.repo.start_run(account, site.now)
+    site.repo.finish_run(run, RunOutcome.FAILED, category, 0, site.now)
+    page = browser.get("/")
+    assert "Data complete" in part(page, "totals")
+    text = part(page, "live")
+    assert "Last successful check: 23 Dec 2026, 10:00" in text and "11:00" not in text
+    found = part(page, "reasons")
+    assert "The provider refused the last request for Digi" in found
+    if state in PAUSED:
+        assert "paused until you sign in" in found
+    else:
+        assert "Automatic checks are paused until 24 Dec 2026, 0" in found
+    assert "had problems" not in found
+    assert "refused the last request for Digi" in part(browser.get("/bills"), "reasons")
+    romanian = part(browser.get("/?lang=ro"), "live")
+    assert "Furnizorul a refuzat ultima cerere pentru Digi" in romanian
+    assert "Ultima verificare reușită: 23 dec. 2026, 10:00" in romanian
+    # Until a check gets an answer again.
+    site.wait(hours=7)
+    home.check(account, site.now, place("Main", OVERDUE))
+    assert "refused" not in part(browser.get("/?lang=en"), "live")
+
+
+def test_a_refusal_before_the_first_data_is_told(home: Home, browser: Browser) -> None:
+    account = home.account(home.household(), "Digi", checked=None, state=AccountState.NEW)
+    run = home.repo.start_run(account, NOW)
+    home.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.BLOCKED, 0, NOW)
+    page = browser.get("/")
+    assert "refused the last request for Digi" in part(page, "reasons")
+    assert "Last successful check" not in part(page, "live")
 
 
 def test_an_account_that_never_succeeded_is_named(home: Home, browser: Browser) -> None:

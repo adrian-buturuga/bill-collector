@@ -179,6 +179,13 @@ def _was_waited_for(runs: Sequence[CheckRun], now: datetime) -> bool:
     return last is not None and last.category in _WAITED
 
 
+def _cooling_down(runs: Sequence[CheckRun], now: datetime, *, after_sign_in: bool) -> bool:
+    """Whether the last attempt is too recent for another one."""
+    if after_sign_in and _was_waited_for(runs, now):
+        return False
+    return not can_check_now(runs, now)
+
+
 def _next_check(
     account_id: str,
     runs: Sequence[CheckRun],
@@ -259,8 +266,7 @@ class Scheduler:
             runs = self._runs(account_id, now)
             if after_sign_in and self.held_until(account_id) is not None:
                 return False
-            waited_for = after_sign_in and _was_waited_for(runs, now)
-            if not waited_for and not can_check_now(runs, now):
+            if _cooling_down(runs, now, after_sign_in=after_sign_in):
                 return False
         except Exception as error:
             _log.error("could not start a check", exc_info=error)
@@ -273,6 +279,11 @@ class Scheduler:
         now = self._clock()
         answer = _trusted(self._answers.get(account_id), now)
         return _hold_end(self._runs(account_id, now), now, answer)
+
+    def is_cooling_down(self, account_id: str) -> bool:
+        """Whether the last check is too recent for one after a sign-in."""
+        now = self._clock()
+        return _cooling_down(self._runs(account_id, now), now, after_sign_in=True)
 
     def next_check(self, account_id: str) -> datetime | None:
         """When the next check is expected, which is now if it is due, or ``None`` if paused."""

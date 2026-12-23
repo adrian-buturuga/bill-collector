@@ -6,8 +6,8 @@
 <div id="live">
   <div class="top">
     <h1>{{ t("overview.title") }}</h1>
-    {% if last_check %}
-    <p class="hint">{{ t("overview.last_check", moment=t.moment(last_check)) }}</p>
+    {% if last_success %}
+    <p class="hint">{{ t("overview.last_success", moment=t.moment(last_success)) }}</p>
     {% endif %}
   </div>
   {{ notice_line() }}

@@ -1,8 +1,8 @@
 """What the pages say about the data: groups, reasons and notices. No amounts are computed."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -21,6 +21,7 @@ from bill_collector.overview import (
     owes,
 )
 from bill_collector.runner import PAUSED
+from bill_collector.scheduler import REFUSALS
 from bill_collector.storage.repo import Account, AccountState, RunOutcome
 from bill_collector.web.rendering import Renderer, clean, is_htmx, page_address
 from bill_collector.web.translations import Translator
@@ -180,15 +181,37 @@ def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[st
     return reasons
 
 
-def reasons(t: Translator, view: Overview) -> list[str]:
-    """Why the totals may not be the whole truth, in words."""
+def _refusal_reasons(
+    t: Translator, accounts: Iterable[AccountView], next_check: Callable[[str], datetime | None]
+) -> list[str]:
+    """Accounts whose provider did not want to answer, whatever state they are in."""
+    reasons = []
+    for account in {account.id: account for account in accounts}.values():
+        label, expected = clean(account.label), next_check(account.id)
+        if expected is None:
+            reasons.append(t("reason.refused_and_paused", account=label))
+        else:
+            reasons.append(t("reason.refused", account=label, moment=t.moment(expected)))
+    return reasons
+
+
+def reasons(
+    t: Translator, view: Overview, next_check: Callable[[str], datetime | None]
+) -> list[str]:
+    """Why the totals may not be the whole truth, in words.
+
+    ``next_check`` tells when an account is checked next, or ``None`` if it waits for its owner.
+    """
     accounts = _accounts(view)
+    refused = [account for account in accounts if account.last_error in REFUSALS]
     found = _account_reasons(t, accounts) + _location_reasons(t, accounts)
+    found += _refusal_reasons(t, refused, next_check)
     if view.unknown_bills:
         found.append(t.count("reason.unknown_bills", view.unknown_bills))
     known = [account for account in accounts if account.last_success is not None]
     waiting = [account for account in known if account.state is AccountState.NEW]
-    troubled = [a for a in known if a.state not in (AccountState.NEW, AccountState.OK)]
+    fine = (AccountState.NEW, AccountState.OK)
+    troubled = [a for a in known if a.state not in fine and a not in refused]
     if troubled:
         found.append(t("reason.problems", accounts=_names(troubled)))
     if waiting:
@@ -215,10 +238,11 @@ def nothing_text(amounts: Amounts, completeness: Completeness | None) -> str:
 
 def due_text(amounts: Amounts, completeness: Completeness | None) -> str:
     """The same for what is due now. "Nothing to pay" is only said if it is certain."""
-    if completeness is not Completeness.COMPLETE:
-        return "data.nothing_known"
-    nothing = nothing_text(amounts, completeness)
-    return "data.nothing_to_pay" if nothing == "data.none" else nothing
+    if amounts.unknown_bills or amounts.incomplete or amounts.mismatch:
+        # Something is known to be there, only not how much.
+        return "data.unknown"
+    complete = completeness is Completeness.COMPLETE
+    return "data.nothing_to_pay" if complete else "data.nothing_known"
 
 
 def problem_text(account: AccountView) -> str:
@@ -306,7 +330,9 @@ def _unchecked(request: Request, t: Translator) -> str:
         return t(_SIGNED_IN_ONLY)
     if scheduler.held_until(about):
         return t("notice.signed_in_held", moment=t.moment(expected))
-    return t("notice.signed_in_recent", moment=t.moment(expected))
+    if scheduler.is_cooling_down(about):
+        return t("notice.signed_in_recent", moment=t.moment(expected))
+    return t(_SIGNED_IN_ONLY)
 
 
 def _notice(request: Request) -> str | None:

@@ -271,6 +271,27 @@ def test_a_sign_in_soon_after_a_check_starts_none(
     assert account not in re.sub(r"/accounts/[^\"]+", "", page.text)
 
 
+@pytest.mark.parametrize(
+    ("category", "minutes"),
+    [
+        # The cooldown was lifted, so it is not what stood in the way.
+        (ErrorCategory.ACTION_REQUIRED, 1),
+        # It was over.
+        (None, 16),
+    ],
+)
+def test_the_cooldown_is_only_blamed_if_it_applies(
+    site: Site, browser: Browser, provider: Scripted, category: ErrorCategory | None, minutes: int
+) -> None:
+    account = add_account(site, saved=True)
+    record(site, account, category)
+    site.wait(minutes=minutes)
+    site.services.scheduler._stopping = True
+    page = browser.follow(log_in(browser, account))
+    text = part(page, "notice")
+    assert "no check could start yet" in text and "15 minutes" not in text
+
+
 def test_a_notice_about_an_unknown_account_is_harmless(site: Site, browser: Browser) -> None:
     page = browser.get("/?notice=signed_in_only&about=x")
     assert page.status_code == 200 and "The sign-in worked" in part(page, "notice")
