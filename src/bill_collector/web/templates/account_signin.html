@@ -13,7 +13,7 @@
   {% if note or attempts_left %}
   <div class="notice" role="alert">
     {% for text in note %}
-    <p>{{ t(text) }}</p>
+    <p>{{ t(text, maximum=longest_reply) }}</p>
     {% endfor %}
     {% if attempts_left %}
     <p>{{ t.count("connect.attempts_left", attempts_left) }}</p>
@@ -40,7 +40,8 @@
     {% else %}
     <div class="field">
       <label for="reply">{{ t(challenge.prompt_key) }}</label>
-      <textarea id="reply" name="reply" rows="6" autocomplete="off" spellcheck="false" required></textarea>
+      <p class="hint" id="reply-hint">{{ t("connect.longest", maximum=longest_reply) }}</p>
+      <textarea id="reply" name="reply" rows="6" autocomplete="off" spellcheck="false" aria-describedby="reply-hint" required></textarea>
     </div>
     <button>{{ t("connect.send_text") }}</button>
     {% endif %}
@@ -49,6 +50,21 @@
   <form method="post" action="/accounts/{{ account.id }}/signin/restart">
     {{ csrf() }}
     <button class="quiet">{{ t("connect.restart") }}</button>
+  </form>
+  {% else %}
+  {% if risky %}
+  <p class="notice warn">{{ t("connect.may_lock") }}</p>
+  {% endif %}
+  {% if hold_ends %}
+  <p class="notice warn">{{ t("connect.held", moment=t.moment(hold_ends)) }}</p>
+  {% endif %}
+  {% if limit %}
+  <p class="notice warn">{{ t(limit.text, moment=t.moment(limit_ends)) }}</p>
+  {% elif hold_ends and not confirmed %}
+  <form method="post" action="/accounts/{{ account.id }}/signin/anyway">
+    {{ csrf() }}
+    <p>{{ t("connect.anyway_explained") }}</p>
+    <button class="quiet">{{ t("connect.anyway") }}</button>
   </form>
   {% else %}
   <p>{{ t("connect.intro") }}</p>
@@ -63,7 +79,7 @@
     {% else %}
     {% set hint = none %}
     {% endif %}
-    {{ field("field_" ~ item.name, t(item.label_key), t(item.error) if item.error else none, hint,
+    {{ field("field_" ~ item.name, t(item.label_key), t(item.error, maximum=longest_value) if item.error else none, hint,
              type="password" if item.secret else "text",
              autocomplete="new-password" if item.secret else "off",
              required=item.required and not item.saved, value=item.value) }}
@@ -71,6 +87,7 @@
     <button>{{ t("signin.submit") }}</button>
   </form>
   <p class="hint">{{ t("connect.stored") }}</p>
+  {% endif %}
   {% endif %}
   {% endif %}
   </div>

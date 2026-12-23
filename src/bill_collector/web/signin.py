@@ -32,8 +32,10 @@ from bill_collector.connectors.base import (
     SessionExpired,
 )
 from bill_collector.runner import Runner
-from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo
+from bill_collector.scheduler import REFUSALS, Scheduler
+from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault, VaultError
+from bill_collector.web.attempts import Attempts, Limit
 from bill_collector.web.auth import Admin
 from bill_collector.web.present import (
     CATEGORIES,
@@ -52,7 +54,8 @@ MOST_PENDING = 8
 _MOST_FAILURES = 3
 _CLOCK_SLACK = timedelta(minutes=1)
 _LONGEST_VALUE = 1024
-_LONGEST_REPLY = {"choice": 3, "code": 64, "paste": 32 * 1024}
+# A character can take twelve bytes in a form, and the whole of it has to fit into 64 KiB.
+_LONGEST_REPLY = {"choice": 3, "code": 64, "paste": 5000}
 
 # The texts for the keys that connectors put into their errors.
 DETAILS = {
@@ -108,6 +111,14 @@ class Note:
 
 
 @dataclass(frozen=True, slots=True)
+class _Confirmation:
+    """The owner wants to sign in although the provider refused us. For one attempt."""
+
+    until: datetime
+    written: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class _Failure:
     """Why a step did not succeed. No category means that it is unclear or our own fault."""
 
@@ -146,17 +157,25 @@ class SignIns:
     """Every sign-in under way. Lost at a restart, after which the owner starts again."""
 
     def __init__(
-        self, repo: Repo, vault: Vault, runner: Runner, clock: Callable[[], datetime]
+        self,
+        repo: Repo,
+        vault: Vault,
+        runner: Runner,
+        scheduler: Scheduler,
+        clock: Callable[[], datetime],
     ) -> None:
         """Start with none."""
         self._repo = repo
         self._vault = vault
         self._runner = runner
+        self._scheduler = scheduler
         self._clock = clock
+        self._history = Attempts(clock)
         # By account: a second sign-in for the same one replaces the first.
         self._pending: dict[str, Pending] = {}
         # By web session and account.
         self._notes: dict[tuple[str, str], Note] = {}
+        self._confirmed: dict[tuple[str, str], _Confirmation] = {}
         # Accounts whose last credentials were rejected, so that none are sent again untyped.
         self._rejected: set[str] = set()
         self._key = secrets.token_bytes(32)
@@ -185,7 +204,39 @@ class SignIns:
         rejected = account.state is AccountState.INVALID_CREDENTIALS
         return rejected or account.id in self._rejected
 
+    def limit(self, account_id: str) -> Limit | None:
+        """Why the account may not be signed in to again yet, if so."""
+        return self._history.limit(account_id)
+
+    def is_risky(self, account_id: str) -> bool:
+        """Whether another failure may make the provider lock the account."""
+        return self._history.is_risky(account_id)
+
+    def is_confirmed(self, owner: str, account_id: str, hold: datetime) -> bool:
+        """Whether the owner wants to sign in once although the provider refused us."""
+        self._drop_expired()
+        confirmed = self._confirmed.get((owner, account_id))
+        return confirmed is not None and confirmed.until == hold
+
     # Steps
+
+    def confirm(self, owner: str, account_id: str) -> None:
+        """Allow one sign-in in spite of the refusal that counts now; nothing is sent."""
+        hold = self._scheduler.held_until(account_id)
+        if hold is not None:
+            self._confirmed[owner, account_id] = _Confirmation(hold, self._clock())
+
+    def may_start(self, owner: str, account_id: str, step: str) -> bool:
+        """Whether a sign-in may be sent now; otherwise the page says why not."""
+        # The step of a question is for its answer.
+        if not self.may_send(owner, account_id, step) or self.pending(owner, account_id):
+            return False
+        hold = self._scheduler.held_until(account_id)
+        refused = hold is not None and not self.is_confirmed(owner, account_id, hold)
+        if refused or self.limit(account_id):
+            self._write(owner, account_id, "connect.not_sent")
+            return False
+        return True
 
     def may_send(self, owner: str, account_id: str, step: str) -> bool:
         """Whether a form is current and the account is free; otherwise leaves a note."""
@@ -205,13 +256,15 @@ class SignIns:
     async def start(
         self, owner: str, account_id: str, credentials: Credentials, stored: Credentials | None
     ) -> bool:
-        """Sign in once, after :meth:`may_send`, and say whether that finished the sign-in.
+        """Sign in once, after :meth:`may_start`, and say whether that finished the sign-in.
 
         ``stored`` are the credentials on record. If the provider rejects those, the account
         is paused, because a check would send them again.
         """
         # Before anything is awaited, so that the same form cannot come through twice.
         self._attempts[account_id] = self._attempts.get(account_id, 0) + 1
+        self._history.add(account_id)
+        self._confirmed.pop((owner, account_id), None)
         self._drop(account_id)
         self._notes.pop((owner, account_id), None)
 
@@ -224,6 +277,7 @@ class SignIns:
         elif isinstance(result, _Failure):
             if result.category is ErrorCategory.INVALID_CREDENTIALS:
                 self._rejected.add(account_id)
+            self._history.fail(account_id)
             self._write(owner, account_id, *result.texts)
         return isinstance(result, _Done)
 
@@ -261,6 +315,7 @@ class SignIns:
             failures = pending.failures + 1 if same else 0
             self._drop(pending.account_id)
             if failures >= _MOST_FAILURES:
+                self._history.fail(pending.account_id)
                 self._write(pending.owner, pending.account_id, "connect.start_again")
                 return
             following = Pending(
@@ -277,6 +332,7 @@ class SignIns:
         texts = result.texts
         if not result.may_repeat or not pending.attempts_left or self._is_expired(pending):
             self._drop(pending.account_id)
+            self._history.fail(pending.account_id)
             texts = tuple(dict.fromkeys((*texts, "connect.start_again")))
         self._write(pending.owner, pending.account_id, *texts)
 
@@ -286,6 +342,7 @@ class SignIns:
         """One step at the provider, with the account locked for no longer than the limit."""
         # What was decided counts even if closing the client then fails or takes too long.
         decided: list[_Result] = []
+        started = self._clock()
         try:
             async with (
                 asyncio.timeout(TIME_LIMIT.total_seconds()),
@@ -293,11 +350,8 @@ class SignIns:
             ):
                 ctx = replace(ctx, save_session=_do_not_save)
                 decided.append(await self._step(account_id, act(connector, ctx), credentials))
-                rejected = isinstance(decided[0], _Failure) and (
-                    decided[0].category is ErrorCategory.INVALID_CREDENTIALS
-                )
-                if rejected and are_stored:
-                    self._repo.set_state(account_id, AccountState.INVALID_CREDENTIALS)
+                if isinstance(decided[0], _Failure):
+                    self._record(account_id, decided[0].category, are_stored, started)
         except NotFoundError:
             raise
         except TimeoutError:
@@ -309,6 +363,17 @@ class SignIns:
         if all(account.id != account_id for account in self._repo.list_accounts()):
             raise NotFoundError("no such account")
         return decided[0]
+
+    def _record(
+        self, account_id: str, category: ErrorCategory | None, are_stored: bool, started: datetime
+    ) -> None:
+        """Keep what a failure means for the checks. The account must be locked."""
+        if category in REFUSALS:
+            # As a check, because that is what the scheduler goes by, also after a restart.
+            run = self._repo.start_run(account_id, started)
+            self._repo.finish_run(run, RunOutcome.FAILED, category, 0, self._clock())
+        elif category is ErrorCategory.INVALID_CREDENTIALS and are_stored:
+            self._repo.set_state(account_id, AccountState.INVALID_CREDENTIALS)
 
     async def _step(
         self,
@@ -329,6 +394,7 @@ class SignIns:
             return result
         self._vault.store_sign_in(account_id, credentials, result)
         self._rejected.discard(account_id)
+        self._history.succeed(account_id)
         return _Done()
 
     # Remembering and forgetting
@@ -340,28 +406,32 @@ class SignIns:
         elif self.pending(owner, account_id):
             self._drop(account_id)
 
-    def refuse_answer(self, owner: str, account_id: str) -> None:
-        """Say that an answer cannot be right. It was not sent, so it does not count."""
-        self._write(owner, account_id, "connect.answer_invalid")
+    def refuse_answer(self, owner: str, account_id: str, text: str) -> None:
+        """Say why an answer cannot be right. It was not sent, so it does not count."""
+        self._write(owner, account_id, text)
 
     def forget_session(self, owner: str) -> None:
         """Drop what belongs to a web session that has ended."""
         for account_id in [p.account_id for p in self._pending.values() if p.owner == owner]:
             self._drop(account_id)
         self._notes = {key: note for key, note in self._notes.items() if key[0] != owner}
+        self._confirmed = {key: c for key, c in self._confirmed.items() if key[0] != owner}
 
     def forget_account(self, account_id: str) -> None:
         """Drop what belongs to an account that was deleted."""
         self._drop(account_id)
         self._rejected.discard(account_id)
         self._attempts.pop(account_id, None)
+        self._history.forget(account_id)
         self._notes = {key: note for key, note in self._notes.items() if key[1] != account_id}
+        self._confirmed = {key: c for key, c in self._confirmed.items() if key[1] != account_id}
 
     def forget_all(self) -> None:
-        """Drop everything, because every web session has ended."""
+        """Drop everything that belongs to a web session, because all have ended."""
         for account_id in list(self._pending):
             self._drop(account_id)
         self._notes.clear()
+        self._confirmed.clear()
 
     def _is_busy(self, account_id: str) -> bool:
         return self._runner.lock(account_id).locked()
@@ -406,6 +476,7 @@ class SignIns:
             if self._is_expired(pending) and not pending.in_use:
                 self._drop(pending.account_id)
         self._notes = {k: note for k, note in self._notes.items() if not self._is_old(note.written)}
+        self._confirmed = {k: c for k, c in self._confirmed.items() if not self._is_old(c.written)}
 
 
 # Forms
@@ -451,8 +522,10 @@ class _Entries:
             if item.required:
                 self.errors[item.name] = "connect.required"
             return
-        matches = item.pattern is None or re.fullmatch(item.pattern, value)
-        if len(value) > _LONGEST_VALUE or not matches:
+        if len(value) > _LONGEST_VALUE:
+            self.errors[item.name] = "connect.too_long"
+            return
+        if item.pattern is not None and not re.fullmatch(item.pattern, value):
             self.errors[item.name] = "connect.invalid"
             return
         self.credentials[item.name] = value
@@ -476,8 +549,7 @@ class _Entries:
 
 def _reply(challenge: Challenge, text: str) -> Reply | None:
     """The answer in the form the connector expects, or ``None`` if it cannot be one."""
-    text = text.strip()
-    if not text or len(text) > _LONGEST_REPLY[challenge.kind]:
+    if not text:
         return None
     if challenge.kind != "choice":
         return text
@@ -528,6 +600,12 @@ async def _form(request: Request) -> dict[str, str]:
     return {name: value for name, value in form.items() if isinstance(value, str)}
 
 
+def _whole_minute(moment: datetime) -> datetime:
+    """Rounded up, because pages show minutes and nobody should come back too early."""
+    later = moment + timedelta(minutes=1, microseconds=-1)
+    return later.replace(second=0, microsecond=0)
+
+
 def _page(
     request: Request,
     session: Admin,
@@ -538,6 +616,8 @@ def _page(
     signins, owner = _signins(request), session.token_hash
     pending = signins.pending(owner, account.id)
     note = signins.note(owner, account.id)
+    hold = request.app.state.services.scheduler.held_until(account.id)
+    limit = signins.limit(account.id)
     if entries is None and connector is not None:
         entries = _Entries(connector.manifest.fields, _usable(request, account, connector))
     return live_page(
@@ -553,6 +633,13 @@ def _page(
         step=pending.step if pending else signins.first_step(owner, account.id),
         note=note.texts if note else (),
         inputs=entries.inputs() if entries else [],
+        limit=limit,
+        limit_ends=_whole_minute(limit.until) if limit else None,
+        hold_ends=_whole_minute(hold) if hold else None,
+        confirmed=hold is not None and signins.is_confirmed(owner, account.id, hold),
+        risky=signins.is_risky(account.id),
+        longest_value=_LONGEST_VALUE,
+        longest_reply=_LONGEST_REPLY[pending.challenge.kind] if pending else 0,
     )
 
 
@@ -563,7 +650,8 @@ def _back(account_id: str) -> Response:
 def _signed_in(request: Request, account_id: str) -> Response:
     """Start a check, which is what the owner signed in for."""
     started = request.app.state.services.scheduler.check_now(account_id, after_sign_in=True)
-    return RedirectResponse(f"/?notice={'signed_in' if started else 'signed_in_only'}", 303)
+    notice = "signed_in" if started else f"signed_in_only&about={account_id}"
+    return RedirectResponse(f"/?notice={notice}", 303)
 
 
 @router.get("/accounts/{account_id}/signin")
@@ -580,10 +668,7 @@ async def start(request: Request, account_id: str, session: Admin) -> Response:
     account = find_account(request, account_id)
     connector, signins = _connector(request, account), _signins(request)
     owner = session.token_hash
-    if connector is None or not signins.may_send(owner, account.id, form.get("step", "")):
-        return _back(account.id)
-    if signins.pending(owner, account.id):
-        # The step of a question is for its answer.
+    if connector is None or not signins.may_start(owner, account.id, form.get("step", "")):
         return _back(account.id)
     fields = connector.manifest.fields
     typed = {item.name: form.get(f"field_{item.name}", "") for item in fields}
@@ -600,6 +685,14 @@ async def start(request: Request, account_id: str, session: Admin) -> Response:
     return _signed_in(request, account.id) if done else _back(account.id)
 
 
+@router.post("/accounts/{account_id}/signin/anyway")
+async def try_anyway(request: Request, account_id: str, session: Admin) -> Response:
+    """Show the credentials form although the provider refused us not long ago."""
+    account = find_account(request, account_id)
+    _signins(request).confirm(session.token_hash, account.id)
+    return _back(account.id)
+
+
 @router.post("/accounts/{account_id}/signin/answer")
 async def answer(request: Request, account_id: str, session: Admin) -> Response:
     """Pass the owner's answer on to the provider."""
@@ -612,9 +705,13 @@ async def answer(request: Request, account_id: str, session: Admin) -> Response:
     pending = signins.pending(owner, account.id)
     if not may_send or pending is None:
         return _back(account.id)
-    reply = _reply(pending.challenge, form.get("reply", ""))
+    text = form.get("reply", "").strip()
+    if len(text) > _LONGEST_REPLY[pending.challenge.kind]:
+        signins.refuse_answer(owner, account.id, "connect.answer_long")
+        return _back(account.id)
+    reply = _reply(pending.challenge, text)
     if reply is None:
-        signins.refuse_answer(owner, account.id)
+        signins.refuse_answer(owner, account.id, "connect.answer_invalid")
         return _back(account.id)
     try:
         done = await signins.answer(pending, reply)

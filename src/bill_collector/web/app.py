@@ -95,7 +95,9 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
     app.state.cookies = cookies
     app.state.renderer = renderer
     app.state.auth = Auth(services.repo, services.clock, services.setup_token)
-    app.state.signins = SignIns(services.repo, services.vault, services.runner, services.clock)
+    app.state.signins = SignIns(
+        services.repo, services.vault, services.runner, services.scheduler, services.clock
+    )
 
     for router in (health, auth.public):
         app.include_router(router, include_in_schema=describe)
@@ -105,6 +107,7 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
     # Windows takes types from its registry, where a wrong one would disable the file.
     mimetypes.add_type("text/css", ".css")
     mimetypes.add_type("text/javascript", ".js")
+    mimetypes.add_type("image/svg+xml", ".svg")
     folder = Path(__file__).parent / "static"
     app.mount(STATIC_PATH.rstrip("/"), StaticFiles(directory=folder), name="static")
 

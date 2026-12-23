@@ -18,9 +18,10 @@ from bill_collector.overview import (
     LocationView,
     NextStep,
     Overview,
+    owes,
 )
 from bill_collector.runner import PAUSED
-from bill_collector.storage.repo import Account, AccountState
+from bill_collector.storage.repo import Account, AccountState, RunOutcome
 from bill_collector.web.rendering import Renderer, clean, is_htmx, page_address
 from bill_collector.web.translations import Translator
 
@@ -58,6 +59,13 @@ CATEGORIES = {
     ErrorCategory.PROVIDER_UNAVAILABLE: "category.provider_unavailable",
     ErrorCategory.FORMAT_CHANGED: "category.format_changed",
 }
+# Problems that no category stands for.
+_OUTCOMES = {
+    RunOutcome.PARTIAL: "health.partial",
+    RunOutcome.FAILED: "health.failed",
+    RunOutcome.INTERRUPTED: "health.interrupted",
+}
+_SIGNED_IN_ONLY = "notice.signed_in_only"
 # What a change led to, by the short name that travels in the address after a redirect.
 NOTICES = {
     "account_busy": "notice.account_busy",
@@ -75,7 +83,8 @@ NOTICES = {
     "paid_cleared": "notice.paid_cleared",
     "paid_set": "notice.paid_set",
     "signed_in": "notice.signed_in",
-    "signed_in_only": "notice.signed_in_only",
+    # Followed by which account it is about, to say when that is checked.
+    "signed_in_only": _SIGNED_IN_ONLY,
 }
 
 # With one every three seconds this outlasts the longest check.
@@ -139,10 +148,6 @@ def _accounts(view: Overview) -> list[AccountView]:
     return [account for household in view.households for account in household.accounts]
 
 
-def _owes(amounts: Amounts) -> bool:
-    return bool(amounts.due_now or amounts.upcoming or amounts.unknown_bills)
-
-
 def _names(accounts: Iterable[AccountView]) -> str:
     return ", ".join(dict.fromkeys(clean(account.label) for account in accounts))
 
@@ -164,7 +169,7 @@ def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[st
     reasons = []
     for account in accounts:
         for location in account.locations:
-            if account.stale or not location.stale or not _owes(location.amounts):
+            if account.stale or not location.stale or not owes(location.amounts):
                 continue
             names = {"account": clean(account.label), "location": clean(location.label)}
             if location.last_reported_at is None:
@@ -201,9 +206,28 @@ def mismatches(view: Overview) -> list[tuple[AccountView, LocationView]]:
     ]
 
 
-def is_uncertain(amounts: Amounts, completeness: Completeness | None) -> bool:
-    """Whether an amount that is not there could still exist."""
-    return completeness is Completeness.INCOMPLETE or amounts.incomplete or amounts.mismatch
+def nothing_text(amounts: Amounts, completeness: Completeness | None) -> str:
+    """What to say where there is no amount: only complete data shows that there is none."""
+    if completeness is Completeness.INCOMPLETE or amounts.incomplete or amounts.mismatch:
+        return "data.unknown"
+    return "data.none_known" if completeness is Completeness.STALE else "data.none"
+
+
+def due_text(amounts: Amounts, completeness: Completeness | None) -> str:
+    """The same for what is due now. "Nothing to pay" is only said if it is certain."""
+    if completeness is not Completeness.COMPLETE:
+        return "data.nothing_known"
+    nothing = nothing_text(amounts, completeness)
+    return "data.nothing_to_pay" if nothing == "data.none" else nothing
+
+
+def problem_text(account: AccountView) -> str:
+    """What went wrong at the last check."""
+    if account.last_error in CATEGORIES:
+        return CATEGORIES[ErrorCategory(account.last_error)]
+    if account.last_outcome is None:
+        return "health.none"
+    return _OUTCOMES.get(account.last_outcome, "health.none")
 
 
 # Pages
@@ -274,6 +298,26 @@ def live_page(
     )
 
 
+def _unchecked(request: Request, t: Translator) -> str:
+    """Why no check followed a sign-in, and when one does."""
+    scheduler, about = request.app.state.services.scheduler, request.query_params.get("about", "")
+    expected = scheduler.next_check(about)
+    if expected is None or expected <= request.app.state.services.clock():
+        return t(_SIGNED_IN_ONLY)
+    if scheduler.held_until(about):
+        return t("notice.signed_in_held", moment=t.moment(expected))
+    return t("notice.signed_in_recent", moment=t.moment(expected))
+
+
+def _notice(request: Request) -> str | None:
+    """What the last change led to, in words."""
+    key = NOTICES.get(request.query_params.get("notice", ""))
+    t = renderer_of(request).translator(request)
+    if key is None:
+        return None
+    return _unchecked(request, t) if key == _SIGNED_IN_ONLY else t(key)
+
+
 def page(
     request: Request,
     template: str,
@@ -288,12 +332,11 @@ def page(
         template,
         status=status,
         headers=headers,
-        notice=NOTICES.get(request.query_params.get("notice", "")),
+        notice=_notice(request),
         statuses=STATUSES,
         completeness_texts=COMPLETENESS,
         states=STATES,
         steps=STEPS,
-        categories=CATEGORIES,
         paused=PAUSED,
         **values,
     )

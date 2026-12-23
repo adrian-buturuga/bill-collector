@@ -3,9 +3,11 @@ import io
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterator
-from datetime import timedelta
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -27,10 +29,12 @@ from bill_collector.connectors.base import (
 )
 from bill_collector.connectors.simulated import SimulatedConnector
 from bill_collector.logs import configure_logging
+from bill_collector.scheduler import slot_for
 from bill_collector.storage.repo import AccountState, RunOutcome
 from bill_collector.vault import VaultError
 from bill_collector.web import signin
 from bill_collector.web.present import CATEGORIES
+from bill_collector.web.shield import _BODY_LIMIT
 
 TYPED = "Hunter2-<&>-părolă"
 SAVED = "an-older-password"
@@ -83,6 +87,8 @@ class Scripted:
         self.on_login = result({"token": "new"})
         self.on_answer = result({"token": "new"})
         self.reached = asyncio.Event()
+        self.fetched = 0
+        self.refreshed = 0
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
         self.logins.append(credentials)
@@ -95,9 +101,11 @@ class Scripted:
         return await self.on_answer(ctx, reply)
 
     async def refresh(self, ctx: Context, session: Session) -> Session:
-        raise SessionExpired
+        self.refreshed += 1
+        return session
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        self.fetched += 1
         return Snapshot((), complete=True)
 
 
@@ -229,9 +237,43 @@ def test_a_check_that_cannot_start_is_not_promised(
 ) -> None:
     account = add_account(site)
     site.services.scheduler._stopping = True
-    done = log_in(browser, account)
-    assert done.headers["location"] == "/?notice=signed_in_only"
+    page = browser.follow(log_in(browser, account))
+    assert "no check could start yet" in part(page, "notice")
     assert stored(site, account)[2] is AccountState.NEW
+
+
+def record(
+    site: Site, account: str, category: ErrorCategory | None = None, *, at: datetime | None = None
+) -> None:
+    """A check that ended with this problem, or with none."""
+    outcome = RunOutcome.FAILED if category else RunOutcome.OK
+    run = site.repo.start_run(account, at or site.now)
+    site.repo.finish_run(run, outcome, category, 0, at or site.now)
+
+
+def slot(site: Site, account: str, days: int = 0) -> datetime:
+    day = (site.now + timedelta(days=days)).date()
+    return slot_for(account, day, site.settings.window_start, site.settings.window_end)
+
+
+def test_a_sign_in_soon_after_a_check_starts_none(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    record(site, account)
+    page = browser.follow(log_in(browser, account))
+    text = part(page, "notice")
+    assert "The sign-in worked" in text and "15 minutes" in text and "Check now" in text
+    tomorrow = slot(site, account, 1).astimezone(ZoneInfo("Europe/Bucharest"))
+    assert f"expected on 24 Dec 2026, {tomorrow:%H:%M}" in text
+    assert provider.fetched == 0 and len(site.repo.list_runs(account, 5)) == 1
+    # The notice belongs to one account and does not stay in the links of the page.
+    assert account not in re.sub(r"/accounts/[^\"]+", "", page.text)
+
+
+def test_a_notice_about_an_unknown_account_is_harmless(site: Site, browser: Browser) -> None:
+    page = browser.get("/?notice=signed_in_only&about=x")
+    assert page.status_code == 200 and "The sign-in worked" in part(page, "notice")
 
 
 def test_a_pasted_text_is_asked_for_in_a_large_field(
@@ -240,9 +282,23 @@ def test_a_pasted_text_is_asked_for_in_a_large_field(
     account = add_account(site)
     provider.on_login = result(Challenge("paste", "connector.simulated.enter_code"))
     page = browser.follow(log_in(browser, account))
-    assert "<textarea" in page.text
-    assert answer(browser, account, "x" * 5000).headers["location"] == "/?notice=signed_in"
-    assert provider.answers == ["x" * 5000]
+    assert "<textarea" in page.text and "5000 characters" in part(page, "signin")
+    # The most expensive characters take twelve bytes each on the way here.
+    longest = "\U0001f9fe" * 5000
+    page = browser.follow(answer(browser, account, longest + "x"))
+    text = part(page, "signin")
+    assert "too long" in text and "5000" in text and "othing was sent" in text
+    assert provider.answers == [] and "attempts left" not in text
+    assert answer(browser, account, longest).headers["location"] == "/?notice=signed_in"
+    assert provider.answers == [longest]
+
+
+def test_the_largest_allowed_forms_fit_into_a_request(site: Site) -> None:
+    rest = 1024
+    for connector in site.services.registry.all():
+        fields = len(connector.manifest.fields)
+        assert fields * signin._LONGEST_VALUE * 12 + rest <= _BODY_LIMIT
+    assert max(signin._LONGEST_REPLY.values()) * 12 + rest <= _BODY_LIMIT
 
 
 # The form
@@ -278,6 +334,9 @@ def test_invalid_input_is_not_sent(
     fields = {"field_username": "owner", "field_password": TYPED, **values}
     refused = browser.post(path_of(account), **form_of(page, **fields))
     assert refused.status_code == 422 and f'id="field_{field}-error"' in refused.text
+    if any(len(value) > 1024 for value in values.values()):
+        assert "too long" in part(refused, f"field_{field}-error")
+        assert "1024" in part(refused, f"field_{field}-error")
     assert provider.logins == []
     assert not leaks(refused.text)
     # What was typed is still there, except for secrets, and the form still works.
@@ -804,6 +863,415 @@ def test_a_slow_provider_does_not_hold_the_account(
     assert len(provider.logins) == 1
     # The code may have arrived, so it counts, and the owner may try once more.
     assert ("2 attempts left" in words(page)) == (what == "answer")
+
+
+def test_a_step_may_take_sixty_seconds(
+    site: Site, browser: Browser, provider: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits: list[float | None] = []
+
+    def timeout(delay: float | None) -> asyncio.Timeout:
+        limits.append(delay)
+        return real(delay)
+
+    real = asyncio.timeout
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+    log_in(browser, account)
+    answer(browser, account, "1")
+    assert limits[:2] == [60, 60]
+
+
+# Secrets and questions, one rule at a time
+
+
+def test_a_secret_is_left_out_of_the_values_to_show(provider: Scripted) -> None:
+    fields = provider.manifest.fields
+    for typed in (None, {"username": "owner", "password": TYPED}):
+        shown = {item.name: item for item in signin._Entries(fields, OLD, typed).inputs()}
+        assert shown["username"].value == "owner"
+        assert shown["password"].value == "" and shown["password"].saved
+
+
+def test_a_password_field_never_has_a_value(site: Site) -> None:
+    source = (
+        """{% from "_forms.html" import field %}{{ field("x", "X", type=kind, value="abc") }}"""
+    )
+    template = site.app.state.renderer._templates.from_string(source)
+    assert 'value="abc"' in template.render(kind="text")
+    assert "abc" not in template.render(kind="password")
+
+
+def test_a_rejection_is_forgotten_after_a_success(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = result(REJECTED)
+    log_in(browser, account)
+    assert "Saved" not in words(browser.get(path_of(account)))
+    provider.on_login = result({"token": "new"})
+    log_in(browser, account)
+    site.settle()
+    assert "Saved" in words(browser.get(path_of(account)))
+    log_in(browser, account, password="")
+    assert provider.logins[-1]["password"] == TYPED
+
+
+@pytest.mark.parametrize("looks", [False, True])
+def test_a_question_that_gets_too_old_while_its_answer_is_checked(
+    site: Site, browser: Browser, provider: Scripted, looks: bool
+) -> None:
+    account = add_account(site)
+
+    async def slowly(ctx: Context, given: Any) -> Session:
+        site.wait(minutes=10)
+        if looks:
+            # Which must not forget the question before its answer is known.
+            await browser.client.get(path_of(account))
+        raise REJECTED
+
+    provider.on_login, provider.on_answer = result(CODE), slowly
+    log_in(browser, account)
+    page = browser.follow(answer(browser, account, "1"))
+    text = part(page, "signin")
+    assert "did not accept" in text and "Start again" in text and "attempts left" not in text
+    assert 'name="field_username"' in page.text and pending(site) == {}
+
+
+@pytest.mark.parametrize("ending", [CODE, REJECTED, {"token": "new"}])
+def test_signing_out_while_an_answer_is_checked(
+    site: Site, browser: Browser, provider: Scripted, ending: Session | Challenge | Exception
+) -> None:
+    account = add_account(site)
+
+    async def sign_out_meanwhile(ctx: Context, given: Any) -> Session | Challenge:
+        await browser.client.post("/signout", data={"csrf_token": token})
+        return await result(ending)(ctx, given)
+
+    provider.on_login, provider.on_answer = result(CODE), sign_out_meanwhile
+    page = browser.follow(log_in(browser, account))
+    token = csrf_in(page)
+    browser.post(path_of(account) + "/answer", **form_of(page, reply="1"))
+    # Neither the credentials nor a note stays behind for a session that is over.
+    assert pending(site) == {} and site.app.state.signins._notes == {}
+
+
+def test_notes_are_removed_at_sign_out(site: Site, browser: Browser, provider: Scripted) -> None:
+    account = add_account(site)
+    provider.on_login = result(REJECTED)
+    log_in(browser, account)
+    other = site.browser()
+    other.sign_in()
+    log_in(other, account)
+    assert len(site.app.state.signins._notes) == 2
+    browser.post("/signout", csrf_token=csrf_in(browser.get("/")))
+    assert len(site.app.state.signins._notes) == 1
+    assert "did not accept" in part(other.get(path_of(account)), "signin")
+
+
+# A provider that refuses
+
+REFUSALS = [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED]
+SIX_HOURS = timedelta(hours=6)
+
+
+def try_anyway(browser: Browser, account: str) -> httpx.Response:
+    page = browser.get(path_of(account))
+    return browser.post(path_of(account) + "/anyway", csrf_token=csrf_in(page))
+
+
+@pytest.mark.parametrize("category", REFUSALS)
+@pytest.mark.parametrize("what", ["login", "answer"])
+def test_a_refusal_is_recorded_as_a_failed_check(
+    site: Site, browser: Browser, provider: Scripted, category: ErrorCategory, what: str
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    refusal = result(error(category, "http_status"))
+    if what == "login":
+        provider.on_login = refusal
+    else:
+        provider.on_login, provider.on_answer = result(CODE), refusal
+    log_in(browser, account)
+    if what == "answer":
+        assert site.repo.list_runs(account, 5) == []
+        answer(browser, account, "1")
+    [run] = site.repo.list_runs(account, 5)
+    assert (run.outcome, run.category, run.finished_at) == (RunOutcome.FAILED, category, site.now)
+    assert stored(site, account) == UNTOUCHED
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        REJECTED,
+        error(ErrorCategory.PROVIDER_UNAVAILABLE),
+        error(ErrorCategory.FORMAT_CHANGED),
+        error(ErrorCategory.ACTION_REQUIRED),
+        RuntimeError("no"),
+    ],
+)
+def test_other_failures_are_not_recorded_as_checks(
+    site: Site, browser: Browser, provider: Scripted, raised: Exception
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(raised)
+    log_in(browser, account)
+    assert site.repo.list_runs(account, 5) == []
+
+
+def look(site: Site, at: datetime) -> None:
+    """Let the scheduler look once, as it does every 30 seconds."""
+    site.now = at
+
+    async def once() -> None:
+        stop = asyncio.Event()
+        running = asyncio.create_task(site.services.scheduler.run(stop))
+        await asyncio.sleep(0)
+        if started := list(site.services.scheduler._tasks.values()):
+            await asyncio.wait(started)
+        stop.set()
+        await running
+
+    site.run(once())
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("category", REFUSALS)
+@pytest.mark.parametrize("what", ["daily", "retry", "keep_alive"])
+def test_a_refused_sign_in_stops_automatic_requests(
+    site: Site, provider: Scripted, category: ErrorCategory, what: str, restarted: bool
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    if what == "keep_alive":
+        provider.manifest = replace(provider.manifest, keep_alive=timedelta(minutes=20))
+    today = slot(site, account)
+    refused = today + timedelta(minutes=1)
+    if what == "daily":
+        record(site, account, at=today - timedelta(days=1))
+        refused = today - timedelta(minutes=10)
+    else:
+        down = ErrorCategory.PROVIDER_UNAVAILABLE
+        record(site, account, down if what == "retry" else None, at=today)
+    site.now = refused
+    browser = site.browser()
+    browser.sign_in()
+    provider.on_login = result(error(category, "http_status"))
+    log_in(browser, account)
+    if restarted:
+        site.app = site.start()
+        site.services.registry._connectors["scripted"] = provider
+    for after in (timedelta(minutes=10), timedelta(minutes=59), SIX_HOURS - timedelta(seconds=1)):
+        look(site, refused + after)
+    assert provider.fetched == provider.refreshed == 0
+    look(site, refused + SIX_HOURS)
+    # The refusal was the last attempt of its day; only a check not made yet follows.
+    assert provider.fetched == (what == "daily")
+    assert provider.refreshed == (what == "keep_alive")
+    look(site, slot(site, account, 1))
+    assert provider.fetched == 1 + (what == "daily")
+
+
+@pytest.mark.parametrize("category", REFUSALS)
+@pytest.mark.parametrize("source", ["check", "keep_alive", "sign_in", "sign_in_restarted"])
+def test_a_sign_in_after_a_refusal_must_be_confirmed(
+    site: Site, browser: Browser, provider: Scripted, category: ErrorCategory, source: str
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    earlier = form_of(browser.get(path_of(account)), field_username="a", field_password=TYPED)
+    if source == "check":
+        record(site, account, category)
+    elif source == "keep_alive":
+        site.services.scheduler._answers[account] = (site.now, category)
+    else:
+        provider.on_login = result(error(category, "http_status"))
+        log_in(browser, account)
+        provider.logins.clear()
+    if source == "sign_in_restarted":
+        site.app = site.start()
+        site.services.registry._connectors["scripted"] = provider
+        cookies = browser.client.cookies
+        browser = site.browser()
+        browser.client.cookies = cookies
+    provider.on_login = result({"token": "new"})
+    site.wait(minutes=20)
+    page = browser.get(path_of(account))
+    text = part(page, "signin")
+    assert "16:00" in text and "Try anyway" in text
+    assert "field_password" not in page.text and not leaks(page.text)
+    # A form opened before the refusal does not get around that.
+    refused = browser.post(path_of(account), **earlier)
+    assert "Try anyway" in part(browser.follow(refused), "signin")
+    assert provider.logins == []
+    page = browser.follow(try_anyway(browser, account))
+    assert "field_password" in page.text and provider.logins == []
+    done = browser.follow(log_in(browser, account))
+    assert len(provider.logins) == 1 and stored(site, account)[1] == {"token": "new"}
+    # The provider still wants to be left alone, so no check starts by itself.
+    site.settle()
+    assert provider.fetched == 0
+    notice = part(done, "notice")
+    assert "refused" in notice and "Dec 2026" in notice
+
+
+def test_a_confirmation_counts_once(site: Site, browser: Browser, provider: Scripted) -> None:
+    account = add_account(site)
+    record(site, account, ErrorCategory.BLOCKED)
+    provider.on_login = result(REJECTED)
+    browser.follow(try_anyway(browser, account))
+    # Something missing in the form is not an attempt.
+    assert log_in(browser, account, password="").status_code == 422
+    log_in(browser, account)
+    assert len(provider.logins) == 1
+    page = browser.get(path_of(account))
+    assert "Try anyway" in page.text and "field_password" not in page.text
+
+
+def test_a_confirmation_is_for_one_session_one_refusal_and_ten_minutes(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    record(site, account, ErrorCategory.BLOCKED)
+    assert "field_password" in browser.follow(try_anyway(browser, account)).text
+    other = site.browser()
+    other.sign_in()
+    assert "Try anyway" in other.get(path_of(account)).text
+    site.wait(minutes=9)
+    assert "field_password" in browser.get(path_of(account)).text
+    site.wait(minutes=1)
+    assert "Try anyway" in browser.get(path_of(account)).text
+    try_anyway(browser, account)
+    site.wait(minutes=1)
+    record(site, account, ErrorCategory.BLOCKED)
+    assert "Try anyway" in browser.get(path_of(account)).text
+
+
+def test_a_confirmation_is_dropped_at_sign_out(site: Site, browser: Browser) -> None:
+    account = add_account(site)
+    record(site, account, ErrorCategory.BLOCKED)
+    try_anyway(browser, account)
+    assert len(site.app.state.signins._confirmed) == 1
+    browser.post("/signout", csrf_token=csrf_in(browser.get("/")))
+    assert site.app.state.signins._confirmed == {}
+
+
+def test_after_six_hours_no_confirmation_is_needed(site: Site, provider: Scripted) -> None:
+    account = add_account(site)
+    record(site, account, ErrorCategory.RATE_LIMITED)
+    site.wait(hours=5, minutes=59, seconds=59)
+    browser = site.browser()
+    browser.sign_in()
+    assert "Try anyway" in browser.get(path_of(account)).text
+    site.wait(seconds=1)
+    assert log_in(browser, account).status_code == 303
+    assert len(provider.logins) == 1
+
+
+# How often
+
+
+def test_three_sign_ins_in_fifteen_minutes(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account, other = add_account(site), add_account(site)
+    # Successful, rejected, and one that sends a text message: each counts.
+    for ending in ({"token": "new"}, REJECTED, CODE):
+        provider.on_login = result(ending)
+        page = browser.follow(log_in(browser, account))
+        site.settle()
+        site.wait(minutes=2)
+    # Giving up on the question does not allow a new message.
+    page = browser.follow(browser.post(path_of(account) + "/restart", csrf_token=csrf_in(page)))
+    assert "field_password" not in page.text
+    assert "3 times" in part(page, "signin") and "23 Dec 2026, 10:15" in part(page, "signin")
+    log_in(browser, other)
+    assert len(provider.logins) == 4
+    site.wait(minutes=9)
+    # Opened just in time, then the clock is corrected: the server decides, not the form.
+    form = form_of(browser.get(path_of(account)), field_username="a", field_password=TYPED)
+    site.wait(seconds=-1)
+    page = browser.follow(browser.post(path_of(account), **form))
+    assert "10:15" in part(page, "signin") and "othing was sent" in part(page, "signin")
+    assert len(provider.logins) == 4
+    site.wait(seconds=1)
+    provider.on_login = result(REJECTED)
+    log_in(browser, account)
+    assert len(provider.logins) == 5
+    # The oldest of the last three is now the second one.
+    assert "10:17" in part(browser.get(path_of(account)), "signin")
+
+
+def test_eight_sign_ins_in_a_day(site: Site, provider: Scripted) -> None:
+    account = add_account(site)
+    provider.on_login = result(REJECTED)
+    start = site.now
+    for _ in range(8):
+        browser = site.browser()
+        browser.sign_in()
+        log_in(browser, account)
+        site.wait(hours=1)
+    assert len(provider.logins) == 8
+    browser = site.browser()
+    browser.sign_in()
+    text = part(browser.get(path_of(account)), "signin")
+    assert "8 times" in text and "24 Dec 2026, 10:00" in text
+    site.now = start + timedelta(days=1)
+    browser = site.browser()
+    browser.sign_in()
+    log_in(browser, account)
+    assert len(provider.logins) == 9
+
+
+def test_the_limit_holds_during_a_confirmed_refusal(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(error(ErrorCategory.BLOCKED))
+    log_in(browser, account)
+    for _ in range(2):
+        try_anyway(browser, account)
+        log_in(browser, account)
+    assert len(provider.logins) == 3
+    page = browser.follow(try_anyway(browser, account))
+    assert "3 times" in part(page, "signin") and "Try anyway" not in page.text
+    assert "field_password" not in page.text
+
+
+def test_signing_out_does_not_lift_the_limit(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(REJECTED)
+    for _ in range(3):
+        log_in(browser, account)
+    form = {"password": "a new long password", "password_repeat": "a new long password"}
+    page = browser.get("/settings")
+    browser.post("/settings", csrf_token=csrf_in(page), current_password=RIGHT, **form)
+    browser.sign_in("a new long password")
+    assert "field_password" not in browser.get(path_of(account)).text
+
+
+def test_the_second_failure_brings_a_warning(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    warning = "may lock the account"
+    provider.on_login = result(REJECTED)
+    assert warning not in browser.follow(log_in(browser, account)).text
+    # Wrong codes until the end are a failed sign-in as well.
+    provider.on_login, provider.on_answer = result(CODE), result(REJECTED)
+    assert warning not in browser.follow(log_in(browser, account)).text
+    for _ in range(3):
+        page = browser.follow(answer(browser, account, "1"))
+    assert warning in part(page, "signin")
+    site.wait(minutes=15)
+    assert warning in browser.get(path_of(account)).text
+    provider.on_login = result({"token": "new"})
+    log_in(browser, account)
+    site.settle()
+    assert warning not in browser.get(path_of(account)).text
+    provider.on_login = result(REJECTED)
+    assert warning not in browser.follow(log_in(browser, account)).text
 
 
 # Accounts and connectors that go away

@@ -370,7 +370,7 @@ def _is_stale(moment: datetime | None, now: datetime) -> bool:
     return age > _STALE_AFTER or age < -_CLOCK_SLACK
 
 
-def _owes(amounts: Amounts) -> bool:
+def owes(amounts: Amounts) -> bool:
     """Tell whether anything is, or may be, still to pay."""
     return bool(
         amounts.outstanding or amounts.this_month or amounts.upcoming or amounts.unknown_bills
@@ -387,7 +387,7 @@ def _account(
     stale = _is_stale(last_success, now)
     amounts = _add_up(location.amounts for location in locations)
     # A location that owes nothing may be a cancelled contract, which must not warn forever.
-    old = stale or any(location.stale and _owes(location.amounts) for location in locations)
+    old = stale or any(location.stale and owes(location.amounts) for location in locations)
     if last_success is None or amounts.incomplete:
         completeness = Completeness.INCOMPLETE
     else:

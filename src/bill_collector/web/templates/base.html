@@ -7,6 +7,7 @@
      lets pages tell this site, and no other, where a form was. #}
   <meta name="referrer" content="same-origin">
   <title>{% block title %}{% endblock %} - Bill Collector</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/app.css">
   {% if csrf_token %}
   {# No code from pages, no styles added, no pages kept in the browser, and errors are shown. #}

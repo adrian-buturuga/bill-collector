@@ -968,22 +968,164 @@ def test_check_now_honours_the_cooldown(world: World) -> None:
     assert world.scripted.fetched == ["first", "first"]
 
 
-def test_a_check_after_a_sign_in_does_not_wait_for_the_cooldown(world: World) -> None:
+def record(
+    world: World,
+    account_id: str,
+    started: datetime,
+    category: ErrorCategory | None = None,
+    outcome: RunOutcome | None = None,
+) -> None:
+    run_id = world.repo.start_run(account_id, started)
+    outcome = outcome or (RunOutcome.FAILED if category else RunOutcome.OK)
+    world.repo.finish_run(run_id, outcome, category, 0, started)
+
+
+@pytest.mark.parametrize(
+    "category", [ErrorCategory.INVALID_CREDENTIALS, ErrorCategory.ACTION_REQUIRED]
+)
+def test_a_sign_in_that_was_waited_for_lifts_the_cooldown(
+    world: World, category: ErrorCategory
+) -> None:
     account_id = world.account("first")
 
     async def script() -> None:
-        assert world.scheduler.check_now(account_id)
-        await settle()
+        record(world, account_id, NOW - MINUTE, category)
         assert not world.scheduler.check_now(account_id)
         assert world.scheduler.check_now(account_id, after_sign_in=True)
         # Only the cooldown is lifted.
         assert not world.scheduler.check_now(account_id, after_sign_in=True)
         await settle()
+        # That check worked, so another sign-in is no reason for one more.
+        assert not world.scheduler.check_now(account_id, after_sign_in=True)
         world.repo.set_state(account_id, AccountState.ACTION_REQUIRED)
+        await world.time.advance(15 * 60)
         assert not world.scheduler.check_now(account_id, after_sign_in=True)
 
     play(world, script)
-    assert world.scripted.fetched == ["first", "first"]
+    assert world.scripted.fetched == ["first"]
+
+
+@pytest.mark.parametrize(
+    ("category", "outcome"),
+    [
+        (None, RunOutcome.OK),
+        (None, RunOutcome.PARTIAL),
+        (None, RunOutcome.FAILED),
+        (None, RunOutcome.INTERRUPTED),
+        (ErrorCategory.PROVIDER_UNAVAILABLE, RunOutcome.FAILED),
+        (ErrorCategory.FORMAT_CHANGED, RunOutcome.FAILED),
+    ],
+)
+def test_any_other_sign_in_waits_for_the_cooldown(
+    world: World, category: ErrorCategory | None, outcome: RunOutcome
+) -> None:
+    account_id = world.account("first")
+
+    async def script() -> None:
+        # An older rejection does not count any more.
+        record(world, account_id, NOW - 2 * MINUTE, ErrorCategory.INVALID_CREDENTIALS)
+        record(world, account_id, NOW - MINUTE, category, outcome)
+        assert not world.scheduler.check_now(account_id, after_sign_in=True)
+        await world.time.advance(14 * 60)
+        assert world.scheduler.check_now(account_id, after_sign_in=True)
+        await settle()
+
+    play(world, script)
+
+
+def test_a_first_sign_in_is_checked_at_once(world: World) -> None:
+    account_id = world.account("first")
+
+    async def script() -> None:
+        assert world.scheduler.check_now(account_id, after_sign_in=True)
+        await settle()
+
+    play(world, script)
+    assert world.scripted.fetched == ["first"]
+
+
+REFUSALS = [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED]
+
+
+@pytest.mark.parametrize("category", REFUSALS)
+def test_no_check_after_a_sign_in_while_a_refusal_counts(
+    world: World, category: ErrorCategory
+) -> None:
+    account_id = world.account("first")
+
+    async def script() -> None:
+        assert world.scheduler.held_until(account_id) is None
+        record(world, account_id, NOW, category)
+        record(world, account_id, NOW + MINUTE, ErrorCategory.ACTION_REQUIRED)
+        await world.time.advance(6 * 3600 - 1)
+        assert world.scheduler.held_until(account_id) == NOW + 6 * HOUR
+        assert not world.scheduler.check_now(account_id, after_sign_in=True)
+        await world.time.advance(1)
+        assert world.scheduler.held_until(account_id) is None
+        assert world.scheduler.check_now(account_id, after_sign_in=True)
+        await settle()
+
+    play(world, script)
+
+
+@pytest.mark.parametrize("category", REFUSALS)
+def test_a_refused_refresh_counts_for_a_sign_in_too(world: World, category: ErrorCategory) -> None:
+    account_id = world.account("kept", "keeping")
+    world.keeping.failing.add("kept")
+    world.keeping.category = category
+
+    async def script() -> None:
+        record(world, account_id, NOW)
+        task = await world.start()
+        await world.time.advance(20 * 60)
+        assert world.keeping.refreshed == ["kept"]
+        end = NOW + 20 * MINUTE + 6 * HOUR
+        assert world.scheduler.held_until(account_id) == end
+        assert not world.scheduler.check_now(account_id, after_sign_in=True)
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_the_next_check_is_known(world: World) -> None:
+    account_id = world.account("first")
+    today, tomorrow = (slot_for(account_id, date(2026, 12, day), *WINDOW) for day in (23, 24))
+    now = today + MINUTE
+
+    def expected(*runs: tuple[datetime, ErrorCategory | None]) -> datetime | None:
+        for started, category in runs:
+            record(world, account_id, started, category)
+        return world.scheduler.next_check(account_id)
+
+    world.time.now = now
+    down = ErrorCategory.PROVIDER_UNAVAILABLE
+    # Never checked: at once.
+    assert expected() == now
+    assert expected((now, down)) == now + 5 * MINUTE
+    assert expected((now + timedelta(seconds=1), None)) == tomorrow
+    late = tomorrow - HOUR
+    world.time.now = late
+    assert expected((late, ErrorCategory.BLOCKED)) == late + 6 * HOUR
+    world.repo.set_state(account_id, AccountState.ACTION_REQUIRED)
+    assert expected() is None
+    assert world.scheduler.next_check("no-such-account") is None
+
+
+def test_the_next_check_is_the_one_the_loop_starts(world: World) -> None:
+    account_id = world.account("first")
+    record(world, account_id, NOW - 5 * MINUTE, ErrorCategory.RATE_LIMITED)
+
+    async def script() -> None:
+        moment = world.scheduler.next_check(account_id)
+        assert moment is not None
+        task = await world.start()
+        await world.time.advance((moment - NOW).total_seconds() - 31)
+        assert world.scripted.fetched == []
+        await world.time.advance(61)
+        assert world.scripted.fetched == ["first"]
+        await world.finish(task)
+
+    play(world, script)
 
 
 def test_check_now_refuses_what_it_cannot_start(world: World) -> None:

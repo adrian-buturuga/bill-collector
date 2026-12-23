@@ -171,3 +171,11 @@ def test_an_unknown_choice_is_ignored(site: Site, value: str) -> None:
     assert '<html lang="ro">' in page.text and browser.cookie("language") is None
     browser.client.cookies.set("bill_collector_language", value)
     assert '<html lang="en">' in browser.get("/signin").text
+
+
+def test_romanian_requests_are_grammatical() -> None:
+    texts = load_texts("ro")
+    for key, text in texts.items():
+        assert not re.search(r"[Vv]ă rugăm (?!să )", text), key
+        # A household and an account cannot be suspended, only the checks can stop.
+        assert "suspendat" not in text, key

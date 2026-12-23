@@ -14,6 +14,7 @@ from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
 from bill_collector.storage.repo import AccountState, RunOutcome
+from bill_collector.web.rendering import clean
 
 HOSTILE = "<script>alert(1)</script>\"'><img src=x onerror=alert(2)>"
 HX = {"HX-Request": "true"}
@@ -199,6 +200,32 @@ def test_a_balance_nobody_explains_is_not_shown_as_nothing_to_pay(
     assert "99.00 RON" in part(page, "mismatch")
 
 
+def test_only_what_disagrees_is_listed(home: Home, browser: Browser) -> None:
+    flat = home.household()
+    home.account(flat, "Engie", place("Main", THIS_MONTH, balance=ron(500)))
+    for language, later in (("en", "due later"), ("ro", "scadente mai târziu")):
+        assert later not in part(browser.get(f"/?lang={language}"), "mismatch")
+    home.account(flat, "Digi", place("Other", THIS_MONTH, UPCOMING, balance=ron(500)))
+    assert "scadente mai târziu 42,00 RON" in part(browser.get("/?lang=ro"), "mismatch")
+
+
+def test_several_currencies_of_a_household_are_kept_apart(home: Home, browser: Browser) -> None:
+    euro = bill("euro", date(2026, 12, 29), Money(1200, "EUR"))
+    home.account(home.household(), "Digi", place("Main", NO_DATE, euro))
+    home.account(home.household("Cabin"), "Orange", place("Other", PAID))
+    page = browser.get("/")
+    assert "Total due now 12.00 EUR · 7.00 RON" in part(page, "household-home")
+    assert re.search(r'\s<span class="between">·</span>\s', page.text)
+
+
+def test_upcoming_has_one_name(home: Home, browser: Browser) -> None:
+    home.account(home.household(), "Digi", place("Main", UPCOMING))
+    for language, name in (("en", "Upcoming"), ("ro", "Urmează")):
+        page = browser.get(f"/?lang={language}")
+        assert f"{name} 42" in part(page, "totals")
+        assert part(page, "home-upcoming").startswith(name)
+
+
 def test_currencies_are_never_added(home: Home, browser: Browser) -> None:
     euro = bill("euro", date(2026, 12, 29), Money(1000, "EUR"))
     home.account(home.household(), "Digi", place("Main", THIS_MONTH, euro))
@@ -215,6 +242,26 @@ def test_complete_data_is_said_to_be_complete(home: Home, browser: Browser) -> N
     assert "Data complete" in part(page, "totals")
     assert "Nothing to pay" in part(page, "totals")
     assert 'id="reasons"' not in page.text
+
+
+@pytest.mark.parametrize("why", ["stale", "incomplete"])
+def test_nothing_known_is_not_nothing_to_pay(home: Home, browser: Browser, why: str) -> None:
+    flat, cabin = home.household(), home.household("Cabin")
+    checked = NOW - timedelta(days=3) if why == "stale" else NOW
+    home.account(flat, "Digi", place("Main", PAID), checked=checked)
+    home.account(cabin, "Fine", place("Other", PAID))
+    if why == "incomplete":
+        home.account(flat, "Never", checked=None)
+    page = browser.get("/")
+    totals = part(page, "totals")
+    assert "Nothing to pay" not in totals and "None" not in totals.replace("None known", "")
+    assert "Total due now Nothing known to be due" in totals
+    assert ("Digi" if why == "stale" else "Never") in part(page, "reasons")
+    subtotal = words(part_html(page, "household-home").split("</p>")[0])
+    assert "Nothing known to be due" in subtotal
+    assert "None known" in totals if why == "stale" else "Unknown" in totals
+    romanian = part(browser.get("/?lang=ro"), "totals")
+    assert "Nimic de plată" not in romanian and "Nu se cunoaște nimic de plată" in romanian
 
 
 def test_an_account_that_never_succeeded_is_named(home: Home, browser: Browser) -> None:
@@ -455,6 +502,22 @@ def test_unsuitable_names_are_refused(site: Site, browser: Browser, name: str) -
     assert site.repo.list_accounts() == []
 
 
+def test_repeated_spaces_in_names_do_not_count(site: Site, browser: Browser) -> None:
+    submit(browser, "/accounts", "/households", name=" My   flat ")
+    [household] = site.repo.list_households()
+    assert household.name == "My flat"
+    form = {"household": household.id, "connector": "simulated", "label": "Digi  at   home"}
+    submit(browser, "/accounts", "/accounts", **form)
+    [account] = site.repo.list_accounts()
+    assert account.label == "Digi at home"
+    # An account from before that may still have several.
+    other = site.repo.add_account(household.id, "simulated", "Digi  two", {})
+    for account_id, typed in ((account.id, "Digi   at home"), (other.id, "Digi two")):
+        path = f"/accounts/{account_id}/delete"
+        assert submit(browser, path, path, label=typed).status_code == 303
+    assert site.repo.list_accounts() == []
+
+
 def test_a_household_in_use_is_not_deleted(site: Site, home: Home, browser: Browser) -> None:
     flat = home.household()
     account = home.account(flat, "Digi", place("Main", OVERDUE))
@@ -508,6 +571,7 @@ def test_unknown_ids_are_not_found(site: Site, home: Home, browser: Browser) -> 
         ("/accounts/x/signin", {}),
         ("/accounts/x/signin/answer", {}),
         ("/accounts/x/signin/restart", {}),
+        ("/accounts/x/signin/anyway", {}),
         (f"/accounts/{account}/locations/{foreign}", {"household": flat}),
         (f"/accounts/{account}/locations/x", {"household": flat}),
         (f"/accounts/x/locations/{main}", {"household": flat}),
@@ -669,6 +733,37 @@ def test_health_lists_accounts_without_private_data(
         assert private not in text
 
 
+def row(page: httpx.Response, name: str) -> str:
+    """What the health page says beside a name."""
+    found = re.search(rf"(?s)<dt>{name}</dt>\s*<dd>(.*?)</dd>", page.text)
+    assert found is not None
+    return words(found[1])
+
+
+@pytest.mark.parametrize(
+    ("outcome", "problem"),
+    [
+        (RunOutcome.OK, "None"),
+        (RunOutcome.PARTIAL, "Part of the data could not be read."),
+        (RunOutcome.FAILED, "Something went wrong in Bill Collector itself."),
+        (RunOutcome.INTERRUPTED, "The check was interrupted."),
+    ],
+)
+def test_health_names_problems_without_a_category(
+    home: Home, browser: Browser, outcome: RunOutcome, problem: str
+) -> None:
+    account = home.account(home.household(), "Digi", checked=None)
+    home.check(account, NOW, outcome=outcome)
+    assert row(browser.get("/health"), "Problem").startswith(problem)
+
+
+def test_health_of_an_account_that_was_never_checked(home: Home, browser: Browser) -> None:
+    home.account(home.household(), "Digi", checked=None, state=AccountState.NEW)
+    page = browser.get("/health")
+    assert row(page, "Last check") == "Never"
+    assert row(page, "Problem") == "None"
+
+
 def test_settings_show_nothing_secret(tmp_path: Path) -> None:
     key_file = tmp_path / "private-key-location"
     data = tmp_path / "data"
@@ -742,6 +837,21 @@ def test_provider_text_is_shown_as_text(home: Home, browser: Browser) -> None:
         # A direction character could make the text beside it read differently.
         assert "\u202e" not in page.text
     assert escape("<script>alert(1)</script>", quote=False) in browser.get("/").text
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("Main\tStreet\r\n 5", "Main Street 5"),
+        ("Main\u00a0Street\u202f5", "Main Street 5"),
+        ("Main\x00\u202e Street\u200b", "Main Street"),
+        ("  Main   Street ", "Main Street"),
+        ("Main \u200b Street", "Main Street"),
+        ("x" * 121, "x" * 119 + "…"),
+    ],
+)
+def test_provider_text_keeps_its_words_apart(text: str, shown: str) -> None:
+    assert clean(text) == shown
 
 
 def test_every_page_with_a_form_names_this_site_as_its_referrer(

@@ -52,3 +52,12 @@ def test_htmx_runs_without_what_the_policy_forbids(site: Site) -> None:
 def test_the_style_sheet_loads_nothing() -> None:
     css = (STATIC / "app.css").read_text("utf-8")
     assert not re.search(r"@import|url\(|https?:", css)
+
+
+def test_every_page_has_an_icon(site: Site) -> None:
+    visitor = site.browser()
+    found = re.search(r'<link rel="icon" href="([^"]+)"', visitor.get("/signin").text)
+    assert found is not None
+    icon = visitor.get(found[1])
+    assert icon.status_code == 200 and icon.headers["content-type"] == "image/svg+xml"
+    assert not re.search(r"<script|<style|href=|https?:(?!//www\.w3\.org/2000/svg)", icon.text)

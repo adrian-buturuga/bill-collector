@@ -34,18 +34,21 @@ from bill_collector.web.auth import (
     remember_browser,
 )
 from bill_collector.web.present import (
+    due_text,
     find_account,
     groups,
     is_busy,
-    is_uncertain,
     live_page,
     mismatches,
+    nothing_text,
     overdue_bills,
     page,
+    problem_text,
     provider_name,
     reasons,
     renderer_of,
 )
+from bill_collector.web.rendering import PASSING
 
 _LONGEST_NAME = 60
 _FIRST_YEAR, _LAST_YEAR = 2000, 2100
@@ -114,7 +117,8 @@ async def overview_page(request: Request, household: str = "") -> Response:
         overdue=overdue_bills(view),
         reasons=reasons(renderer_of(request).translator(request), view),
         mismatches=mismatches(view),
-        uncertain=is_uncertain,
+        nothing_text=nothing_text,
+        due_text=due_text,
         busy_accounts=busy,
         last_check=max((run.started_at for run in runs), default=None),
         providers=_provider_names(request),
@@ -208,6 +212,7 @@ async def health_page(request: Request) -> Response:
         accounts=accounts,
         runs={account.id: _last_run(request, account.id) for account in accounts},
         providers=_provider_names(request),
+        problems={account.id: problem_text(account) for account in accounts},
     )
 
 
@@ -217,13 +222,18 @@ async def health_page(request: Request) -> Response:
 def _back_to(target: str, notice: str) -> Response:
     """To a page of this site, which then says what happened."""
     url = urlsplit(local_path(target))
-    query = [(k, v) for k, v in parse_qsl(url.query) if k not in ("notice", "poll", "lang")]
+    query = [(k, v) for k, v in parse_qsl(url.query) if k not in PASSING]
     return RedirectResponse(f"{url.path}?{urlencode([*query, ('notice', notice)])}", 303)
+
+
+def _tidy(text: str) -> str:
+    """Written the same way whatever the device, and without spaces nobody sees."""
+    return re.sub(" +", " ", unicodedata.normalize("NFC", text.strip()))
 
 
 def _name(text: str) -> str | None:
     """A name as stored, or ``None`` if it is empty, too long or has invisible characters."""
-    name = unicodedata.normalize("NFC", text.strip())
+    name = _tidy(text)
     return name if 0 < len(name) <= _LONGEST_NAME and name.isprintable() else None
 
 
@@ -300,8 +310,7 @@ async def delete_account(
 ) -> Response:
     """Delete an account with everything that belongs to it."""
     account = find_account(request, account_id)
-    typed, expected = (unicodedata.normalize("NFC", x).strip() for x in (label, account.label))
-    if typed != expected:
+    if _tidy(label) != _tidy(account.label):
         return _delete_page(request, account_id, wrong=True)
     if is_busy(request, account.id):
         return _back_to("/accounts", "account_busy")

@@ -33,8 +33,10 @@ _AHEAD = timedelta(days=1)
 # Failures that may pass by themselves. No category means our own vault failed.
 _TEMPORARY = frozenset({None, ErrorCategory.PROVIDER_UNAVAILABLE, ErrorCategory.FORMAT_CHANGED})
 # The provider told us to keep away.
-_REFUSALS = frozenset({ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED})
+REFUSALS = frozenset({ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED})
 _STAND_OFF = timedelta(hours=6)
+# After these a check waits for the owner, who has just come if there was a sign-in.
+_WAITED = frozenset({ErrorCategory.INVALID_CREDENTIALS, ErrorCategory.ACTION_REQUIRED})
 # After an error of our own, so that a fault such as a full disk is not met every look.
 _HOLD = timedelta(minutes=5)
 # Longer than any check can take, so a finish time beyond it comes from a wrong clock.
@@ -107,16 +109,16 @@ def _refresh_due(now: datetime, interval: timedelta, moments: Sequence[datetime 
     return not past or now - max(past) >= interval
 
 
-def _standing_off(
+def _hold_end(
     runs: Sequence[CheckRun], now: datetime, answer: tuple[datetime, KeepAlive] | None
-) -> bool:
-    """Whether the provider refused us too recently for any automatic contact."""
-    if any(run.category in _REFUSALS and now < _over(run) + _STAND_OFF for run in runs):
-        return True
-    if answer is None:
-        return False
-    answered, result = answer
-    return result in _REFUSALS and now < answered + _STAND_OFF
+) -> datetime | None:
+    """Until when to stay away from a provider that refused us, or ``None`` if not now."""
+    refused = [_over(run) for run in runs if run.category in REFUSALS]
+    if answer is not None and answer[1] in REFUSALS:
+        refused.append(answer[0])
+    if not refused or now >= max(refused) + _STAND_OFF:
+        return None
+    return max(refused) + _STAND_OFF
 
 
 def _unrenewed(session_saved: datetime, answer: tuple[datetime, KeepAlive] | None) -> bool:
@@ -152,7 +154,7 @@ def next_action(
         return None
     runs = _believable(runs, now)
     last_answer = _trusted(last_answer, now)
-    if _standing_off(runs, now, last_answer):
+    if _hold_end(runs, now, last_answer) is not None:
         return None
     if _check_due(account.id, runs, now, window):
         return "check"
@@ -168,6 +170,37 @@ def can_check_now(runs: Sequence[CheckRun], now: datetime) -> bool:
     """Whether the last attempt started long enough ago for the owner to ask for another."""
     last = max(map(_started, _believable(runs, now)), default=None)
     return last is None or now - last >= _COOLDOWN
+
+
+def _was_waited_for(runs: Sequence[CheckRun], now: datetime) -> bool:
+    """Whether the last run that ended is the reason why a sign-in was needed."""
+    finished = [run for run in _believable(runs, now) if run.finished_at is not None]
+    last = max(finished, key=_started, default=None)
+    return last is not None and last.category in _WAITED
+
+
+def _next_check(
+    account_id: str,
+    runs: Sequence[CheckRun],
+    now: datetime,
+    answer: tuple[datetime, KeepAlive] | None,
+    window: tuple[time, time],
+) -> datetime | None:
+    """When a check is due next if nothing else happens until then.
+
+    The rules can only change their answer at a few moments, so asking them at each is enough.
+    """
+    today = now.astimezone(_LOCAL).date()
+    moments = [now, *(slot_for(account_id, today + timedelta(days=n), *window) for n in range(3))]
+    moments += [_started(run) + _COOLDOWN for run in runs]
+    moments += [_over(run) + wait for run in runs for wait in _RETRIES]
+    if end := _hold_end(runs, now, answer):
+        moments.append(end)
+    for moment in sorted(moment for moment in moments if moment >= now):
+        held = _hold_end(runs, moment, answer) is not None
+        if not held and _check_due(account_id, runs, moment, window):
+            return moment
+    return None
 
 
 class Scheduler:
@@ -212,8 +245,9 @@ class Scheduler:
     def check_now(self, account_id: str, *, after_sign_in: bool = False) -> bool:
         """Start a check in the background if one may start now, and say whether it did.
 
-        ``after_sign_in`` lifts the cooldown: the owner has just signed in, and until the next
-        day nothing else would check an account whose last attempt ended in a refused sign-in.
+        ``after_sign_in`` is for a check nobody asked for. It respects a refusal by the
+        provider, and lifts the cooldown only if the last run ended because the owner had to
+        sign in, as nothing else would check the account until the next day.
         """
         if self._stopping or len(self._tasks) >= _AT_ONCE or self._busy(account_id):
             return False
@@ -222,13 +256,32 @@ class Scheduler:
             now = self._clock()
             if account is None or account.state in PAUSED:
                 return False
-            if not after_sign_in and not can_check_now(self._runs(account_id, now), now):
+            runs = self._runs(account_id, now)
+            if after_sign_in and self.held_until(account_id) is not None:
+                return False
+            waited_for = after_sign_in and _was_waited_for(runs, now)
+            if not waited_for and not can_check_now(runs, now):
                 return False
         except Exception as error:
             _log.error("could not start a check", exc_info=error)
             return False
         self._start(account, "check")
         return True
+
+    def held_until(self, account_id: str) -> datetime | None:
+        """When the provider may be contacted again without being asked to, if it refused us."""
+        now = self._clock()
+        answer = _trusted(self._answers.get(account_id), now)
+        return _hold_end(self._runs(account_id, now), now, answer)
+
+    def next_check(self, account_id: str) -> datetime | None:
+        """When the next check is expected, which is now if it is due, or ``None`` if paused."""
+        account = next((a for a in self._repo.list_accounts() if a.id == account_id), None)
+        if account is None or account.state in PAUSED:
+            return None
+        now = self._clock()
+        answer = _trusted(self._answers.get(account_id), now)
+        return _next_check(account_id, self._runs(account_id, now), now, answer, self._window)
 
     def _busy(self, account_id: str) -> bool:
         # The lock also covers what others do with the account, such as a sign-in.

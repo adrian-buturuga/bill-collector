@@ -20,7 +20,7 @@ _YEAR = 365 * 24 * 60 * 60
 # HTMX leaves an element alone unless told otherwise, so an error replaces the whole content.
 _WHOLE_CONTENT = {"HX-Retarget": "main", "HX-Reselect": "main", "HX-Reswap": "outerHTML"}
 # About this one request, so not part of a link to the same page.
-_PASSING = frozenset({"lang", "notice", "poll"})
+PASSING = frozenset({"about", "lang", "notice", "poll"})
 _LONGEST_TEXT = 120
 
 _ERRORS = {
@@ -41,14 +41,15 @@ def is_htmx(request: Request) -> bool:
 
 def page_address(request: Request, **changes: object) -> str:
     """The path and query of a page without what only concerned this request."""
-    kept = [(k, v) for k, v in request.query_params.multi_items() if k not in _PASSING]
+    kept = [(k, v) for k, v in request.query_params.multi_items() if k not in PASSING]
     query = urlencode([*kept, *changes.items()])
     return request.url.path + (f"?{query}" if query else "")
 
 
 def clean(text: str) -> str:
     """Provider text for display: no invisible or direction characters, and not endless."""
-    visible = "".join(c for c in text if c.isprintable())
+    spaced = "".join(" " if c.isspace() else c for c in text)
+    visible = " ".join("".join(c for c in spaced if c.isprintable()).split())
     return visible if len(visible) <= _LONGEST_TEXT else visible[: _LONGEST_TEXT - 1] + "…"
 
 

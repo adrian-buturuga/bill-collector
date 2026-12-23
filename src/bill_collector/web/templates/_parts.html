@@ -6,7 +6,7 @@
 
 {% macro notice_line() %}
 {% if notice %}
-<p class="notice" id="notice" role="status">{{ t(notice) }}</p>
+<p class="notice" id="notice" role="status">{{ notice }}</p>
 {% endif %}
 {% endmacro %}
 
@@ -21,6 +21,9 @@
 {# Amounts of several currencies stay apart. #}
 {% macro money(amounts, nothing) %}
 {% for currency, minor in amounts|dictsort %}
+{% if not loop.first %}
+<span class="between">·</span>
+{% endif %}
 <span class="amount">{{ t.amount(minor, currency) }}</span>
 {% else %}
 <span class="none">{{ nothing }}</span>
