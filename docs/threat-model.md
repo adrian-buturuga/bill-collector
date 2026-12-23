@@ -45,8 +45,23 @@ updated at every milestone. This version is for milestone M1, which knows only i
 - The page listens on `127.0.0.1` unless the owner changes it.
 - Setup needs a token of 192 random bits. Wrong passwords are throttled.
 - A connection has 20 seconds to finish a request, and there are at most 200.
-- **What remains:** without HTTPS they can read the password. They can hold all 200 connections, or
-  keep sign-in locked for browsers that never signed in before.
+- **Filling the disk through the log:** messages that a stranger can cause are limited to 10 an hour
+  for each kind. In Docker the log has at most 30 MB, and the memory is limited too.
+- **What remains without HTTPS:** they can read the password, and they can take the session cookie
+  and use it until the session ends. Whoever sits between browser and server can also change the
+  pages on their way. Nothing in the program can prevent that; use HTTPS.
+- **What remains in any case:** they can hold all 200 connections, or keep sign-in locked for
+  browsers that never signed in before.
+
+### Another user or container on the same computer
+
+*Wants* the same, and can reach `127.0.0.1` although nothing is open to the network.
+
+- To the page they are strangers: they need the password, and all limits above count for them.
+- Data folder and key file are for the owner only on Linux. On Windows this depends on the folder.
+- Other containers see neither the volume nor the key file, unless somebody mounts them.
+- **What remains:** root, an administrator, and everybody who may use Docker can read everything.
+  Users of the same computer can stop the owner from signing in for a while, as on the network.
 
 ### A malicious website open in the owner's browser
 
@@ -74,6 +89,19 @@ updated at every milestone. This version is for milestone M1, which knows only i
 - The secrets are useless without the key, and the key is never in a backup.
 - **What remains:** bills and addresses are readable. The password hash can be attacked offline.
   Key and backup in the same place protect nothing.
+
+### Restoring a backup that is old, or that somebody changed
+
+*Wants* to get back in, or to get code or false data into the program.
+
+- **An old backup** brings back its password, also one that was changed because somebody knew it. It
+  can bring back sessions that were ended. [After a restore](backup.md#after-a-restore), change the
+  password. The program does not do this by itself yet.
+- **A changed backup** cannot hold secrets that the key does not open, and a saved secret cannot be
+  moved to another account. All text in it is escaped like that of a provider.
+- **What remains:** nothing shows that a backup was changed. It can hold a password that the
+  attacker knows, and false bills. The file is also read by SQLite, so a flaw there could be used. Keep
+  backups where nobody else can write, and restore only your own.
 
 ### A malicious pull request
 

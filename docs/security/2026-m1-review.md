@@ -8,9 +8,10 @@ December 2026. State: branch for M1, with the fix named below.
 
 ## Result
 
-No critical or high finding in the application. One medium finding, which is fixed. Low findings and
-notes are open and listed below. The base image has 23 high or critical vulnerabilities without a
-fix, accepted until a date; see [the image](#vulnerabilities-in-the-image).
+No critical or high finding in the application. Two medium findings and one low one, which are
+fixed. Low findings and notes are open and listed below. The base image has 23 high or critical
+vulnerabilities without a fix, accepted until a date; see [the
+image](#vulnerabilities-in-the-image).
 
 ## Scope and method
 
@@ -30,12 +31,22 @@ configuration that apply. It was not a complete ASVS assessment.
 ### Scans of the running application
 
 `nox -s dast` starts the image twice, with the restrictions of `compose.yaml`, on networks without a
-way out. It fails on a finding of high risk, on an error of the application, and when the records do
-not show answers from behind the sign-in.
+way out. It fails on a finding of high risk, on one of medium risk without a dated exception, on an
+error of the application, and when the records do not show answers from behind the sign-in.
 
-- **ZAP:** 51 rules sent about 35700 requests. No finding of high, medium or low risk, and 5 kinds of
-  remark that need no action, such as "this is a sign-in form".
-- **Schemathesis:** about 1150 invented requests to all 19 private operations. No error of the application.
+A scanner seldom sends what the application accepts. So before each scan every main change is made
+once with valid input, and its effect is looked at: add and delete a household and an account, move
+an address, mark a bill as paid, sign in with a password and with a code, change the password.
+
+- **ZAP:** 44 rules sent about 35500 requests; 7 more had nothing to try. No finding of high, medium
+  or low risk, and 5 kinds of remark that need no action, such as "this is a sign-in form".
+- **Schemathesis:** about 1100 invented requests. All 19 private operations answered them, signed
+  in. No error of the application. By itself it added and deleted households, deleted an account,
+  moved an address and marked a bill. For the others it got only refusals, or an answer that shows
+  no effect: add an account, start a check, the four steps of a sign-in at a provider, and change
+  the password. All of these were made with valid input before the scan, except two: "check now",
+  which is refused for 15 minutes after a check, and "try anyway" after a refusal by the provider.
+  The automated tests cover these two.
 
 The scan itself was tested with planted faults:
 
@@ -44,20 +55,24 @@ The scan itself was tested with planted faults:
 | A session cookie that is not valid | both scans fail: nothing got through, signed in |
 | Text of a request put into a page without escaping | ZAP fails: cross-site scripting, high |
 | An error of the application for one address | Schemathesis fails |
+| A page that says "deleted" and deletes nothing | fails before the scan |
+| No content security policy | ZAP fails: two findings of medium risk |
+| An image finding without its exception | the nightly scan fails, that of a pull request lists it |
 
-One alert of ZAP is switched off: rule 40018 (SQL injection) for the parameter `next` of the sign-in
-page. It is a false alarm. ZAP compares answers, and the throttle changes them after five attempts.
-By hand, a true and a false condition gave the same answer, and no query gets this value. The rules
-of ZAP that measure time still try it. The rule that needs a browser (40026, DOM XSS) is off as well,
-because it did not finish in reasonable time.
+One alert of ZAP is switched off: rule 40018 (SQL injection) on the sign-in page. It came up in some
+runs, for `next` or for `password`, and is a false alarm. ZAP compares answers, and the throttle
+changes them after five attempts. By hand, a true and a false condition gave the same answer: in
+`password` before and during the lock, in `next` during it. No query gets anything from this form.
+The rules of ZAP that measure time still try it. The rule that needs a browser (40026, DOM XSS) is
+off as well, because it did not finish in reasonable time.
 
 ## Findings
 
 ### M1-1 Unfinished requests used up all memory (medium, fixed)
 
 Anybody who could reach the port could open connections and never finish a request. The server
-waited for ever, and each connection kept its memory. No sign-in was needed. By default only programs
-on the same computer reach the port, hence medium.
+waited for ever, and each connection kept its memory. No sign-in was needed. By default only
+programs on the same computer reach the port, hence medium.
 
 - **Evidence:** with a limit of 512 MB, 12000 connections with half a form ended the container
   (`OOMKilled=true`). 1000 idle connections were still open when the test ended.
@@ -70,14 +85,40 @@ on the same computer reach the port, hence medium.
 - **What remains:** while somebody holds all 200 connections, others get none. This ends with the
   attack.
 
+### M1-2 Strangers could fill the disk through the log (medium, fixed)
+
+The web server wrote a warning for every malformed request, and two for every ordinary request with
+the headers `Connection: upgrade` and `Upgrade: x`. This happened before any check of ours, also for
+a WebSocket request of a foreign site. No sign-in was needed, and the limit on connections did not
+help. A malicious page open in the owner's browser could probably cause it through `localhost` as
+well; this was not tried with a browser. The first version of this review rated it as low and named
+only malformed requests. That was wrong.
+
+- **Evidence:** one client wrote 169064 lines (19.3 MB) in 40 seconds, which is tens of gigabytes a
+  day. Without Docker, nothing limits a log that is kept.
+- **To reproduce:** send `GET /healthz` with these two headers again and again on one connection to
+  your own instance, and count the lines of the log.
+- **Fix:** `logs.py` writes at most 10 messages an hour from the same place in a library. The last
+  one says that more are left out, and the first one after that hour says how many. The same holds
+  for "request failed". `compose.yaml` keeps at most three log files of 10 MB.
+- **Afterwards:** 230000 upgrade requests, 170000 WebSocket requests and 101000 malformed ones in
+  two minutes gave 30 lines. Of 24 other kinds of request without a session, none wrote a line each
+  time, apart from a malformed body, which has the same limit. Wrong passwords write a line only
+  when they are checked, which the throttle limits.
+- **Regression tests:** `tests/test_logs.py`, `tests/web/test_connections.py` and
+  `tests/test_compose.py`, seen failing before the fix.
+
+### M1-3 No limit on memory in Docker (low, fixed)
+
+`compose.yaml` now allows 512 MB. With 150 unfinished uploads, 236 sign-ins and constant page loads
+in 18 seconds, the application needed at most about 220 MiB.
+
 ### Open, low
 
 | No. | Finding | Why it is low, and what would help |
 | --- | --- | --- |
-| M1-2 | Requests that are not HTTP write a log line each, without a limit. `compose.yaml` sets no log rotation, so the disk could fill up. | Needs access to the port. Log rotation in `compose.yaml` would help. |
-| M1-3 | `compose.yaml` sets no memory limit. | M1-1 is fixed; a limit would contain the next one. |
 | M1-4 | Cookies are not separated by port. Another program on the same host name gets the session cookie. | A property of browsers. Needs a hostile program on the same computer, opened by the owner. A host name of its own helps. |
-| M1-5 | Backups contain the hashes of sessions. Restoring one could make a session valid again that was ended, if it is younger than 7 days. Found by reading, not tried. | Needs the stolen cookie as well. Ending all sessions at a restore would help. |
+| M1-5 | Restoring an older backup brings back the old password; the new one is refused. A session that was ended works again if it is younger than 7 days and was used within the last 12 hours. Both were tried. | Needs the old password or a stolen cookie, and a restore by the owner. [What to do after a restore](../backup.md#after-a-restore) is documented. Ending all sessions at a restore is planned for a later milestone. |
 | M1-6 | JSON of a provider may contain `NaN` and `Infinity`. | No connector uses it yet. To be decided with the first real connector in M2. |
 
 ### Notes
@@ -85,6 +126,7 @@ on the same computer reach the port, hence medium.
 - The database holds each session's CSRF token as plain text. It is useless without the cookie.
 - An answer that arrives byte by byte is ended only by the limit for the whole check: 5 minutes, or
   60 seconds for a step of a sign-in.
+- Restoring from a backup that somebody changed was only thought through, see the threat model.
 - The signed-in administrator can create any number of households.
 - `next=/..//other.example` is accepted, but stays on our own site in all three browsers.
 - Uvicorn answers malformed HTTP itself, without our security headers. The text is fixed. Accepted.
@@ -104,7 +146,8 @@ on the same computer reach the port, hence medium.
   HTTPS also `Secure` with the prefix `__Host-`.
 - **Access.** All 19 private operations refuse a request without a session.
 - **CSRF.** Missing, empty and foreign tokens gave 403, and so did every foreign `Origin` that was
-  tried. Other content types gave 415. A real foreign page in a browser could not read, embed or change anything.
+  tried. Other content types gave 415. A real foreign page in a browser could not read, embed or
+  change anything.
 - **DNS rebinding.** Foreign, missing, doubled and numeric `Host` values gave 400.
 - **Stored script.** A hostile provider put script into every text field: location, bill number,
   status, and the places a code can be sent to. Household names and labels too. Nothing ran.
@@ -117,8 +160,8 @@ on the same computer reach the port, hence medium.
 - **Vault.** A secret moved to another account, one changed bit, and a wrong key were refused.
 - **Malformed HTTP.** Broken and contradictory requests, direct and through Caddy, gave 400 or 403.
   No smuggling was seen.
-- **Container.** User 10001, no capabilities, read-only except `/data` and `/tmp`, nothing executable
-  in `/tmp`. `su`, `mount`, `chroot`, raw sockets and user namespaces were refused.
+- **Container.** User 10001, no capabilities, read-only except `/data` and `/tmp`, nothing
+  executable in `/tmp`. `su`, `mount`, `chroot`, raw sockets and user namespaces were refused.
 - **Browsers.** Setup, sign-in with a code, all pages and sign-out worked in all three, without a
   violation of the content security policy.
 
@@ -133,8 +176,8 @@ as soon as Debian has a fix; the scan then blocks again.
 
 | Part | IDs | Reachable in our container? |
 | --- | --- | --- |
-| Perl (2 critical, 3 high) | CVE-2026-151128, -151129, -148636, -82560, CVE-2026-9538 | No. Perl is there, but the application starts no other program. |
-| SQLite full-text search | CVE-2026-119373, -119374, -154739, -154740 | Loaded, not used. There is no such table, and no SQL comes from outside. A changed database file could; whoever can change it already has the data. |
+| Perl (2 critical, 3 high) | CVE-2026-151128, -151129 (`Module::Load`), -148636 (`CPAN::Meta::YAML`), -82560 (`Pod::Text`), CVE-2026-9538 (`Archive::Tar`) | No. None of these modules is in the image: `perl -M...` fails for each. Grype goes by the package `perl-base`, which comes from the same source. The application starts no other program either. |
+| SQLite full-text search | CVE-2026-119373, -119374, -154739, -154740 | Loaded, not used. There is no such table, and no SQL comes from outside. A changed database file could reach it, for example a backup that somebody else could write to. |
 | SQLite session extension | CVE-2026-119379 | Loaded, not used. |
 | SQLite shell | CVE-2026-119586 | No. The program is not in the image. |
 | OpenSSL | CVE-2026-120664 | Loaded and used for provider connections, but only a callback that accepts errors is affected. There is none. |
@@ -157,9 +200,10 @@ application, and fixes were not looked at. Nothing was switched.
 | `python:3.13-alpine` | 4 | 0 |
 | Distroless Python on Debian 13 | 32 | 1 |
 
-Removing the packages keeps the base and drops both critical ones. The application's modules still
-loaded, but it was not tested further. Alpine has the fewest, but uses another C library, for which
-every compiled package must exist and be tested again.
+Removing the packages keeps the base and drops both critical ones from the count. The risk would
+hardly change, as the affected Perl modules are not in the image now. The application's modules
+still loaded, but it was not tested further. Alpine has the fewest, but uses another C library, for
+which every compiled package must exist and be tested again.
 
 ## Not tested
 
