@@ -22,7 +22,7 @@ ROOT = Path(__file__).parents[2]
 PACKAGED = Path(storage.__file__).parent / "migrations" / "versions"
 DEPENDENTS = ("secret", "location", "bill", "check_run")
 
-HEAD = "0002"
+HEAD = "0003"
 REVISION = f"""
 import sqlalchemy as sa
 from alembic import op
@@ -182,6 +182,17 @@ def test_amounts_of_the_first_version_are_as_old_as_their_report(tmp_path: Path)
     assert (first.remaining_given_at, first.manual_paid_at, first.last_seen) == (then, then, then)
     assert (second.remaining_given_at, second.explicitly_paid) == (None, True)
     assert query(data_dir, "SELECT version_num FROM alembic_version") == [(HEAD,)]
+
+
+def test_accounts_of_the_second_version_have_no_known_sign_in(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    database_at(data_dir, "0002", *FIRST_VERSION[:2])
+
+    engine = storage.open_database(data_dir)
+    [account] = storage.Repo(engine).list_accounts()
+    engine.dispose()
+
+    assert (account.id, account.state, account.last_sign_in_at) == ("a", "ok", None)
 
 
 def test_an_upgrade_that_fails_halfway_changes_nothing(tmp_path: Path) -> None:

@@ -1,8 +1,11 @@
 """Signing in at a provider, step by step, with the owner answering its questions.
 
 A repeated sign-in can lock the owner out and each one may cost a text message, so the provider
-is only contacted when the owner sends a form, and each form counts once. Nothing is stored
+is only contacted when the owner sends a form, and each form counts once. No secret is stored
 before a sign-in has succeeded. What is needed to finish one is kept in memory only.
+
+The time of each attempt is on record before it is made. If it sends the stored password, the
+account waits for its owner from then on, until the result is known and leaves no doubt.
 """
 
 import asyncio
@@ -31,7 +34,7 @@ from bill_collector.connectors.base import (
     Session,
     SessionExpired,
 )
-from bill_collector.runner import Runner
+from bill_collector.runner import PAUSED, Runner
 from bill_collector.scheduler import REFUSALS, Scheduler
 from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault, VaultError
@@ -77,6 +80,8 @@ DETAILS = {
 _REPEATABLE = frozenset(
     {None, ErrorCategory.INVALID_CREDENTIALS, ErrorCategory.PROVIDER_UNAVAILABLE}
 )
+# After these it is clear that the password may be used again, or was dealt with otherwise.
+_CLEAR = REFUSALS | {ErrorCategory.INVALID_CREDENTIALS, ErrorCategory.PROVIDER_UNAVAILABLE}
 
 
 @dataclass(slots=True)
@@ -258,8 +263,8 @@ class SignIns:
     ) -> bool:
         """Sign in once, after :meth:`may_start`, and say whether that finished the sign-in.
 
-        ``stored`` are the credentials on record. If the provider rejects those, the account
-        is paused, because a check would send them again.
+        ``stored`` are the credentials on record. If the provider rejects those, or it stays
+        unclear what became of them, the account is paused, because a check would send them again.
         """
         # Before anything is awaited, so that the same form cannot come through twice.
         self._attempts[account_id] = self._attempts.get(account_id, 0) + 1
@@ -271,7 +276,7 @@ class SignIns:
         async def log_in(connector: Connector, ctx: Context) -> Session | Challenge:
             return await connector.login(ctx, dict(credentials))
 
-        result = await self._contact(account_id, log_in, credentials, credentials == stored)
+        result = await self._contact(account_id, log_in, credentials, stored)
         if isinstance(result, Challenge):
             self._hold(Pending(account_id, owner, credentials, result, self._clock()))
         elif isinstance(result, _Failure):
@@ -291,7 +296,7 @@ class SignIns:
             return await connector.answer(ctx, pending.challenge, reply)
 
         try:
-            result = await self._contact(pending.account_id, send, pending.credentials, False)
+            result = await self._contact(pending.account_id, send, pending.credentials, None)
         except NotFoundError:
             self.forget_account(pending.account_id)
             raise
@@ -337,9 +342,12 @@ class SignIns:
         self._write(pending.owner, pending.account_id, *texts)
 
     async def _contact(
-        self, account_id: str, act: _Contact, credentials: Credentials, are_stored: bool
+        self, account_id: str, act: _Contact, credentials: Credentials, stored: Credentials | None
     ) -> _Result:
-        """One step at the provider, with the account locked for no longer than the limit."""
+        """One step at the provider, with the account locked for no longer than the limit.
+
+        ``stored`` are the credentials on record, if the step sends the password.
+        """
         # What was decided counts even if closing the client then fails or takes too long.
         decided: list[_Result] = []
         started = self._clock()
@@ -349,9 +357,16 @@ class SignIns:
                 self._runner.operation(account_id) as (connector, ctx),
             ):
                 ctx = replace(ctx, save_session=_do_not_save)
-                decided.append(await self._step(account_id, act(connector, ctx), credentials))
-                if isinstance(decided[0], _Failure):
-                    self._record(account_id, decided[0].category, are_stored, started)
+                state = self._begin(account_id, connector, credentials, stored)
+                try:
+                    decided.append(await self._step(account_id, act(connector, ctx), credentials))
+                except (TimeoutError, asyncio.CancelledError):
+                    # No answer in time, or a shutdown: that may be tried again.
+                    self._give_back(account_id, state)
+                    raise
+                if isinstance(decided[0], _Failure) and decided[0].category in REFUSALS:
+                    self._note_refusal(account_id, decided[0].category, started)
+                self._settle(account_id, connector, decided[0], state, credentials == stored)
         except NotFoundError:
             raise
         except TimeoutError:
@@ -364,16 +379,64 @@ class SignIns:
             raise NotFoundError("no such account")
         return decided[0]
 
-    def _record(
-        self, account_id: str, category: ErrorCategory | None, are_stored: bool, started: datetime
+    def _begin(
+        self,
+        account_id: str,
+        connector: Connector,
+        credentials: Credentials,
+        stored: Credentials | None,
+    ) -> AccountState | None:
+        """Record the attempt before anything is sent. The account must be locked.
+
+        If a password on record is about to be sent, the account is paused, and the result is
+        the state to give back to it. Otherwise that is ``None``.
+        """
+        state = next((a.state for a in self._repo.list_accounts() if a.id == account_id), None)
+        secret = [item.name for item in connector.manifest.fields if item.secret]
+        again = stored is not None and (
+            credentials == stored
+            # The name may be another one; it is the password that must not be sent twice.
+            or any(name in stored and stored[name] == credentials.get(name) for name in secret)
+        )
+        if not again or state in PAUSED:
+            self._repo.begin_sign_in(account_id, self._clock())
+            return None
+        self._repo.begin_sign_in(account_id, self._clock(), state=AccountState.ACTION_REQUIRED)
+        return state
+
+    def _give_back(self, account_id: str, state: AccountState | None) -> None:
+        if state is not None:
+            self._repo.set_state(account_id, state)
+
+    def _settle(
+        self,
+        account_id: str,
+        connector: Connector,
+        result: _Result,
+        state: AccountState | None,
+        are_stored: bool,
     ) -> None:
-        """Keep what a failure means for the checks. The account must be locked."""
-        if category in REFUSALS:
-            # As a check, because that is what the scheduler goes by, also after a restart.
-            run = self._repo.start_run(account_id, started)
-            self._repo.finish_run(run, RunOutcome.FAILED, category, 0, self._clock())
-        elif category is ErrorCategory.INVALID_CREDENTIALS and are_stored:
+        """Set the state after a step that did not raise. The account must be locked.
+
+        Whatever is not clear leaves the account waiting for its owner.
+        """
+        if isinstance(result, _Done):
+            return
+        if isinstance(result, Challenge):
+            # If checks sign in by themselves, they would send the password for nothing.
+            if connector.manifest.interactive_login:
+                self._give_back(account_id, state)
+        elif result.category is ErrorCategory.INVALID_CREDENTIALS and are_stored:
             self._repo.set_state(account_id, AccountState.INVALID_CREDENTIALS)
+        elif result.category in _CLEAR:
+            self._give_back(account_id, state)
+
+    def _note_refusal(
+        self, account_id: str, category: ErrorCategory | None, started: datetime
+    ) -> None:
+        """As a check, because that is what the scheduler goes by, also after a restart."""
+        run = self._repo.start_run(account_id, started)
+        self._repo.finish_run(run, RunOutcome.FAILED, category, 0, self._clock())
 
     async def _step(
         self,

@@ -1096,6 +1096,191 @@ def test_a_refused_sign_in_stops_automatic_requests(
     assert provider.fetched == 1 + (what == "daily")
 
 
+# A password whose fate is unclear
+
+UNCLEAR = [
+    error(ErrorCategory.FORMAT_CHANGED),
+    error(ErrorCategory.ACTION_REQUIRED),
+    SessionExpired(),
+    RuntimeError("no"),
+]
+LATER = error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
+MINUTE = timedelta(minutes=1)
+
+
+def before_the_slot(site: Site, provider: Scripted, **options: Any) -> str:
+    """An account that is fine and checked in a minute, signing in without any question."""
+    provider.manifest = replace(provider.manifest, interactive_login=False)
+    account = add_account(site, saved=True, state=AccountState.OK, **options)
+    record(site, account, at=slot(site, account, -1))
+    site.now = slot(site, account) - MINUTE
+    return account
+
+
+def signed_in_browser(site: Site) -> Browser:
+    browser = site.browser()
+    browser.sign_in()
+    return browser
+
+
+def restart(site: Site, provider: Scripted) -> None:
+    site.app = site.start()
+    site.services.registry._connectors["scripted"] = provider
+
+
+async def expired(ctx: Context, session: Session) -> Session:
+    raise SessionExpired
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize(
+    "ending", [*UNCLEAR, CODE, {"token": object()}], ids=lambda ending: type(ending).__name__
+)
+def test_the_stored_password_is_not_sent_again_after_an_unclear_sign_in(
+    site: Site,
+    provider: Scripted,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: Any,
+    restarted: bool,
+) -> None:
+    account, start = before_the_slot(site, provider), site.now
+    provider.on_login = result(ending)
+    log_in(signed_in_browser(site), account, password="")
+    assert provider.logins == [OLD]
+    assert stored(site, account) == (OLD, {"token": "old"}, AccountState.ACTION_REQUIRED)
+    if restarted:
+        restart(site, provider)
+    # The session is over, so any check would have to send the password.
+    monkeypatch.setattr(provider, "refresh", expired)
+    for after in (1, 16, 60, 24 * 60, 48 * 60):
+        look(site, start + after * MINUTE)
+    assert provider.logins == [OLD] and provider.fetched == 0
+    # The owner can always go on, with the same password too. Looking stopped the scheduler.
+    restart(site, provider)
+    provider.on_login = result({"token": "new"})
+    done = log_in(signed_in_browser(site), account, password="")
+    assert done.headers["location"] == "/?notice=signed_in"
+    site.settle()
+    assert stored(site, account) == (OLD, {"token": "new"}, AccountState.OK)
+
+
+def test_the_account_is_paused_before_the_password_is_sent(site: Site, provider: Scripted) -> None:
+    account = before_the_slot(site, provider)
+    seen: list[tuple[AccountState, datetime | None]] = []
+
+    async def look_around(ctx: Context, given: Any) -> Session:
+        [found] = [item for item in site.repo.list_accounts() if item.id == account]
+        seen.append((found.state, found.last_sign_in_at))
+        return {"token": "new"}
+
+    provider.on_login = look_around
+    log_in(signed_in_browser(site), account, password="")
+    # A kill at this moment leaves exactly this behind.
+    assert seen == [(AccountState.ACTION_REQUIRED, site.now)]
+
+
+def test_nothing_is_sent_if_the_attempt_cannot_be_written_down(
+    site: Site, provider: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*args: object, **options: object) -> None:
+        raise OSError("disk full")
+
+    account = before_the_slot(site, provider)
+    monkeypatch.setattr(site.repo, "begin_sign_in", full)
+    browser = signed_in_browser(site)
+    page = browser.follow(log_in(browser, account, password=""))
+    assert "unexpected" in part(page, "signin") and provider.logins == []
+    assert stored(site, account) == UNTOUCHED
+
+
+def test_the_stored_password_with_another_name_is_the_stored_password(
+    site: Site, provider: Scripted
+) -> None:
+    account = before_the_slot(site, provider)
+    provider.on_login = result(UNCLEAR[0])
+    log_in(signed_in_browser(site), account, password="", field_username="somebody")
+    assert stored(site, account)[2] is AccountState.ACTION_REQUIRED
+
+
+def test_a_new_password_does_not_pause_the_account(site: Site, provider: Scripted) -> None:
+    account = before_the_slot(site, provider)
+    provider.on_login = result(UNCLEAR[0])
+    log_in(signed_in_browser(site), account)
+    assert stored(site, account) == UNTOUCHED
+
+
+def test_rejected_details_stay_rejected_after_an_unclear_sign_in(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.INVALID_CREDENTIALS)
+    provider.on_login = result(UNCLEAR[0])
+    log_in(browser, account, password=SAVED)
+    assert provider.logins == [OLD]
+    assert stored(site, account)[2] is AccountState.INVALID_CREDENTIALS
+
+
+def test_a_question_does_not_pause_an_account_that_only_a_person_signs_in(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = result(CODE)
+    log_in(browser, account, password="")
+    # Its checks never send the password, and the old session may still be good.
+    assert stored(site, account) == UNTOUCHED
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("password", ["", TYPED], ids=["stored", "typed"])
+@pytest.mark.parametrize("ending", [LATER, REJECTED, None], ids=["down", "rejected", "slow"])
+def test_a_guided_attempt_keeps_the_next_check_away_for_fifteen_minutes(
+    site: Site,
+    provider: Scripted,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: Exception | None,
+    password: str,
+    restarted: bool,
+) -> None:
+    async def never(ctx: Context, given: Any) -> Session:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    account, start = before_the_slot(site, provider), site.now
+    monkeypatch.setattr(signin, "TIME_LIMIT", timedelta(milliseconds=50))
+    provider.on_login = never if ending is None else result(ending)
+    log_in(signed_in_browser(site), account, password=password)
+    if ending is REJECTED and not password:
+        assert stored(site, account)[2] is AccountState.INVALID_CREDENTIALS
+        return
+    assert stored(site, account) == UNTOUCHED
+    if restarted:
+        restart(site, provider)
+    site.now = start + MINUTE
+    assert site.services.scheduler.next_check(account) == start + 15 * MINUTE
+    browser = signed_in_browser(site)
+    form = csrf_in(browser.get("/"))
+    page = browser.follow(browser.post(f"/accounts/{account}/check", csrf_token=form))
+    assert "less than 15 minutes ago" in part(page, "notice")
+    for seconds in (60, 5 * 60, 15 * 60 - 1):
+        look(site, start + timedelta(seconds=seconds))
+    assert provider.fetched == 0 and len(provider.logins) == 1
+    look(site, start + 15 * MINUTE)
+    assert provider.fetched == 1
+
+
+def test_an_answer_counts_as_an_attempt_too(site: Site, provider: Scripted) -> None:
+    account, start = before_the_slot(site, provider), site.now
+    provider.manifest = replace(provider.manifest, interactive_login=True)
+    provider.on_login, provider.on_answer = result(CODE), result(LATER)
+    browser = signed_in_browser(site)
+    log_in(browser, account)
+    site.wait(minutes=5)
+    answer(browser, account, "1")
+    look(site, start + 19 * MINUTE)
+    assert provider.fetched == 0
+    look(site, start + 20 * MINUTE)
+    assert provider.fetched == 1
+
+
 @pytest.mark.parametrize("category", REFUSALS)
 @pytest.mark.parametrize("source", ["check", "keep_alive", "sign_in", "sign_in_restarted"])
 def test_a_sign_in_after_a_refusal_must_be_confirmed(

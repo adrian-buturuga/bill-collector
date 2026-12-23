@@ -89,9 +89,22 @@ def _over(run: CheckRun) -> datetime:
     return finished
 
 
+def _just_signed_in(last_sign_in: datetime | None, now: datetime) -> bool:
+    """Whether the owner tried to sign in too recently for anything to follow."""
+    if last_sign_in is None or last_sign_in > now + _AHEAD:
+        return False
+    return now - last_sign_in < _COOLDOWN
+
+
 def _check_due(
-    account_id: str, runs: Sequence[CheckRun], now: datetime, window: tuple[time, time]
+    account_id: str,
+    runs: Sequence[CheckRun],
+    now: datetime,
+    window: tuple[time, time],
+    last_sign_in: datetime | None,
 ) -> bool:
+    if _just_signed_in(last_sign_in, now):
+        return False
     slot = _latest_slot(account_id, now, window)
     attempts = [run for run in runs if run.started_at >= slot]
     if not attempts:
@@ -156,7 +169,7 @@ def next_action(
     last_answer = _trusted(last_answer, now)
     if _hold_end(runs, now, last_answer) is not None:
         return None
-    if _check_due(account.id, runs, now, window):
+    if _check_due(account.id, runs, now, window, account.last_sign_in_at):
         return "check"
     if keep_alive is None or last_session_save is None:
         return None
@@ -166,8 +179,12 @@ def next_action(
     return "keep_alive" if due else None
 
 
-def can_check_now(runs: Sequence[CheckRun], now: datetime) -> bool:
+def can_check_now(
+    runs: Sequence[CheckRun], now: datetime, last_sign_in: datetime | None = None
+) -> bool:
     """Whether the last attempt started long enough ago for the owner to ask for another."""
+    if _just_signed_in(last_sign_in, now):
+        return False
     last = max(map(_started, _believable(runs, now)), default=None)
     return last is None or now - last >= _COOLDOWN
 
@@ -179,15 +196,20 @@ def _was_waited_for(runs: Sequence[CheckRun], now: datetime) -> bool:
     return last is not None and last.category in _WAITED
 
 
-def _cooling_down(runs: Sequence[CheckRun], now: datetime, *, after_sign_in: bool) -> bool:
-    """Whether the last attempt is too recent for another one."""
-    if after_sign_in and _was_waited_for(runs, now):
-        return False
-    return not can_check_now(runs, now)
+def _cooling_down(
+    account: Account, runs: Sequence[CheckRun], now: datetime, *, after_sign_in: bool
+) -> bool:
+    """Whether the last attempt is too recent for another one.
+
+    A check that follows a sign-in uses its session, so that sign-in is no reason to wait.
+    """
+    if after_sign_in:
+        return not _was_waited_for(runs, now) and not can_check_now(runs, now)
+    return not can_check_now(runs, now, account.last_sign_in_at)
 
 
 def _next_check(
-    account_id: str,
+    account: Account,
     runs: Sequence[CheckRun],
     now: datetime,
     answer: tuple[datetime, KeepAlive] | None,
@@ -197,15 +219,18 @@ def _next_check(
 
     The rules can only change their answer at a few moments, so asking them at each is enough.
     """
+    account_id, last_sign_in = account.id, account.last_sign_in_at
     today = now.astimezone(_LOCAL).date()
     moments = [now, *(slot_for(account_id, today + timedelta(days=n), *window) for n in range(3))]
     moments += [_started(run) + _COOLDOWN for run in runs]
     moments += [_over(run) + wait for run in runs for wait in _RETRIES]
+    if last_sign_in is not None:
+        moments.append(last_sign_in + _COOLDOWN)
     if end := _hold_end(runs, now, answer):
         moments.append(end)
     for moment in sorted(moment for moment in moments if moment >= now):
         held = _hold_end(runs, moment, answer) is not None
-        if not held and _check_due(account_id, runs, moment, window):
+        if not held and _check_due(account_id, runs, moment, window, last_sign_in):
             return moment
     return None
 
@@ -259,14 +284,14 @@ class Scheduler:
         if self._stopping or len(self._tasks) >= _AT_ONCE or self._busy(account_id):
             return False
         try:
-            account = next((a for a in self._repo.list_accounts() if a.id == account_id), None)
+            account = self._account(account_id)
             now = self._clock()
             if account is None or account.state in PAUSED:
                 return False
             runs = self._runs(account_id, now)
             if after_sign_in and self.held_until(account_id) is not None:
                 return False
-            if _cooling_down(runs, now, after_sign_in=after_sign_in):
+            if _cooling_down(account, runs, now, after_sign_in=after_sign_in):
                 return False
         except Exception as error:
             _log.error("could not start a check", exc_info=error)
@@ -282,17 +307,22 @@ class Scheduler:
 
     def is_cooling_down(self, account_id: str) -> bool:
         """Whether the last check is too recent for one after a sign-in."""
-        now = self._clock()
-        return _cooling_down(self._runs(account_id, now), now, after_sign_in=True)
+        account, now = self._account(account_id), self._clock()
+        if account is None:
+            return False
+        return _cooling_down(account, self._runs(account_id, now), now, after_sign_in=True)
 
     def next_check(self, account_id: str) -> datetime | None:
         """When the next check is expected, which is now if it is due, or ``None`` if paused."""
-        account = next((a for a in self._repo.list_accounts() if a.id == account_id), None)
+        account = self._account(account_id)
         if account is None or account.state in PAUSED:
             return None
         now = self._clock()
         answer = _trusted(self._answers.get(account_id), now)
-        return _next_check(account_id, self._runs(account_id, now), now, answer, self._window)
+        return _next_check(account, self._runs(account_id, now), now, answer, self._window)
+
+    def _account(self, account_id: str) -> Account | None:
+        return next((a for a in self._repo.list_accounts() if a.id == account_id), None)
 
     def _busy(self, account_id: str) -> bool:
         # The lock also covers what others do with the account, such as a sign-in.

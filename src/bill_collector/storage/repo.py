@@ -111,7 +111,10 @@ class Household:
 
 @dataclass(frozen=True, slots=True)
 class Account:
-    """One login at one provider."""
+    """One login at one provider.
+
+    ``last_sign_in_at`` is when the owner last took a step to sign in there, whatever came of it.
+    """
 
     id: str
     short_id: str
@@ -120,6 +123,7 @@ class Account:
     label: str
     settings: dict[str, str] = field(repr=False)
     state: AccountState
+    last_sign_in_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -573,6 +577,19 @@ class Repo:
     def set_state(self, account_id: str, state: AccountState) -> None:
         """Change the state of an account."""
         statement = update(account).where(account.c.id == account_id).values(state=state)
+        with self._writer.begin() as connection:
+            _change_one(connection, statement, "account")
+
+    def begin_sign_in(
+        self, account_id: str, now: datetime, *, state: AccountState | None = None
+    ) -> None:
+        """Record that a guided sign-in contacts the provider, and set the state, if one is given.
+
+        To be called before anything is sent, so that this holds even if the result gets lost.
+        """
+        require_aware(now)
+        changed = {"last_sign_in_at": now} | ({} if state is None else {"state": state})
+        statement = update(account).where(account.c.id == account_id).values(changed)
         with self._writer.begin() as connection:
             _change_one(connection, statement, "account")
 

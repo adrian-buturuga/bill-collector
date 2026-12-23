@@ -95,6 +95,8 @@ account = Table(
     Column("label", String, nullable=False),
     Column("settings", JSON, nullable=False),
     Column("state", String, nullable=False),
+    # The last guided sign-in, or answer in one, whatever came of it.
+    Column("last_sign_in_at", UTCDateTime),
 )
 
 secret = Table(

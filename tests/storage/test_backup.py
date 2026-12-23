@@ -79,7 +79,7 @@ def test_content_against_the_rules_gives_no_backup(source: Path, tmp_path: Path)
 
 def test_rows_without_their_parent_give_no_backup(source: Path, tmp_path: Path) -> None:
     with closing(sqlite3.connect(source)) as raw, raw:
-        raw.execute("INSERT INTO account VALUES ('a', 'a', 'nobody', 'x', 'x', '{}', 'ok')")
+        raw.execute("INSERT INTO account VALUES ('a', 'a', 'nobody', 'x', 'x', '{}', 'ok', NULL)")
     with pytest.raises(BackupError, match="damaged"):
         back_up(source, tmp_path / "copy.db")
     assert_nothing_left(source)

@@ -505,6 +505,19 @@ def test_failed_replace_secrets_changes_nothing(repo: Repo, account: Account) ->
     assert repo.get_meta("marker") == b"old-marker"
 
 
+def test_a_sign_in_attempt_is_recorded_with_the_state(repo: Repo, account: Account) -> None:
+    repo.begin_sign_in(account.id, NOW, state=AccountState.ACTION_REQUIRED)
+    [stored] = repo.list_accounts()
+    assert (stored.state, stored.last_sign_in_at) == (AccountState.ACTION_REQUIRED, NOW)
+    repo.begin_sign_in(account.id, LATER)
+    [stored] = repo.list_accounts()
+    assert (stored.state, stored.last_sign_in_at) == (AccountState.ACTION_REQUIRED, LATER)
+    with pytest.raises(NotFoundError):
+        repo.begin_sign_in("nope", NOW)
+    with pytest.raises(ValueError, match="timezone"):
+        repo.begin_sign_in(account.id, NAIVE)
+
+
 def test_a_sign_in_is_saved_with_the_state_or_not_at_all(repo: Repo, account: Account) -> None:
     repo.put_secret(account.id, "session", b"old", NOW)
     repo.set_state(account.id, AccountState.ACTION_REQUIRED)

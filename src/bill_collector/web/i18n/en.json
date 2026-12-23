@@ -169,7 +169,7 @@
   "notice.check_not_now": "The check could not start now. Try again in a few minutes.",
   "notice.check_paused": "This account is paused until you sign in again.",
   "notice.check_started": "The check was started.",
-  "notice.check_too_soon": "The last check began less than 15 minutes ago. Providers may block accounts that are checked too often.",
+  "notice.check_too_soon": "The last check or sign-in began less than 15 minutes ago. Providers may block accounts that are checked too often.",
   "notice.household_added": "The household was added.",
   "notice.household_deleted": "The household was deleted.",
   "notice.household_in_use": "The household is still in use. First delete its accounts, and move its addresses to another household.",

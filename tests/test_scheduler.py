@@ -49,8 +49,8 @@ DAY = timedelta(days=1)
 HOME = Snapshot(locations=(LocationFacts("home", "Home", ()),), complete=True)
 
 
-def account(state: AccountState = AccountState.OK) -> Account:
-    return Account("account", "short", "household", "scripted", "Label", {}, state)
+def account(state: AccountState = AccountState.OK, signed_in: datetime | None = None) -> Account:
+    return Account("account", "short", "household", "scripted", "Label", {}, state, signed_in)
 
 
 def run(
@@ -72,9 +72,10 @@ def decide(
     saved: datetime | None = None,
     kept: datetime | None = None,
     answer: tuple[datetime, Refresh | ErrorCategory] | None = None,
+    signed_in: datetime | None = None,
 ) -> str | None:
     return next_action(
-        account(state),
+        account(state, signed_in),
         runs,
         now,
         window=WINDOW,
@@ -325,6 +326,30 @@ def test_check_now_waits_fifteen_minutes_from_the_last_start() -> None:
     assert not can_check_now(runs, NOW + 14 * MINUTE)
     assert can_check_now(runs, NOW + 15 * MINUTE)
     assert can_check_now([], NOW)
+
+
+@pytest.mark.parametrize("runs", [[], [run(SLOT - DAY)]], ids=["new", "daily"])
+def test_a_guided_sign_in_keeps_checks_away_for_fifteen_minutes(runs: list[CheckRun]) -> None:
+    signed_in = SLOT - MINUTE
+    end = signed_in + 15 * MINUTE
+    assert decide(runs, SLOT, signed_in=signed_in) is None
+    assert decide(runs, end - timedelta(seconds=1), signed_in=signed_in) is None
+    assert decide(runs, end, signed_in=signed_in) == "check"
+    assert not can_check_now(runs, end - timedelta(seconds=1), signed_in)
+    assert can_check_now(runs, end, signed_in)
+
+
+def test_a_guided_sign_in_also_delays_a_retry() -> None:
+    runs = [run(SLOT, RunOutcome.FAILED, ErrorCategory.PROVIDER_UNAVAILABLE)]
+    signed_in = SLOT + 4 * MINUTE
+    assert decide(runs, SLOT + 5 * MINUTE, signed_in=signed_in) is None
+    assert decide(runs, SLOT + 19 * MINUTE, signed_in=signed_in) == "check"
+
+
+def test_a_sign_in_from_a_wrong_clock_does_not_stop_the_checks() -> None:
+    signed_in = SLOT + 400 * DAY
+    assert decide([], SLOT, signed_in=signed_in) == "check"
+    assert can_check_now([], SLOT, signed_in)
 
 
 # A clock that jumps

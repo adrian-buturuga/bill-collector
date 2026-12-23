@@ -355,7 +355,9 @@ async def check_now(
         notice = "check_paused"
     elif is_busy(request, account.id):
         notice = "account_busy"
-    elif not can_check_now(services.repo.list_runs(account.id, _RUNS), services.clock()):
+    elif not can_check_now(
+        services.repo.list_runs(account.id, _RUNS), services.clock(), account.last_sign_in_at
+    ):
         notice = "check_too_soon"
     else:
         notice = "check_not_now"

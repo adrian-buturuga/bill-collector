@@ -169,7 +169,7 @@
   "notice.check_not_now": "Verificarea nu a putut începe acum. Încercați din nou peste câteva minute.",
   "notice.check_paused": "Verificările sunt oprite până când vă conectați din nou.",
   "notice.check_started": "Verificarea a fost pornită.",
-  "notice.check_too_soon": "Ultima verificare a început acum mai puțin de 15 minute. Furnizorii pot bloca conturile verificate prea des.",
+  "notice.check_too_soon": "Ultima verificare sau conectare a început acum mai puțin de 15 minute. Furnizorii pot bloca conturile verificate prea des.",
   "notice.household_added": "Locuința a fost adăugată.",
   "notice.household_deleted": "Locuința a fost ștearsă.",
   "notice.household_in_use": "Locuința este încă folosită. Ștergeți mai întâi conturile ei și mutați adresele la altă locuință.",
