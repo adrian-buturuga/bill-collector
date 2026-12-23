@@ -55,9 +55,9 @@ Without Docker, commands are written `uv run --locked --no-dev bill-collector re
 
 ## Not tested
 
-Nobody has tried these yet: macOS, rootless Docker, Podman, SELinux, arm64, and a real system
-keychain (Windows Credential Manager, a Linux keyring, the macOS Keychain). The keychain code is
-tested with a stand-in.
+Nobody has tried these yet: macOS and its Keychain, a Linux keyring, rootless Docker, Podman and
+SELinux. The image for arm64 was only started in an emulator, not on a real arm64 computer. The
+Windows Credential Manager was tried by hand; the automated tests use a stand-in for it.
 
 ## Report a problem
 

@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 
 
-def _run(*command: str | Path, **options: object) -> str:
+def _run(*command: str | Path) -> str:
     done = subprocess.run(
         [str(part) for part in command],
         cwd=ROOT,

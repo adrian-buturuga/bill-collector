@@ -35,12 +35,13 @@ The images of the scanners are pinned in `tools/scanners/Dockerfile`.
 
 A dependency or image finding that cannot be fixed gets an entry in
 `security-exceptions.yml`, with a reason, an owner and an expiry date at most 180 days ahead.
-Never add one only to make a check green. pip-audit fails on every known vulnerability.
+Never add one only to make a check green. pip-audit fails on every known vulnerability, and on a
+package it could not look up. Give the GHSA number for a Python package.
 
 Grype fails on high and critical findings that have a fix. Those without a fix do not fail the
 check, but each of them **needs such an exception too**. The `scan` session prints them with ID,
 severity, package and version, and CI keeps the full result as the artifact `grype-amd64` or
-`grype-arm64`.
+`grype-arm64`. An exception ends by itself when a fix appears.
 
 ## Fixtures and redaction
 
@@ -73,7 +74,8 @@ copy from proprietary or GPL projects.
 
 Pushing a tag such as `v0.1.0` starts `release.yml`. It refuses unless the repository is public,
 the tag matches the version in `pyproject.toml`, the commit is on `main`, and no issue labelled
-`release-blocker` is open. No release has been made yet.
+`release-blocker` is open. The label must exist. Open blockers are looked for again right before
+publishing. No release has been made yet.
 
 In the repository settings, require the check **CI passed** for `main`, and add required
 reviewers to the environment `release`.

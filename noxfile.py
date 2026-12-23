@@ -66,13 +66,9 @@ def security(session: nox.Session) -> None:
     """Scan the code and the dependencies for known security problems."""
     sources = [name for name in ("src", "tools") if Path(name).is_dir()]
     _module(session, "bandit", "--recursive", "--severity-level", "medium", *sources)
-    # Fails on an exception that is incomplete or has expired.
-    listed = session.run(
-        sys.executable, "tools/check_exceptions.py", "--list", "pip-audit", silent=True
-    )
-    ignored = [f"--ignore-vuln={found}" for found in str(listed or "").split()]
-    # The project itself is installed in editable mode and is not on PyPI.
-    _module(session, "pip_audit", "--skip-editable", *ignored)
+    # Fails on an exception that is incomplete or has expired, also one for the image.
+    session.run(sys.executable, "tools/check_exceptions.py")
+    session.run(sys.executable, "tools/audit.py")
 
 
 @nox.session

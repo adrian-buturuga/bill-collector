@@ -78,7 +78,7 @@ max-complexity = 10
 "tests/**" = ["D1", "S101", "S603"]
 # These start git, gh, docker and uv with commands written in the script; nothing from outside
 # becomes a command.
-"tools/{release_check,scan,smoke}.py" = ["S603"]
+"tools/{audit,release_check,scan,smoke}.py" = ["S603"]
 "src/bill_collector/storage/migrations/**" = ["D1"]
 
 [tool.mypy]

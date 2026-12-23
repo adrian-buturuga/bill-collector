@@ -111,14 +111,24 @@ def test_an_empty_installation(place: Place, exists: bool) -> None:
     assert not list(place.data.glob("before-restore-*"))
 
 
-@pytest.mark.parametrize("backup", ["missing", "empty"])
+@pytest.mark.parametrize("backup", ["missing", "empty", "folder"])
 def test_without_a_backup_nothing_changes(place: Place, backup: str) -> None:
     before = place.fill()
     (place.folder / BACKUP).unlink()
     if backup == "empty":
         (place.folder / BACKUP).touch()
+    elif backup == "folder":
+        (place.folder / BACKUP).mkdir()
+        (place.folder / BACKUP / "file").touch()
     assert "NOT restored. Your data is as it was." in place.restore()
     assert place.files() == before
+
+
+def test_a_backup_name_with_spaces(place: Place) -> None:
+    place.fill()
+    (place.folder / BACKUP).rename(place.folder / "my backup (1).db")
+    assert "\nRestored." in place.restore((BACKUP, "my backup (1).db"))
+    assert (place.data / MAIN).read_bytes() == (place.folder / "my backup (1).db").read_bytes()
 
 
 @pytest.fixture
@@ -199,8 +209,8 @@ def test_a_folder_that_may_not_be_changed(place: Place) -> None:
 
 def test_docker_uses_the_same_command_on_both_systems() -> None:
     """And it survives Windows PowerShell, which drops double quotes inside of arguments."""
-    [windows] = blocks("powershell", "docker run --rm --user 0 -v bill-collector_data")
-    [linux] = blocks("sh", "docker run --rm --user 0 -v bill-collector_data")
+    [windows] = blocks("powershell", ":/restore:ro")
+    [linux] = blocks("sh", ":/restore:ro")
     bodies = [re.findall(r"-c '([^']*)'", block) for block in (windows, linux)]
     assert bodies[0] == bodies[1] and len(bodies[0]) == 1
     assert '"' not in bodies[0][0]

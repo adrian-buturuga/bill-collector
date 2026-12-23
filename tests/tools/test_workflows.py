@@ -1,6 +1,10 @@
 """Rules for the workflows that nothing else would notice being broken."""
 
+import os
 import re
+import shutil
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -116,6 +120,44 @@ def test_a_release_is_only_started_by_a_version_tag() -> None:
     assert found["checks"]["needs"] == "allowed"
     assert found["build"]["needs"] == "checks"
     assert found["publish"]["needs"] == "build"
+
+
+def publish_script(name: str) -> str:
+    found = jobs(ROOT / ".github" / "workflows" / "release.yml")["publish"]["steps"]
+    [script] = [step["run"] for step in found if step.get("name") == name]
+    return str(script)
+
+
+def test_blockers_are_looked_for_again_right_before_publishing() -> None:
+    """A release can wait for days for its approval."""
+    publish = jobs(ROOT / ".github" / "workflows" / "release.yml")["publish"]
+    assert publish["permissions"]["issues"] == "read"
+    names = [step.get("name") for step in publish["steps"]]
+    assert names.index("Look for blockers again") + 1 == names.index("Push and sign the image")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the job runs on Linux")
+@pytest.mark.parametrize(
+    ("label", "issues", "code"),
+    [
+        ("exit 0", "echo 0", 0),
+        ("exit 0", "echo 1", 1),
+        ("exit 1", "echo 0", 1),
+        ("exit 0", "exit 1", 1),
+    ],
+)
+def test_a_blocker_stops_the_publishing(tmp_path: Path, label: str, issues: str, code: int) -> None:
+    gh = tmp_path / "gh"
+    gh.write_text(f'#!/bin/sh\ncase "$*" in *labels/release-blocker*) {label};; esac\n{issues}\n')
+    gh.chmod(0o755)
+    bash = shutil.which("bash")
+    assert bash is not None
+    done = subprocess.run(
+        [bash, "-e", "-c", publish_script("Look for blockers again")],
+        env={"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "GITHUB_REPOSITORY": "a/b"},
+        check=False,
+    )
+    assert done.returncode == code
 
 
 def test_the_publishing_job_runs_nothing_from_the_repository() -> None:

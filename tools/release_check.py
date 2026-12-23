@@ -15,6 +15,7 @@ from pathlib import Path
 
 Run = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
+_LABEL = "release-blocker"
 _TAG = re.compile(r"v\d+\.\d+\.\d+")
 
 
@@ -28,7 +29,10 @@ def _project_version() -> str:
 
 
 def _blocker_problem(repository: str, run: Run) -> str | None:
-    query = f"repos/{repository}/issues?labels=release-blocker&state=open&per_page=1"
+    if run(["gh", "api", f"repos/{repository}/labels/{_LABEL}"]).returncode != 0:
+        # The search below then finds nothing, whatever is wrong.
+        return f"there is no label {_LABEL}, or it could not be read"
+    query = f"repos/{repository}/issues?labels={_LABEL}&state=open&per_page=1"
     done = run(["gh", "api", query])
     try:
         issues = json.loads(done.stdout) if done.returncode == 0 else None

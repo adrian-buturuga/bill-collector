@@ -443,8 +443,9 @@ def _key_in_a_copy(database_id: str, marker: bytes) -> bytes:
         if key is not None:
             _log.warning(
                 "this database uses an older key, which is only in a leftover copy in the "
-                "system keychain; to keep it, stop the program and move to a key file with: "
-                "bill-collector rotate-key --new-key-file PATH"
+                "system keychain; starting the newer database deletes that copy, and then the "
+                "passwords saved in this one are lost; to keep them, first stop the program and "
+                "move to a key file with: bill-collector rotate-key --new-key-file PATH"
             )
             return key
     raise VaultError("the system keychain has no key that matches the database")

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+import audit
 import ci_gate
 import release_check
 import sarif_gate
@@ -96,10 +97,13 @@ def release(
     on_main: int = 0,
     answer: int = 0,
     issues: str = "[]",
+    label: int = 0,
 ) -> int:
     def run(command: list[str]) -> subprocess.CompletedProcess[str]:
         if command[0] == "git":
             return subprocess.CompletedProcess(command, on_main, "", "")
+        if command[-1] == "repos/someone/bill-collector/labels/release-blocker":
+            return subprocess.CompletedProcess(command, label, "{}", "")
         assert "labels=release-blocker" in command[-1] and "state=open" in command[-1]
         return subprocess.CompletedProcess(command, answer, issues, "")
 
@@ -132,6 +136,8 @@ def test_a_good_tag_without_blockers_is_released() -> None:
         {"answer": 1, "issues": "[]"},
         {"issues": ""},
         {"issues": '{"message": "Not Found"}'},
+        # Without the label no issue can carry it, and the search finds none.
+        {"label": 1},
     ],
     ids=str,
 )
@@ -152,6 +158,100 @@ def test_anything_else_stops_the_release(wrong: dict[str, Any]) -> None:
 )
 def test_a_secret_scan_that_saw_too_little_fails(output: str, good: bool) -> None:
     assert (scan.history_problem(output, expected=42) is None) is good
+
+
+def test_only_the_configuration_can_excuse_a_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither a comment beside the secret nor a second list."""
+    commands: list[tuple[str, ...]] = []
+
+    def container(tool: str, *command: str, **_: Any) -> tuple[int, str]:
+        commands.append(command)
+        return 0, "1 commits scanned."
+
+    monkeypatch.setattr(scan, "_container", container)
+    monkeypatch.setattr(scan, "_git", lambda *args: "false" if args[0] == "rev-parse" else "a")
+    scan.secrets_in_history()
+    assert "--ignore-gitleaks-allow" in commands[0]
+
+
+def test_a_second_list_of_excused_secrets_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".gitleaksignore").touch()
+    monkeypatch.setattr(scan, "ROOT", tmp_path)
+    with pytest.raises(scan.Failed, match="gitleaksignore"):
+        scan.secrets_in_history()
+
+
+def grype(**changes: Any) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "matches": [],
+        "distro": {"name": "debian", "version": "13.8"},
+        "descriptor": {"db": {"status": {"valid": True, "built": "2026-12-23T06:20:21Z"}}},
+    }
+    return report | changes
+
+
+def test_a_scan_of_a_known_system_with_a_database_counts() -> None:
+    assert scan.grype_problem(grype()) is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"distro": {}},
+        {"distro": {"name": "", "version": ""}},
+        {"distro": None},
+        {"descriptor": {}},
+        {"descriptor": {"db": {"status": {}}}},
+        {"descriptor": {"db": {"status": {"valid": False, "built": "2026-12-23T06:20:21Z"}}}},
+        {"descriptor": {"db": {"status": {"valid": True}}}},
+        {"matches": None},
+    ],
+    ids=str,
+)
+def test_a_scan_that_may_have_seen_nothing_fails(changes: dict[str, Any]) -> None:
+    assert scan.grype_problem(grype(**changes)) is not None
+
+
+def test_an_exception_for_the_image_ends_when_there_is_a_fix() -> None:
+    rules = scan.ignore_rules(["CVE-2026-0001"])
+    assert {rule["vulnerability"] for rule in rules} == {"CVE-2026-0001"}
+    # Every state that Grype knows, except "fixed".
+    assert {rule["fix-state"] for rule in rules} == {"not-fixed", "wont-fix", "unknown"}
+    assert scan.ignore_rules([]) == []
+
+
+def dependency(name: str, **fields: Any) -> dict[str, Any]:
+    return {"name": name, **({"version": "1", "vulns": []} | fields)}
+
+
+SELF = {"name": "bill-collector", "skip_reason": "distribution marked as editable"}
+
+
+def test_a_clean_audit_passes() -> None:
+    assert audit.problems({"dependencies": [dependency("httpx"), SELF]}) == []
+
+
+@pytest.mark.parametrize(
+    ("report", "word"),
+    [
+        ({"dependencies": [SELF]}, "nothing"),
+        ({"dependencies": []}, "nothing"),
+        ({}, "nothing"),
+        (
+            {"dependencies": [dependency("httpx"), {"name": "h11", "skip_reason": "not found"}]},
+            "h11",
+        ),
+        (
+            {"dependencies": [dependency("h11", vulns=[{"id": "GHSA-1", "fix_versions": ["2"]}])]},
+            "GHSA-1",
+        ),
+    ],
+)
+def test_an_audit_that_skipped_or_found_something_fails(report: dict[str, Any], word: str) -> None:
+    [problem] = audit.problems(report)
+    assert word in problem
 
 
 def finding(severity: str, state: str) -> dict[str, Any]:

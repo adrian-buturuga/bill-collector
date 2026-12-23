@@ -357,6 +357,7 @@ def test_a_restored_backup_finds_its_key_in_the_copy(
         [record] = caplog.records
         assert record.levelname == "WARNING"
         assert "rotate-key --new-key-file" in record.getMessage()
+        assert "starting the newer database deletes" in record.getMessage()
         assert restored.id not in record.getMessage()
     # The newer key is still needed by the database that was moved aside.
     assert restored.windows.entries == before
@@ -403,6 +404,8 @@ def test_the_way_out_keeps_every_password(
 
     new = restored.settings.data_dir.parent / "new.key"
     assert cli.main(["rotate-key", "--new-key-file", str(new), "--yes"]) == 0
+    # The start of the newer database deletes it.
+    assert "old key stays" not in capsys.readouterr().out
     restored.open(restored.settings.data_dir)
     assert restored.in_force(read_key_file(new))
     assert restored.windows.entries == before
@@ -420,7 +423,7 @@ def test_a_keychain_that_cannot_be_read_is_no_reason_for_a_reset(
     monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(restored.settings.data_dir))
     assert cli.main(["rotate-key", "--yes"]) == 2
     text = capsys.readouterr().err
-    assert "cannot use the system keychain" in text and "Nothing is lost" in text
+    assert "cannot use the system keychain" in text and "Nothing was changed" in text
     assert "reset-credentials" not in text
 
 

@@ -10,7 +10,6 @@ A scanner that looked at nothing reports nothing, so each result is also checked
 
 import argparse
 import base64
-import io
 import json
 import os
 import re
@@ -21,7 +20,6 @@ import sys
 import tempfile
 import time
 from collections.abc import Sequence
-from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +125,9 @@ def history_problem(output: str, *, expected: int) -> str | None:
 
 def secrets_in_history() -> None:
     """Gitleaks over every commit of every branch."""
+    if (ROOT / ".gitleaksignore").exists():
+        # Gitleaks reads it by itself, and it cannot be told not to.
+        raise Failed("exceptions belong into .gitleaks.toml, not into .gitleaksignore")
     if _git("rev-parse", "--is-shallow-repository") != "false":
         raise Failed("this clone is shallow; fetch the whole history first")
     changed = ("log", "--all", "--no-merges", "--diff-filter=ACMR", "--format=%H")
@@ -145,6 +146,8 @@ def secrets_in_history() -> None:
         "git",
         "/src",
         "--config=/src/.gitleaks.toml",
+        # A comment beside a secret would hide it as well.
+        "--ignore-gitleaks-allow",
         # remerge: of a merge, also what was typed while solving it, which no branch holds.
         "--log-opts=--all --diff-merges=remerge",
         "--redact",
@@ -273,16 +276,35 @@ def unfixed(report: dict[str, Any]) -> list[str]:
     ]
 
 
+def grype_problem(report: dict[str, Any]) -> str | None:
+    """Why the report does not show that Grype looked at a system it knows."""
+    if not isinstance(report.get("matches"), list):
+        return "the report lists no matches, not even none"
+    distribution = report.get("distro") or {}
+    if not distribution.get("name") or not distribution.get("version"):
+        return "Grype did not recognise the distribution, so it compared no system packages"
+    database = report.get("descriptor", {}).get("db", {}).get("status", {})
+    if database.get("valid") is not True or not database.get("built"):
+        return "Grype had no valid vulnerability database"
+    return None
+
+
+def ignore_rules(ids: Sequence[str]) -> list[dict[str, str]]:
+    """Rules that no longer apply once there is a fix, so the finding then blocks again."""
+    return [
+        {"vulnerability": found, "fix-state": state}
+        for found in ids
+        for state in ("not-fixed", "wont-fix", "unknown")
+    ]
+
+
 def _ignore_list() -> str:
     """The configuration of Grype, from the written exceptions."""
-    listed = io.StringIO()
-    with redirect_stdout(listed):
-        code = check_exceptions.main([str(ROOT / "security-exceptions.yml"), "--list", "grype"])
-    if code != 0:
+    ids = check_exceptions.ids_for("grype")
+    if ids is None:
         raise Failed("security-exceptions.yml is not valid")
-    ids = listed.getvalue().split()
     # JSON is YAML.
-    return json.dumps({"ignore": [{"vulnerability": found} for found in ids]})
+    return json.dumps({"ignore": ignore_rules(ids)})
 
 
 def _inventory(out: Path) -> None:
@@ -328,6 +350,13 @@ def _vulnerabilities(out: Path) -> None:
     if code != 0:
         raise Failed("Grype could not scan the image")
     report = json.loads((out / "grype.json").read_text("utf-8"))
+    if problem := grype_problem(report):
+        raise Failed(problem)
+    distribution, database = report["distro"], report["descriptor"]["db"]["status"]
+    print(
+        f"Grype compared {distribution['name']} {distribution['version']} with its database "
+        f"of {database['built']}."
+    )
     serious = list(filter(_is_serious, report["matches"]))
     found = blocking(report)
     print(

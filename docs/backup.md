@@ -53,7 +53,7 @@ these:
   message says and **do not start the program before that**.
 
 Stop the program first (**Ctrl+C**). Put the file name of your backup in place of
-`backup-2026-01-31.db`, and paste the whole block at once.
+`backup-2026-01-31.db`, inside the quotation marks, and paste the whole block at once.
 
 Windows (PowerShell):
 
@@ -65,6 +65,7 @@ Windows (PowerShell):
   $ErrorActionPreference = "Stop"
   $old = $null; $new = $null; $problem = $null
   try {
+    if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) { throw "The backup is missing, or it is a folder." }
     if ((Get-Item -LiteralPath $backup).Length -eq 0) { throw "The backup is empty." }
     $data = (New-Item -ItemType Directory -Force $data).FullName
     $lock = "$data\bill-collector.lock"
@@ -98,13 +99,13 @@ Linux:
 
 ```sh
 sh <<'END'
-backup=backup-2026-01-31.db
+backup="backup-2026-01-31.db"
 data=${BILL_COLLECTOR_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/bill-collector}
 name=$data/before-restore-$(date +%Y%m%d-%H%M%S)
 lock=$data/bill-collector.lock
 old=
 none() { ! ls -d "$data"/bill-collector.db* >/dev/null 2>&1; }
-if test -s "$backup" && mkdir -p -m 700 "$data" &&
+if test -f "$backup" && test -s "$backup" && mkdir -p -m 700 "$data" &&
   { test ! -e "$lock" || flock -n "$lock" true; } &&
   install -m 600 "$backup" "$data/restore.tmp" && mkdir -m 700 "$name" && old=$name &&
   { none || mv "$data"/bill-collector.db* "$old"/; } && none &&
@@ -125,13 +126,14 @@ END
 After `Restored.`, start the program.
 
 Docker, in the folder that holds `compose.yaml` and your backup. The last line starts the
-application only after `Restored.`
+application only after `Restored.` Here the name of the backup must have **no spaces, brackets or
+quotation marks**; rename the file first if it has.
 
 Windows (PowerShell):
 
 ```powershell
 docker compose down
-if ($LASTEXITCODE -eq 0) { docker run --rm --user 0 -v bill-collector_data:/data -v "${PWD}:/restore:ro" --entrypoint sh bill-collector:local -c 'cd /data; f=bill-collector.db; b=/restore/backup-2026-01-31.db; name=before-restore-$(date +%Y%m%d-%H%M%S); old=; none() { ! ls -d $f* >/dev/null 2>&1; }; if test -s $b && install -o 10001 -g 10001 -m 600 $b restore.tmp && mkdir -m 700 $name && old=$name && { none || mv $f* $old/; } && none && mv restore.tmp $f; then rmdir $old 2>/dev/null || echo The previous data is in /data/$old; echo Restored.; else rm -f restore.tmp; if test -z $old || { mv -n $old/* . 2>/dev/null; rmdir $old; }; then echo NOT restored. Your data is as it was. Check the name of the backup and try again.; else echo NOT restored. Do not start the application. First move the files in /data/$old back to /data.; fi; exit 1; fi' }
+if ($LASTEXITCODE -eq 0) { docker run --rm --user 0 -v bill-collector_data:/data -v "${PWD}:/restore:ro" --entrypoint sh bill-collector:local -c 'cd /data; f=bill-collector.db; b=/restore/backup-2026-01-31.db; name=before-restore-$(date +%Y%m%d-%H%M%S); old=; none() { ! ls -d $f* >/dev/null 2>&1; }; if test -f $b -a -s $b && install -o 10001 -g 10001 -m 600 $b restore.tmp && mkdir -m 700 $name && old=$name && { none || mv $f* $old/; } && none && mv restore.tmp $f; then rmdir $old 2>/dev/null || echo The previous data is in /data/$old; echo Restored.; else rm -f restore.tmp; if test -z $old || { mv -n $old/* . 2>/dev/null; rmdir $old; }; then echo NOT restored. Your data is as it was. Check the name of the backup and try again.; else echo NOT restored. Do not start the application. First move the files in /data/$old back to /data.; fi; exit 1; fi' }
 if ($LASTEXITCODE -eq 0) { docker compose up -d }
 ```
 
@@ -139,7 +141,7 @@ Linux:
 
 ```sh
 docker compose down &&
-docker run --rm --user 0 -v bill-collector_data:/data -v "$PWD:/restore:ro" --entrypoint sh bill-collector:local -c 'cd /data; f=bill-collector.db; b=/restore/backup-2026-01-31.db; name=before-restore-$(date +%Y%m%d-%H%M%S); old=; none() { ! ls -d $f* >/dev/null 2>&1; }; if test -s $b && install -o 10001 -g 10001 -m 600 $b restore.tmp && mkdir -m 700 $name && old=$name && { none || mv $f* $old/; } && none && mv restore.tmp $f; then rmdir $old 2>/dev/null || echo The previous data is in /data/$old; echo Restored.; else rm -f restore.tmp; if test -z $old || { mv -n $old/* . 2>/dev/null; rmdir $old; }; then echo NOT restored. Your data is as it was. Check the name of the backup and try again.; else echo NOT restored. Do not start the application. First move the files in /data/$old back to /data.; fi; exit 1; fi' &&
+docker run --rm --user 0 -v bill-collector_data:/data -v "$PWD:/restore:ro" --entrypoint sh bill-collector:local -c 'cd /data; f=bill-collector.db; b=/restore/backup-2026-01-31.db; name=before-restore-$(date +%Y%m%d-%H%M%S); old=; none() { ! ls -d $f* >/dev/null 2>&1; }; if test -f $b -a -s $b && install -o 10001 -g 10001 -m 600 $b restore.tmp && mkdir -m 700 $name && old=$name && { none || mv $f* $old/; } && none && mv restore.tmp $f; then rmdir $old 2>/dev/null || echo The previous data is in /data/$old; echo Restored.; else rm -f restore.tmp; if test -z $old || { mv -n $old/* . 2>/dev/null; rmdir $old; }; then echo NOT restored. Your data is as it was. Check the name of the backup and try again.; else echo NOT restored. Do not start the application. First move the files in /data/$old back to /data.; fi; exit 1; fi' &&
 docker compose up -d
 ```
 
@@ -148,12 +150,37 @@ docker compose up -d
 back. If it is there, either nothing was changed yet or the restore is complete. A file
 `restore.tmp` is a copy of your backup; delete it.
 
-**Back to the data from before the restore:** stop the program, move the files whose names start
-with `bill-collector.db` out of the data folder into a new folder, and move the files from
-`before-restore-...` into the data folder. Never mix files of the two: `-wal` and `-shm` belong
-to one database only.
+### Back to the data from before the restore
 
-**The key.** The restored database needs the key from when the backup was made. If you replaced
+**Key in the system keychain, and the program told you that the restored database uses an older
+key?** Then starting the newer database deletes that older key, and the passwords saved in the
+restored one are lost. The same happens if a rotation was cut short: the next start of the newer
+database finishes it and deletes the old key. To keep them, first run
+`rotate-key --new-key-file` while the restored database is in place.
+
+Without Docker: stop the program, move the files whose names start with `bill-collector.db` out
+of the data folder into a new folder, and move the files from `before-restore-...` into the data
+folder. Never mix files of the two: `-wal` and `-shm` belong to one database only.
+
+Docker (Windows and Linux): stop the application and find the name of the folder.
+
+```sh
+docker compose down
+docker compose run --rm --entrypoint ls bill-collector /data
+```
+
+Put that name in place of `before-restore-20260131-120000`:
+
+```sh
+docker run --rm --user 0 -v bill-collector_data:/data --entrypoint sh bill-collector:local -c 'cd /data; old=before-restore-20260131-120000; f=bill-collector.db; name=replaced-$(date +%Y%m%d-%H%M%S); if ! test -f $old/$f; then echo NOT moved. Your data is as it was. Check the name of the folder.; exit 1; fi; if mkdir -m 700 $name && { ! ls -d $f* >/dev/null 2>&1 || mv $f* $name/; } && mv $old/* .; then rmdir $old $name 2>/dev/null; echo Moved back.; else echo NOT moved completely. Do not start the application. The previous files belong into /data, the restored ones are in /data/$name.; exit 1; fi'
+```
+
+After `Moved back.`, run `docker compose up -d`. The restored data is now in a folder named
+`replaced-...`.
+
+### The key of a restored database
+
+The restored database needs the key from when the backup was made. If you replaced
 the key since then:
 
 - Key file: use the old key file again.
@@ -161,7 +188,7 @@ the key since then:
   newer backup, or give up the saved passwords in this one with `reset-credentials`. If Windows
   still had a copy of the old key, the program finds and uses it, and tells you to move this
   database to a key file with `rotate-key --new-key-file`. Do that: starting the newer database
-  again deletes that copy.
+  again deletes that copy, and with it the passwords saved in this one.
 
 ### On a new computer
 
@@ -254,6 +281,9 @@ docker compose run --rm -v ./secrets/bill_collector_new.key:/run/secrets/new_key
 
 Answer `yes`. In `compose.yaml`, change the file name at the very end to
 the new name. Then `docker compose up -d`.
+
+**A rotation in the system keychain that was cut short** (power cut, closed window) is finished
+by the next start, which also deletes the old key.
 
 **Copied databases share one identity.** If you copied the data folder, or moved a database aside
 to restore a backup, and both use the same system keychain, rotating one locks out the other.

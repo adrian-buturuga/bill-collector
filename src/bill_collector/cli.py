@@ -215,7 +215,7 @@ def _advice(settings: Settings, repo: Repo, error: VaultError) -> str:
         return f"{_NEW_KEY} {_CONTAINER_STEPS}" if _in_container(settings) else _NEW_KEY
     if isinstance(error, KeychainError):
         # Whether the key is lost is not known, so this is no moment to suggest giving it up.
-        return "Nothing is lost. Try again when the system keychain can be used."
+        return f"{_UNCHANGED} Try again when the system keychain can be used."
     texts = ["Nothing is lost if the right key is still somewhere, so look for it first."]
     if settings.key_file is not None:
         texts.append("After an interrupted rotate-key, the new key file may be the right one.")
@@ -384,11 +384,17 @@ def _rotate_to_file(args: argparse.Namespace, settings: Settings, repo: Repo) ->
         _say(done)
         return
     vault = _open_vault(settings, repo)
-    old = "the system keychain" if settings.key_file is None else str(settings.key_file)
+    if settings.key_file is None:
+        old = "the system keychain"
+        # It may be there only as a leftover copy; see load_or_create_key.
+        kept = "This does not delete the old key, but the start of a newer database may"
+    else:
+        old = str(settings.key_file)
+        kept = f"The old key stays in {old}"
     _confirm(
         args,
         f"All saved sign-in data will be encrypted with a new key, kept in {path}\n"
-        f"The old key stays in {old}, and older backups can only be used with it.",
+        f"{kept}. Older backups can only be used with the old key.",
     )
     if key is None:
         key = generate_key()

@@ -96,20 +96,36 @@ def _check(entries: list[Any], today: date) -> list[str]:
     return found
 
 
+def _sound_entries(file: Path, today: date | None) -> list[dict[str, Any]] | None:
+    """The entries, or ``None`` after saying what is wrong with the file."""
+    try:
+        entries = _load(file)
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        print(f"{file}: {error}", file=sys.stderr)
+        return None
+    problems = _check(entries, today or datetime.now(UTC).date())
+    if problems:
+        print(*(f"{file}: {problem}" for problem in problems), sep="\n", file=sys.stderr)
+        return None
+    return entries
+
+
+def ids_for(scanner: str) -> list[str] | None:
+    """The IDs this scanner ignores, or ``None`` if the delivered file is not sound."""
+    entries = _sound_entries(Path(__file__).parents[1] / "security-exceptions.yml", None)
+    if entries is None:
+        return None
+    return [entry["id"] for entry in entries if entry["scanner"] == scanner]
+
+
 def main(argv: Sequence[str] | None = None, *, today: date | None = None) -> int:
     """Check the file, and print the IDs for one scanner if asked for."""
     parser = argparse.ArgumentParser(description="Check the security exceptions.")
     parser.add_argument("file", type=Path, nargs="?", default=Path("security-exceptions.yml"))
     parser.add_argument("--list", choices=_SCANNERS, help="print the IDs this scanner ignores")
     args = parser.parse_args(argv)
-    try:
-        entries = _load(args.file)
-    except (OSError, ValueError, yaml.YAMLError) as error:
-        print(f"{args.file}: {error}", file=sys.stderr)
-        return 1
-    problems = _check(entries, today or datetime.now(UTC).date())
-    if problems:
-        print(*(f"{args.file}: {problem}" for problem in problems), sep="\n", file=sys.stderr)
+    entries = _sound_entries(args.file, today)
+    if entries is None:
         return 1
     if args.list:
         for entry in entries:

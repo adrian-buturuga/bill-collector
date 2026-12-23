@@ -388,7 +388,8 @@ def test_the_image_has_no_build_tools(image: str) -> None:
     assert docker(*run).stdout.strip() == "[] [] False False"
 
 
-RESTORE = r"^docker run (--rm --user 0 -v bill-collector_data.*?) &&$"
+BACK = r"^docker run (--rm --user 0 -v bill-collector_data.*before-restore-2.*)$"
+RESTORE = r"^docker run (--rm --user 0 -v bill-collector_data.*:/restore:ro.*?) &&$"
 
 
 @pytest.mark.parametrize("state", ["existing", "new", "held", "no backup"])
@@ -402,9 +403,9 @@ def test_the_restore_steps_in_docker(image: str, tmp_path: Path, state: str) -> 
     if state != "no backup":
         (tmp_path / "backup-2026-01-31.db").write_text("backup")
 
-    def inside(script: str) -> str:
-        run = ("run", "--rm", "--label", LABEL, "--volume", f"{volume}:/data", "--entrypoint", "sh")
-        return docker(*run, image, "-c", script).stdout
+    def inside(script: str, user: str = "10001") -> str:
+        run = ("run", "--rm", "--label", LABEL, "--volume", f"{volume}:/data", "--user", user)
+        return docker(*run, "--entrypoint", "sh", image, "-c", script).stdout
 
     docker("volume", "create", "--label", LABEL, volume)
     try:
@@ -426,5 +427,17 @@ def test_the_restore_steps_in_docker(image: str, tmp_path: Path, state: str) -> 
             assert done.returncode == 1 and "NOT restored. Your data is as it was." in done.stdout
             assert "current" in listing and "before-restore-" not in listing
             assert set(old.split()) <= set(listing.split()) and "restore.tmp" not in listing
+        if state == "existing":
+            [folder] = re.findall(r"^before-restore-\S+$", listing, re.MULTILINE)
+            [command] = re.findall(BACK, page, re.MULTILINE)
+            command = command.replace("bill-collector_data", volume)
+            command = command.replace("bill-collector:local", image)
+            wrong = docker("run", "--label", LABEL, *shlex.split(command), check=False)
+            assert wrong.returncode == 1 and "NOT moved." in wrong.stdout
+            command = command.replace("before-restore-20260131-120000", folder)
+            assert "Moved back." in docker("run", "--label", LABEL, *shlex.split(command)).stdout
+            listing = inside("cd /data; ls -d *; cat bill-collector.db; cat replaced-*/*.db", "0")
+            assert set(old.split()) <= set(listing.split()) and folder not in listing
+            assert listing.rstrip().endswith("current\nbackup")
     finally:
         docker("volume", "rm", "--force", volume)
