@@ -8,7 +8,9 @@ from typing import Any
 
 import pytest
 
+from bill_collector import cli
 from bill_collector.config import Settings
+from bill_collector.storage.backup import back_up
 from bill_collector.storage.repo import Repo, open_database
 from bill_collector.vault import (
     Vault,
@@ -17,6 +19,7 @@ from bill_collector.vault import (
     encode_key,
     generate_key,
     load_or_create_key,
+    read_key_file,
     rotate_keychain_key,
 )
 
@@ -38,8 +41,10 @@ class Crash(BaseException):
 class Installation:
     """A database that holds a secret, with its key in the Credential Manager."""
 
-    def __init__(self, repo: Repo, settings: Settings, windows: Any) -> None:
-        self.repo, self.settings, self.windows = repo, settings, windows
+    def __init__(self, folder: Path, windows: Any) -> None:
+        self.windows = windows
+        self.open(folder)
+        repo = self.repo
         home = repo.add_household("Home")
         self.account = repo.add_account(home.id, "simulated", "A", {}).id
         self.first = self.load()
@@ -51,6 +56,14 @@ class Installation:
         self.main_copy = f"{USER}@{self.main}"
         self.pending = f"bill-collector-pending:{self.id}"
         self.pending_copy = f"{USER}@{self.pending}"
+
+    def open(self, folder: Path) -> None:
+        self._engine = open_database(folder)
+        self.repo = Repo(self._engine)
+        self.settings = Settings(data_dir=folder, key_file=None)
+
+    def close(self) -> None:
+        self._engine.dispose()
 
     def load(self) -> bytes:
         return load_or_create_key(self.settings, self.repo)
@@ -80,10 +93,9 @@ class Installation:
 
 @pytest.fixture
 def installed(tmp_path: Path, windows: Any) -> Iterator[Installation]:
-    engine = open_database(tmp_path / "data")
-    settings = Settings(data_dir=tmp_path / "data", key_file=None)
-    yield Installation(Repo(engine), settings, windows)
-    engine.dispose()
+    installation = Installation(tmp_path / "data", windows)
+    yield installation
+    installation.close()
 
 
 def on_change(number: int, error: BaseException) -> Callable[[str, str], None]:
@@ -296,3 +308,129 @@ def test_first_use_and_a_reset_make_no_copies(installed: Installation) -> None:
     assert installed.main in installed.windows.entries
     assert len(installed.windows.entries) == 2
     assert not any("@" in target for target in installed.windows.entries)
+
+
+# A backup from before a rotation
+
+
+def cut_short(installed: Installation, how: str) -> None:
+    """A rotation after which Windows still has a copy of the old key."""
+
+    def refuse(function: str, target: str) -> None:
+        if function == "CredDelete" and "@" in target:
+            if how == "killed":
+                raise Crash
+            raise installed.windows.error(5, function)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(installed.windows, "before", refuse)
+        if how == "killed":
+            with pytest.raises(Crash):
+                installed.rotate()
+        else:
+            assert installed.rotate() == [installed.main_copy]
+
+
+@pytest.fixture(params=["refused", "killed"])
+def restored(installed: Installation, request: pytest.FixtureRequest) -> Installation:
+    """The database from before a rotation, whose key is only in a copy."""
+    folder = installed.settings.data_dir
+    back_up(folder / "bill-collector.db", folder.parent / "backup.db")
+    cut_short(installed, request.param)
+    aside = folder.parent / "aside"
+    installed.close()
+    folder.rename(aside)
+    folder.mkdir()
+    (folder.parent / "backup.db").rename(folder / "bill-collector.db")
+    installed.open(folder)
+    return installed
+
+
+def test_a_restored_backup_finds_its_key_in_the_copy(
+    restored: Installation, caplog: pytest.LogCaptureFixture
+) -> None:
+    before = dict(restored.windows.entries)
+    for _ in range(2):  # and also at every later start
+        caplog.clear()
+        assert restored.load() == restored.first
+        assert restored.in_force(restored.first)
+        [record] = caplog.records
+        assert record.levelname == "WARNING"
+        assert "rotate-key --new-key-file" in record.getMessage()
+        assert restored.id not in record.getMessage()
+    # The newer key is still needed by the database that was moved aside.
+    assert restored.windows.entries == before
+
+
+def test_the_database_that_was_moved_aside_still_opens(restored: Installation) -> None:
+    restored.load()
+    restored.close()
+    restored.open(restored.settings.data_dir.parent / "aside")
+    assert restored.assert_clean(restored.first) != restored.first
+
+
+def test_a_copy_of_the_pending_entry_is_found_too(restored: Installation) -> None:
+    entries = restored.windows.entries
+    entries[restored.pending_copy] = entries.pop(restored.main_copy)
+    before = dict(entries)
+    # Windows answers with this copy when asked for the pending entry, which must not be taken
+    # for an unfinished rotation: finishing it would replace the newer key.
+    assert restored.load() == restored.first
+    assert entries == before
+    with pytest.raises(VaultError, match="--new-key-file"):
+        restored.rotate()
+    assert entries == before
+
+
+def test_a_copy_is_never_replaced_by_another_rotation(restored: Installation) -> None:
+    """Each write to the keychain would push one of the two keys out."""
+    before = dict(restored.windows.entries)
+    with pytest.raises(VaultError, match="--new-key-file"):
+        restored.rotate()
+    assert restored.windows.entries == before
+    assert restored.in_force(restored.first)
+
+
+def test_the_way_out_keeps_every_password(
+    restored: Installation, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = dict(restored.windows.entries)
+    restored.close()
+    monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(restored.settings.data_dir))
+    assert cli.main(["rotate-key", "--yes"]) == 2
+    text = capsys.readouterr().err
+    assert "--new-key-file" in text and "reset-credentials" not in text
+
+    new = restored.settings.data_dir.parent / "new.key"
+    assert cli.main(["rotate-key", "--new-key-file", str(new), "--yes"]) == 0
+    restored.open(restored.settings.data_dir)
+    assert restored.in_force(read_key_file(new))
+    assert restored.windows.entries == before
+
+
+def test_a_keychain_that_cannot_be_read_is_no_reason_for_a_reset(
+    restored: Installation, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refuse(function: str, target: str) -> None:
+        if target == restored.main_copy:
+            raise restored.windows.error(5, function)
+
+    restored.close()
+    monkeypatch.setattr(restored.windows, "before", refuse)
+    monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(restored.settings.data_dir))
+    assert cli.main(["rotate-key", "--yes"]) == 2
+    text = capsys.readouterr().err
+    assert "cannot use the system keychain" in text and "Nothing is lost" in text
+    assert "reset-credentials" not in text
+
+
+def test_without_any_matching_key_the_reset_is_offered(
+    installed: Installation, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.windows.entries.clear()
+    installed.put(installed.main_copy, generate_key())
+    installed.close()
+    monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(installed.settings.data_dir))
+    assert cli.main(["rotate-key", "--yes"]) == 2
+    text = capsys.readouterr().err
+    assert "no key that matches" in text and "reset-credentials" in text

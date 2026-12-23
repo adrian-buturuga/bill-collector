@@ -47,6 +47,7 @@ from bill_collector.storage.repo import (
     private_folder,
 )
 from bill_collector.vault import (
+    KeychainError,
     Vault,
     VaultError,
     check_keychain,
@@ -206,12 +207,15 @@ def _in_container(settings: Settings) -> bool:
     return settings.in_container or is_secret
 
 
-def _advice(settings: Settings, repo: Repo) -> str:
+def _advice(settings: Settings, repo: Repo, error: VaultError) -> str:
     """How to go on when the key cannot be used."""
     if repo.get_meta(VAULT_MARKER) is None:
         if settings.key_file is not None and os.path.isfile(settings.key_file):
             return "Nothing is encrypted yet, so another key file will do as well."
         return f"{_NEW_KEY} {_CONTAINER_STEPS}" if _in_container(settings) else _NEW_KEY
+    if isinstance(error, KeychainError):
+        # Whether the key is lost is not known, so this is no moment to suggest giving it up.
+        return "Nothing is lost. Try again when the system keychain can be used."
     texts = ["Nothing is lost if the right key is still somewhere, so look for it first."]
     if settings.key_file is not None:
         texts.append("After an interrupted rotate-key, the new key file may be the right one.")
@@ -226,7 +230,7 @@ def _open_vault(settings: Settings, repo: Repo) -> Vault:
     try:
         return Vault(repo, load_or_create_key(settings, repo), now)
     except VaultError as error:
-        raise Problem(f"Problem with the key: {error}.\n{_advice(settings, repo)}") from None
+        raise Problem(f"Problem with the key: {error}.\n{_advice(settings, repo, error)}") from None
 
 
 # serve
@@ -407,7 +411,8 @@ def _rotate_in_keychain(args: argparse.Namespace, settings: Settings, repo: Repo
         "All saved sign-in data will be encrypted with a new key in the system keychain, which "
         "replaces the old one.\n"
         "- If you copied the data folder and use the copy with this keychain too, the copy will "
-        "be locked out: both use the same keychain entry.\n"
+        "be locked out: both use the same keychain entry. This is also true for a database that "
+        "you moved aside to restore a backup.\n"
         "- Older backups need the old key, which will be deleted. Their bills stay readable, "
         "but their saved passwords do not.",
     )

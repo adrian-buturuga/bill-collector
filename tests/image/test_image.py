@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -385,3 +386,45 @@ def test_the_image_has_no_build_tools(image: str) -> None:
     )
     run = ("run", "--rm", "--label", LABEL, "--entrypoint", "python", image, "-c", look)
     assert docker(*run).stdout.strip() == "[] [] False False"
+
+
+RESTORE = r"^docker run (--rm --user 0 -v bill-collector_data.*?) &&$"
+
+
+@pytest.mark.parametrize("state", ["existing", "new", "held", "no backup"])
+def test_the_restore_steps_in_docker(image: str, tmp_path: Path, state: str) -> None:
+    """The command of docs/backup.md, apart from the names of the image and the volume."""
+    page = (ROOT / "docs" / "backup.md").read_text("utf-8")
+    [command] = re.findall(RESTORE, page, re.MULTILINE)
+    volume = f"{RUN_ID}-{secrets.token_hex(3)}"
+    command = command.replace("bill-collector_data", volume).replace("bill-collector:local", image)
+    options = shlex.split(command.replace("$PWD", tmp_path.as_posix()))
+    if state != "no backup":
+        (tmp_path / "backup-2026-01-31.db").write_text("backup")
+
+    def inside(script: str) -> str:
+        run = ("run", "--rm", "--label", LABEL, "--volume", f"{volume}:/data", "--entrypoint", "sh")
+        return docker(*run, image, "-c", script).stdout
+
+    docker("volume", "create", "--label", LABEL, volume)
+    try:
+        old = "bill-collector.db bill-collector.db-shm bill-collector.db-wal"
+        if state != "new":
+            inside(f"cd /data; for f in {old}; do echo current > $f; done")
+        # A file that is mounted by itself cannot be moved.
+        (tmp_path / "held").write_text("held")
+        held = ["--volume", f"{tmp_path / 'held'}:/data/bill-collector.db-wal"]
+        extra = held if state == "held" else []
+        done = docker("run", "--label", LABEL, *extra, *options, check=False)
+        listing = inside("cd /data; ls -d *; cat bill-collector.db; stat -c '%u %a' *.db")
+        if state in ("existing", "new"):
+            assert done.returncode == 0 and "Restored." in done.stdout
+            assert "backup\n10001 600" in listing.replace("backup10001", "backup\n10001")
+            assert "-wal" not in listing and "restore.tmp" not in listing
+            assert ("before-restore-" in listing) == (state == "existing")
+        else:
+            assert done.returncode == 1 and "NOT restored. Your data is as it was." in done.stdout
+            assert "current" in listing and "before-restore-" not in listing
+            assert set(old.split()) <= set(listing.split()) and "restore.tmp" not in listing
+    finally:
+        docker("volume", "rm", "--force", volume)

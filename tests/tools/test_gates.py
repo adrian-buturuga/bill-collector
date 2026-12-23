@@ -174,6 +174,29 @@ def test_only_serious_findings_with_a_fix_block(severity: str, state: str, block
     assert len(scan.blocking(report)) == blocked
 
 
+def test_serious_findings_without_a_fix_are_listed() -> None:
+    def match(found: str, name: str, severity: str, state: str) -> dict[str, Any]:
+        result = finding(severity, state)
+        result["vulnerability"]["id"] = found
+        result["artifact"]["name"] = name
+        return result
+
+    report = {
+        "matches": [
+            match("CVE-2026-0002", "libpam0g", "High", "wont-fix"),
+            match("CVE-2026-0002", "libpam-modules", "High", "wont-fix"),
+            match("CVE-2026-0002", "libpam0g", "High", "wont-fix"),
+            match("CVE-2026-0003", "perl", "Critical", "not-fixed"),
+            match("CVE-2026-0004", "zlib", "Medium", "not-fixed"),
+            match("CVE-2026-0005", "curl", "High", "fixed"),
+        ]
+    }
+    assert scan.unfixed(report) == [
+        "CVE-2026-0003 (Critical, not-fixed): perl 1",
+        "CVE-2026-0002 (High, wont-fix): libpam-modules 1, libpam0g 1",
+    ]
+
+
 @pytest.mark.parametrize(
     ("severity", "blocked"),
     [

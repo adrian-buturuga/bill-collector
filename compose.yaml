@@ -65,6 +65,9 @@
 #   bill_collector_new.key in place of bill_collector.key everywhere, also in the name of the
 #   copy. Windows users again skip the line with chown. The new file has to exist before the next
 #   commands, or the new key would be lost with the container that made it.
+#   Use a name that is not in the folder yet, every time: after the first rotation
+#   bill_collector_new.key is the key in use, so take for example bill_collector_2027-01.key next.
+#   Never delete or rename the file that is named at the end of this file to make room.
 #
 #        docker compose down
 #        docker compose run --rm -v ./secrets/bill_collector_new.key:/run/secrets/new_key:ro bill-collector rotate-key --new-key-file /run/secrets/new_key --use-existing
@@ -77,7 +80,8 @@
 #     First look for the copy of the key, for example ~/bill_collector.key.copy, or
 #     ~/bill_collector_new.key.copy after a rotation. With it nothing is lost. The file to put
 #     back is the one named at the end of this file. If a damaged or wrong file is there, rename
-#     it first; do not delete it. Then, on macOS and Linux:
+#     it first; do not delete it. Then, on macOS and Linux, with the name at the end of this file
+#     in place of bill_collector.key everywhere:
 #
 #        docker compose down
 #        cp -pn ~/bill_collector.key.copy secrets/bill_collector.key

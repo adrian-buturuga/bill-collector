@@ -65,6 +65,10 @@ class VaultError(Exception):
     """A key or a secret is missing, damaged or does not match; never says what it is."""
 
 
+class KeychainError(VaultError):
+    """The system keychain cannot be used at the moment, so whether it has a key is unknown."""
+
+
 # Keys as text
 
 
@@ -373,7 +377,7 @@ def _in_keychain[T](action: Callable[[KeyringBackend], T]) -> T:
         # A chain may include a plaintext backend, so take a secure member instead.
         members = backend.backends if isinstance(backend, ChainerBackend) else [backend]
         return action(next(filter(_is_secure, members)))
-    raise VaultError(
+    raise KeychainError(
         "cannot use the system keychain: unlock it, or if this machine has none, "
         "set BILL_COLLECTOR_KEY_FILE to the path of a key file"
     )
@@ -410,6 +414,10 @@ def _forget_old_key(service: str, key: bytes) -> bool:
     return False
 
 
+def _copies(database_id: str) -> list[str]:
+    return [_copy_of(f"{name}:{database_id}") for name in (_CURRENT, _PENDING)]
+
+
 def _forget_old_keys(database_id: str, key: bytes) -> list[str]:
     """Delete the copies of old keys; the names of entries where one may still be.
 
@@ -417,8 +425,29 @@ def _forget_old_keys(database_id: str, key: bytes) -> list[str]:
     copy of that same key is kept, because it could be the one that was read. A pending key is
     kept too: a copy of the data folder may depend on it.
     """
-    copies = [_copy_of(f"{name}:{database_id}") for name in (_CURRENT, _PENDING)]
-    return [copy for copy in copies if not _forget_old_key(copy, key)]
+    return [copy for copy in _copies(database_id) if not _forget_old_key(copy, key)]
+
+
+def _is_in_a_copy(database_id: str, key: bytes) -> bool:
+    return encode_key(key) in map(_read_entry, _copies(database_id))
+
+
+def _key_in_a_copy(database_id: str, marker: bytes) -> bytes:
+    """The key of a backup from before a rotation, if Windows still has a copy of it.
+
+    The keychain stays as it is. A newer key is in the current entry, and the database that was
+    moved aside for the backup needs it; writing it back would also push out this one.
+    """
+    for copy in _copies(database_id):
+        key = _matching_key(copy, marker)
+        if key is not None:
+            _log.warning(
+                "this database uses an older key, which is only in a leftover copy in the "
+                "system keychain; to keep it, stop the program and move to a key file with: "
+                "bill-collector rotate-key --new-key-file PATH"
+            )
+            return key
+    raise VaultError("the system keychain has no key that matches the database")
 
 
 def _promote(database_id: str, key: bytes) -> bool:
@@ -485,7 +514,8 @@ def load_or_create_key(settings: Settings, repo: Repo) -> bytes:
 
     A key is only ever created in the keychain, for a database that never had one. If a
     keychain rotation was cut short, this finds which key the database uses, settles on it and
-    deletes the old one.
+    deletes the old one. For a restored backup it also looks at the copies of old keys.
+
     Two processes must not do this for one database at a time: each could create a key.
     """
     if settings.key_file is not None:
@@ -499,8 +529,9 @@ def load_or_create_key(settings: Settings, repo: Repo) -> bytes:
     key = _matching_key(current, marker)
     if key is None:
         key = _matching_key(f"{_PENDING}:{database_id}", marker)
-        if key is None:
-            raise VaultError("the system keychain has no key that matches the database")
+        # The pending entry may be missing, and Windows then answers with the copy of it.
+        if key is None or _is_in_a_copy(database_id, key):
+            return _key_in_a_copy(database_id, marker)
         if not _promote(database_id, key):
             _log.warning("could not finish the key rotation in the keychain; will try again")
             return key
@@ -530,6 +561,12 @@ def rotate_keychain_key(settings: Settings, repo: Repo, clock: Callable[[], date
     database_id = _database_id(repo)
     # If an earlier rotation is unfinished, pending may be the only copy of the key in use.
     if _read_entry(f"{_CURRENT}:{database_id}") != encode_key(key):
+        if _is_in_a_copy(database_id, key):
+            raise VaultError(
+                "the system keychain also holds a newer key, which the database from before the "
+                "restore needs, so nothing was changed; use a key file for this database, with "
+                "rotate-key --new-key-file PATH"
+            )
         raise VaultError("an earlier key rotation could not be finished in the system keychain")
     vault = Vault(repo, key, clock)
     new_key = generate_key()

@@ -157,6 +157,13 @@ jobs:
           name: sbom-${{ matrix.arch }}
           path: build/scan/linux-${{ matrix.arch }}/sbom.spdx.json
           if-no-files-found: error
+      # Also when the scan failed, which is when it is needed most.
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grype-${{ matrix.arch }}
+          path: build/scan/linux-${{ matrix.arch }}/grype.json
+          if-no-files-found: warn
 
   # Needs a public repository or GitHub's paid code security. Semgrep runs in any case.
   codeql:

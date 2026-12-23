@@ -35,8 +35,12 @@ The images of the scanners are pinned in `tools/scanners/Dockerfile`.
 
 A dependency or image finding that cannot be fixed gets an entry in
 `security-exceptions.yml`, with a reason, an owner and an expiry date at most 180 days ahead.
-Never add one only to make a check green. pip-audit fails on every known vulnerability; Grype
-fails on high and critical ones that have a fix.
+Never add one only to make a check green. pip-audit fails on every known vulnerability.
+
+Grype fails on high and critical findings that have a fix. Those without a fix do not fail the
+check, but each of them **needs such an exception too**. The `scan` session prints them with ID,
+severity, package and version, and CI keeps the full result as the artifact `grype-amd64` or
+`grype-arm64`.
 
 ## Fixtures and redaction
 

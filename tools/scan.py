@@ -239,18 +239,38 @@ def actionlint() -> None:
 def blocking(report: dict[str, Any]) -> list[str]:
     """The findings that stop a build: high or critical, and a fixed version exists."""
     found = []
-    for match in report["matches"]:
+    for match in filter(_is_serious, report["matches"]):
         vulnerability, package = match["vulnerability"], match["artifact"]
-        if (
-            vulnerability["severity"].lower() in _BLOCKING
-            and vulnerability["fix"]["state"] == "fixed"
-        ):
+        if vulnerability["fix"]["state"] == "fixed":
             versions = ", ".join(vulnerability["fix"].get("versions", []))
             found.append(
                 f"{vulnerability['id']} ({vulnerability['severity']}): {package['name']} "
                 f"{package['version']}, fixed in {versions}"
             )
     return found
+
+
+def _is_serious(match: dict[str, Any]) -> bool:
+    return match["vulnerability"]["severity"].lower() in _BLOCKING
+
+
+def unfixed(report: dict[str, Any]) -> list[str]:
+    """High and critical findings that nobody has fixed, one line for each vulnerability.
+
+    They do not stop a build, but each needs a written exception.
+    """
+    packages: dict[tuple[str, str, str], set[str]] = {}
+    for match in filter(_is_serious, report["matches"]):
+        vulnerability, package = match["vulnerability"], match["artifact"]
+        state = vulnerability["fix"]["state"]
+        if state != "fixed":
+            found = (vulnerability["severity"], vulnerability["id"], state)
+            packages.setdefault(found, set()).add(f"{package['name']} {package['version']}")
+    # "Critical" comes before "High".
+    return [
+        f"{found} ({severity}, {state}): {', '.join(sorted(names))}"
+        for (severity, found, state), names in sorted(packages.items())
+    ]
 
 
 def _ignore_list() -> str:
@@ -308,18 +328,18 @@ def _vulnerabilities(out: Path) -> None:
     if code != 0:
         raise Failed("Grype could not scan the image")
     report = json.loads((out / "grype.json").read_text("utf-8"))
-    serious = [
-        match
-        for match in report["matches"]
-        if match["vulnerability"]["severity"].lower() in _BLOCKING
-    ]
+    serious = list(filter(_is_serious, report["matches"]))
     found = blocking(report)
     print(
         f"Grype: {len(report['matches'])} findings, {len(serious)} of them high or critical, "
         f"{len(found)} of those with a fix; {len(report.get('ignoredMatches') or [])} ignored "
         "by a written exception."
     )
+    if waiting := unfixed(report):
+        print("High or critical without a fix; each needs an entry in security-exceptions.yml:")
+        print(*waiting, sep="\n")
     if found:
+        print("High or critical with a fix:")
         print(*found, sep="\n")
         raise Failed("the image has vulnerabilities that can be fixed")
 
