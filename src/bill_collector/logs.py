@@ -3,13 +3,19 @@
 This project's own messages must be constant text or go through :class:`SafeLogger`. Of an
 exception only its type and this project's frames are written, and of another library's
 message only the first line of its template.
+
+What a stranger can cause by sending requests is limited in number, so that nobody can fill the
+disk without signing in.
 """
 
 import logging
 import sys
+import threading
 import traceback
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import TextIO
 
 _PACKAGE = Path(__file__).parent
@@ -23,6 +29,12 @@ _TEMPLATE_LIMIT = 200
 _THIRD_PARTY = ("httpx", "httpcore", "sqlalchemy", "asyncio", "uvicorn.access")
 # Their progress reports say nothing once the values are left out of them.
 _NOISY = ("alembic", "uvicorn.error")
+
+# Our own messages are written on purpose and are few, except for this module's: it writes one
+# for each request that fails.
+_LIMITED = "bill_collector.web.shield"
+_MOST = 10
+_PERIOD = 3600.0  # seconds; the text of the message says an hour
 
 
 def _escape(text: str) -> str:
@@ -111,6 +123,48 @@ def _foreign_message(record: logging.LogRecord) -> str:
     return record.msg.partition("\n")[0][:_TEMPLATE_LIMIT]
 
 
+@dataclass(slots=True)
+class _Count:
+    since: float
+    written: int = 0
+    left_out: int = 0
+
+
+class _Limit(logging.Filter):
+    """Lets only so many messages through from the same place in the code within an hour.
+
+    Counting by place keeps the table small, whatever the messages say.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._counts: dict[tuple[str, int], _Count] = {}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if _is_ours(record.name) and record.name != _LIMITED:
+            return True
+        with self._lock:
+            return self._count(record)
+
+    def _count(self, record: logging.LogRecord) -> bool:
+        now, place = monotonic(), (record.pathname, record.lineno)
+        count = self._counts.get(place)
+        note = ""
+        if count is None or now - count.since >= _PERIOD:
+            if count and count.left_out:
+                note = f" ({count.left_out} of these were left out before)"
+            count = self._counts[place] = _Count(now)
+        if count.written >= _MOST:
+            count.left_out += 1
+            return False
+        count.written += 1
+        if count.written == _MOST:
+            note = " (more of these are left out for an hour)"
+        record.limit_note = note
+        return True
+
+
 class _Formatter(logging.Formatter):
     """One line per record. Ignores the traceback text other formatters may have cached."""
 
@@ -119,7 +173,7 @@ class _Formatter(logging.Formatter):
         line = f"{self.formatTime(record)} {record.levelname} {record.name} {_escape(message)}"
         if record.exc_info and record.exc_info[1] is not None:
             line += f" [{_describe(record.exc_info[1])}]"
-        return line
+        return line + getattr(record, "limit_note", "")
 
 
 def configure_logging(level: int = logging.INFO, stream: TextIO | None = None) -> None:
@@ -129,6 +183,7 @@ def configure_logging(level: int = logging.INFO, stream: TextIO | None = None) -
     """
     handler = logging.StreamHandler(stream or sys.stderr)
     handler.setFormatter(_Formatter())
+    handler.addFilter(_Limit())
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)

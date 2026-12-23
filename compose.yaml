@@ -121,6 +121,15 @@ services:
     restart: unless-stopped
     # Stopping waits for running checks, so that a renewed login is not lost.
     stop_grace_period: 30s
+    # It needed at most about 220 MiB in a test with many sign-ins and connections at once. If the
+    # log ends suddenly and "docker inspect" says OOMKilled, raise this, for example to 1g.
+    mem_limit: 512m
+    # At most 30 MB of log. The oldest lines go first.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

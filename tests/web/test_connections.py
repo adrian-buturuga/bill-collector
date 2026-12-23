@@ -1,6 +1,8 @@
 """What a visitor can do to the real server without ever finishing a request."""
 
 import asyncio
+import io
+import logging
 import socket
 import threading
 import time
@@ -15,6 +17,7 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
 from bill_collector.config import Settings
+from bill_collector.logs import configure_logging
 from bill_collector.web import connections
 from bill_collector.web.app import server_config
 
@@ -144,3 +147,35 @@ def test_there_is_a_limit_and_it_is_not_for_ever(connect: Connect) -> None:
     finally:
         for client in waiting:
             client.close()
+
+
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        GOOD.replace(b"\r\n\r\n", b"\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n"),
+        GOOD.replace(b"localhost", b"other.example").replace(
+            b"\r\n\r\n",
+            b"\r\nOrigin: https://other.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n",
+        ),
+        b"\x00\r\n\r\n",
+    ],
+    ids=["upgrade", "websocket", "malformed"],
+)
+def test_strangers_cannot_fill_the_log(connect: Connect, request_text: bytes) -> None:
+    root, stream = logging.getLogger(), io.StringIO()
+    before = (root.level, list(root.handlers))
+    configure_logging(stream=stream)
+    try:
+        for _ in range(100):
+            with closing(connect()) as client:
+                client.sendall(request_text)
+                client.shutdown(socket.SHUT_WR)
+                assert received(client).startswith(b"HTTP/1.1 ")
+    finally:
+        root.setLevel(before[0])
+        root.handlers = before[1]
+    lines = stream.getvalue().splitlines()
+    # It must still be possible to see that it happened.
+    assert 0 < len(lines) <= 20
+    assert any("left out" in line for line in lines)

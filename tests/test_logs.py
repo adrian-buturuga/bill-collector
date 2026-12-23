@@ -214,3 +214,39 @@ def test_a_failing_str_does_not_reach_logging_error_report(
     logging.getLogger("bill_collector.test").warning(message, *args)
     assert "WARNING" in output.getvalue()
     assert "s3cret" not in output.getvalue() + capsys.readouterr().err
+
+
+def test_a_library_cannot_be_made_to_fill_the_log(
+    output: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1000.0
+    monkeypatch.setattr("bill_collector.logs.monotonic", lambda: now)
+    logger = logging.getLogger("uvicorn.error")
+
+    def flood(times: int) -> list[str]:
+        output.truncate(0)
+        output.seek(0)
+        for number in range(times):
+            logger.warning(f"refused {number}")
+        logger.warning("something else")
+        return output.getvalue().splitlines()
+
+    lines = flood(5000)
+    assert len(lines) == 11
+    assert "refused 0" in lines[0]
+    assert lines[9].endswith("(more of these are left out for an hour)")
+    assert "something else" in lines[10]
+
+    now += 3601
+    lines = flood(3)
+    assert len(lines) == 4
+    assert lines[0].endswith("refused 0 (4990 of these were left out before)")
+    assert "left out" not in lines[1]
+
+
+def test_failed_requests_are_limited_but_our_own_events_are_not(output: io.StringIO) -> None:
+    for _ in range(50):
+        logging.getLogger("bill_collector.web.shield").error("request failed")
+        SafeLogger().info("sign-in succeeded")
+    assert output.getvalue().count("request failed") == 10
+    assert output.getvalue().count("sign-in succeeded") == 50

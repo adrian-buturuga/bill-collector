@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 COMPOSE = Path(__file__).parents[1] / "compose.yaml"
 
@@ -50,3 +51,12 @@ def test_the_copy_commands_never_replace_a_copy(tmp_path: Path) -> None:
         target_path.write_text("the last good key")
         subprocess.run([shell, "-c", command], cwd=home, env={"HOME": str(home)}, check=False)
         assert target_path.read_text() == "the last good key", command
+
+
+def test_neither_the_log_nor_the_memory_can_grow_without_end() -> None:
+    service = yaml.safe_load(COMPOSE.read_text("utf-8"))["services"]["bill-collector"]
+    assert service["logging"] == {
+        "driver": "json-file",
+        "options": {"max-size": "10m", "max-file": "3"},
+    }
+    assert service["mem_limit"] == "512m"
