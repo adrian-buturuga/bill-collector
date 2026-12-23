@@ -1,0 +1,198 @@
+import asyncio
+import io
+import logging
+from collections.abc import Callable, Iterator
+
+import httpx
+import pytest
+
+from bill_collector.domain.money import Money
+from bill_collector.logs import SafeLogger, configure_logging
+
+THIRD_PARTY = ("httpx", "httpcore", "sqlalchemy", "asyncio", "uvicorn.access")
+
+
+@pytest.fixture(autouse=True)
+def restore_logging() -> Iterator[None]:
+    names = ("", "uvicorn", "uvicorn.error", "sqlalchemy.engine", *THIRD_PARTY)
+    saved = {}
+    for name in names:
+        logger = logging.getLogger(name)
+        saved[name] = (logger.level, list(logger.handlers), logger.propagate)
+    yield
+    for name, (level, handlers, propagate) in saved.items():
+        logger = logging.getLogger(name)
+        logger.setLevel(level)
+        logger.handlers = handlers
+        logger.propagate = propagate
+
+
+@pytest.fixture
+def output() -> io.StringIO:
+    stream = io.StringIO()
+    configure_logging(logging.DEBUG, stream)
+    return stream
+
+
+def status_error() -> httpx.HTTPStatusError:
+    request = httpx.Request(
+        "POST",
+        "https://ppcenergy.ro/login?token=query-s3cret",
+        headers={"Authorization": "Bearer header-s3cret"},
+        content=b"body-s3cret",
+    )
+    response = httpx.Response(500, request=request, content=b"response-s3cret")
+    return httpx.HTTPStatusError(f"error for {request.url}", request=request, response=response)
+
+
+def raise_status_error() -> None:
+    try:
+        raise KeyError("cause-s3cret")
+    except KeyError as cause:
+        raise status_error() from cause
+
+
+@pytest.mark.parametrize("name", ["bill_collector.test", "uvicorn.error", "asyncio"])
+def test_exceptions_are_logged_without_their_message(output: io.StringIO, name: str) -> None:
+    try:
+        raise_status_error()
+    except httpx.HTTPStatusError:
+        logging.getLogger(name).exception("check failed")
+    text = output.getvalue()
+    assert "HTTPStatusError" in text and "KeyError" in text and "check failed" in text
+    assert "s3cret" not in text and "ppcenergy" not in text
+    assert text.count("\n") == 1
+
+
+def test_project_frames_are_named(output: io.StringIO) -> None:
+    try:
+        Money.parse("s3cret", "RON", decimal=",")
+    except ValueError:
+        logging.getLogger("bill_collector.test").exception("parse failed")
+    text = output.getvalue()
+    assert "ValueError at domain/money.py:" in text
+    assert "s3cret" not in text and "test_logs" not in text
+
+
+def test_exception_passed_as_message_or_argument(output: io.StringIO) -> None:
+    log = logging.getLogger("bill_collector.test")
+    log.error("failed: %s", status_error())
+    log.error(status_error())
+    assert "s3cret" not in output.getvalue()
+    assert output.getvalue().count("HTTPStatusError") == 2
+
+
+def test_third_party_messages_keep_only_the_first_line_of_the_template(
+    output: io.StringIO,
+) -> None:
+    log = logging.getLogger("asyncio")
+    log.error("Task exception was never retrieved\nfuture: <Task s3cret>")
+    log.error("request %s failed", "s3cret")
+    log.error({"s3cret": 1})
+    assert "Task exception was never retrieved" in output.getvalue()
+    assert "s3cret" not in output.getvalue()
+
+
+def test_asyncio_unretrieved_exception(output: io.StringIO) -> None:
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        loop.call_exception_handler({"message": "boom", "exception": status_error()})
+
+    asyncio.run(run())
+    assert "boom" in output.getvalue() and "s3cret" not in output.getvalue()
+
+
+@pytest.mark.parametrize("root", [logging.DEBUG, logging.INFO, logging.ERROR])
+def test_third_party_loggers_are_never_chatty(root: int) -> None:
+    logging.getLogger("uvicorn.access").addHandler(logging.StreamHandler(io.StringIO()))
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.DEBUG)
+    configure_logging(root, io.StringIO())
+    for name in (*THIRD_PARTY, "sqlalchemy.engine"):
+        assert logging.getLogger(name).getEffectiveLevel() == max(root, logging.WARNING), name
+    assert logging.getLogger("uvicorn.access").handlers == []
+
+
+def test_configure_logging_twice_writes_once(output: io.StringIO) -> None:
+    second = io.StringIO()
+    configure_logging(logging.INFO, second)
+    logging.getLogger("bill_collector.test").warning("once")
+    assert second.getvalue().count("once") == 1 and output.getvalue() == ""
+
+
+@pytest.mark.parametrize(
+    "name, message",
+    [
+        (
+            "bill_collector.vault",
+            "could not finish the key rotation in the keychain; will try again",
+        ),
+        (
+            "bill_collector.storage.repo",
+            "data folder belongs to another user and is open to others; mode unchanged",
+        ),
+    ],
+)
+def test_project_warnings_get_through(output: io.StringIO, name: str, message: str) -> None:
+    logging.getLogger(name).warning(message)
+    assert message in output.getvalue()
+
+
+def test_a_bad_log_call_does_not_print_its_arguments(capsys: pytest.CaptureFixture[str]) -> None:
+    # Configured here, so that pytest's own capturing handler is not there to object.
+    output = io.StringIO()
+    configure_logging(logging.DEBUG, output)
+    logging.getLogger("bill_collector.test").warning("%d bills", "s3cret")
+    assert "%d bills" in output.getvalue()
+    assert "s3cret" not in output.getvalue() + capsys.readouterr().err
+
+
+def safe(strict: bool) -> SafeLogger:
+    return SafeLogger(logging.getLogger("bill_collector.test"), strict=strict)
+
+
+def test_allowed_fields(output: io.StringIO) -> None:
+    safe(True).info(
+        "checked",
+        account="a1",
+        connector="ppc",
+        category=None,
+        outcome="ok",
+        duration_ms=12,
+        bills=3,
+        status=200,
+        attempt=1,
+    )
+    assert (
+        "checked account=a1 connector=ppc category=None outcome=ok duration_ms=12 bills=3 "
+        "status=200 attempt=1" in output.getvalue()
+    )
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda log: log.info("checked", address="s3cret"),
+        lambda log: log.info("checked", account=status_error()),
+    ],
+    ids=["field name", "value type"],
+)
+def test_other_fields_raise_when_strict_and_are_dropped_otherwise(
+    output: io.StringIO, call: Callable[[SafeLogger], None]
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        call(safe(True))
+    assert "s3cret" not in str(caught.value)
+    assert output.getvalue() == ""
+    call(safe(False))
+    assert "checked" in output.getvalue() and "s3cret" not in output.getvalue()
+
+
+def test_values_cannot_forge_lines_or_fields(output: io.StringIO) -> None:
+    safe(True).info("checked\nforged", account="a\r\nERROR forged\x1b[2K\u2028", outcome="x" * 200)
+    safe(True).info("checked", account='a" outcome=ok')
+    lines = output.getvalue().split("\n")
+    assert len(lines) == 3 and lines[2] == ""
+    assert "\x1b" not in output.getvalue() and "\u2028" not in output.getvalue()
+    assert r"a\r\nERROR forged" in lines[0]
+    assert "x" * 64 in lines[0] and "x" * 65 not in lines[0]
+    assert r'account="a\" outcome=ok"' in lines[1]

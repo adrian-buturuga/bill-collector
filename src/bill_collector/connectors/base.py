@@ -1,0 +1,160 @@
+"""The contract between the application and a provider connector.
+
+Errors never carry response content, URLs or credentials: they have no message of their own
+beyond a fixed key, and their ``__cause__`` and ``__context__`` are always ``None``.
+"""
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from enum import StrEnum, auto
+from typing import Any, Literal, Protocol
+
+import httpx
+
+from bill_collector.domain.bills import LocationFacts
+from bill_collector.logs import SafeLogger
+
+type Credentials = dict[str, str]
+type Reply = str
+Session = dict[str, Any]
+
+_DETAIL_KEY = re.compile(r"[a-z][a-z0-9_.]{0,63}")
+
+
+@dataclass(frozen=True, slots=True)
+class Field:
+    """One value the owner enters to connect an account."""
+
+    name: str
+    label_key: str
+    secret: bool
+    required: bool = True
+    pattern: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Manifest:
+    """What a connector is, which hosts it may reach and what it needs."""
+
+    id: str
+    name: str
+    hosts: frozenset[str]
+    fields: tuple[Field, ...]
+    interactive_login: bool = False
+    keep_alive: timedelta | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Challenge:
+    """A sign-in step that needs a person."""
+
+    kind: Literal["choice", "code", "paste"]
+    prompt_key: str
+    options: tuple[tuple[str, str], ...] = ()
+    state: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """What a provider reports now. ``complete`` is false if anything could not be read."""
+
+    locations: tuple[LocationFacts, ...]
+    complete: bool
+
+
+class ErrorCategory(StrEnum):
+    """Why a connector could not do its work."""
+
+    INVALID_CREDENTIALS = auto()
+    ACTION_REQUIRED = auto()
+    RATE_LIMITED = auto()
+    BLOCKED = auto()
+    PROVIDER_UNAVAILABLE = auto()
+    FORMAT_CHANGED = auto()
+
+
+class _Unchained(Exception):
+    """An exception that cannot drag along the one it was raised from.
+
+    An underlying error may quote a response, a URL or a password. ``raise ... from`` and
+    implicit chaining still store it, but nothing that reads the attributes can see it.
+    """
+
+    @property
+    def __cause__(self) -> None:
+        return None
+
+    @__cause__.setter
+    def __cause__(self, value: BaseException | None) -> None:
+        pass
+
+    @property
+    def __context__(self) -> None:
+        return None
+
+    @__context__.setter
+    def __context__(self, value: BaseException | None) -> None:
+        pass
+
+
+class ConnectorError(_Unchained):
+    """A failure with a fixed category and a translation key that describes it."""
+
+    def __init__(self, category: ErrorCategory, detail_key: str) -> None:
+        """``detail_key`` is a fixed key such as ``response_too_large``, never provider text."""
+        if not _DETAIL_KEY.fullmatch(detail_key):
+            raise ValueError("detail_key must be a short lowercase key")
+        super().__init__(category, detail_key)
+        self.category = category
+        self.detail_key = detail_key
+
+    def __str__(self) -> str:
+        """Show the category and the key."""
+        return f"{self.category}: {self.detail_key}"
+
+
+class SessionExpired(_Unchained):
+    """The session no longer works. An internal signal, never stored as a category."""
+
+    def __init__(self) -> None:
+        """Take no message, so that none can leak."""
+        super().__init__()
+
+
+@dataclass(slots=True)
+class Context:
+    """What a connector is given for one operation."""
+
+    http: httpx.AsyncClient
+    log: SafeLogger
+    now: Callable[[], datetime]
+    save_session: Callable[[Session], None]
+
+
+class Connector(Protocol):
+    """A provider connector.
+
+    Failures are raised as :class:`ConnectorError` or :class:`SessionExpired`. A connector
+    calls ``ctx.save_session`` as soon as a provider replaces a token, before its next
+    request. All requests go through ``ctx.http``.
+    """
+
+    manifest: Manifest
+
+    async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
+        """Sign in, or say what a person has to do next."""
+        ...
+
+    async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
+        """Continue a sign-in. A wrong reply raises and the challenge can be tried again."""
+        ...
+
+    async def refresh(self, ctx: Context, session: Session) -> Session:
+        """Renew a session; raise :class:`SessionExpired` if that is not possible or supported."""
+        ...
+
+    async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        """Read the locations and bills."""
+        ...

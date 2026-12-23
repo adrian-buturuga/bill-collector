@@ -1,0 +1,174 @@
+"""The only way connectors reach the network, and the error mapping they share."""
+
+import zlib
+from typing import Any, Protocol, cast, runtime_checkable
+
+import httpx
+
+from bill_collector.connectors.base import Connector, ConnectorError, ErrorCategory
+
+BODY_LIMIT = 5 * 1024 * 1024
+_TIMEOUT_SECONDS = 30.0
+_MAX_REDIRECTS = 5
+_COMPRESSED = frozenset({"gzip", "x-gzip", "deflate"})
+
+
+def _normalise(host: str) -> str:
+    return host.lower().removesuffix(".")
+
+
+def _unreadable(detail_key: str) -> ConnectorError:
+    return ConnectorError(ErrorCategory.FORMAT_CHANGED, detail_key)
+
+
+def _decoder(response: httpx.Response) -> "zlib._Decompress | None":
+    encoding = response.headers.get("content-encoding", "").strip().lower()
+    if encoding in ("", "identity"):
+        return None
+    if encoding not in _COMPRESSED:
+        raise _unreadable("unsupported_encoding")
+    # Adding 32 makes zlib recognise both the gzip and the zlib header.
+    return zlib.decompressobj(zlib.MAX_WBITS + 32)
+
+
+async def _read_limited(response: httpx.Response) -> bytes:
+    """The decoded body, without ever holding much more than the limit."""
+    decoder = _decoder(response)
+    body = bytearray()
+    received = 0
+    async for chunk in cast(httpx.AsyncByteStream, response.stream):
+        received += len(chunk)
+        if decoder is not None:
+            try:
+                chunk = decoder.decompress(chunk, BODY_LIMIT + 1 - len(body))
+            except zlib.error:
+                raise _unreadable("broken_encoding") from None
+        body += chunk
+        if max(received, len(body)) > BODY_LIMIT:
+            raise _unreadable("response_too_large")
+    if decoder is not None and received and (not decoder.eof or decoder.unused_data):
+        raise _unreadable("broken_encoding")
+    return bytes(body)
+
+
+class _Guard(httpx.AsyncBaseTransport):
+    """Checks every request, including each redirect, and limits every response."""
+
+    def __init__(self, hosts: frozenset[str], inner: httpx.AsyncBaseTransport) -> None:
+        self._hosts = frozenset(map(_normalise, hosts))
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        allowed = _normalise(url.raw_host.decode("ascii")) in self._hosts
+        # httpx leaves out the port when it is the scheme's default.
+        if url.scheme != "https" or url.port not in (None, 443) or not allowed:
+            raise _unreadable("host_not_allowed")
+        # Neither may name a server other than the one that was just checked.
+        request.headers["host"] = url.netloc.decode("ascii")
+        request.extensions.pop("sni_hostname", None)
+        request.headers["accept-encoding"] = "gzip, deflate"
+        response = await self._inner.handle_async_request(request)
+        try:
+            body = await _read_limited(response)
+        finally:
+            await cast(httpx.AsyncByteStream, response.stream).aclose()
+        headers = response.headers.copy()
+        for name in ("content-encoding", "content-length", "transfer-encoding"):
+            headers.pop(name, None)
+        return httpx.Response(
+            response.status_code, headers=headers, content=body, extensions=response.extensions
+        )
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def restricted_client(
+    hosts: frozenset[str], *, transport: httpx.AsyncBaseTransport | None = None
+) -> httpx.AsyncClient:
+    """A client that only speaks HTTPS to exactly these hosts, on port 443.
+
+    Proxy and netrc settings of the environment are ignored. ``transport`` is for simulated
+    responses; the checks apply to it as well. A client keeps cookies, so each account
+    needs its own.
+    """
+    if transport is None:
+        transport = httpx.AsyncHTTPTransport(verify=True, trust_env=False)
+    return httpx.AsyncClient(
+        transport=_Guard(hosts, transport),
+        timeout=_TIMEOUT_SECONDS,
+        follow_redirects=True,
+        max_redirects=_MAX_REDIRECTS,
+        trust_env=False,
+    )
+
+
+@runtime_checkable
+class SuppliesTransport(Protocol):
+    """A connector that answers its own requests, without a network."""
+
+    @property
+    def transport(self) -> httpx.AsyncBaseTransport:
+        """What replaces the network."""
+        ...
+
+
+def client_for(connector: Connector) -> httpx.AsyncClient:
+    """The client to put in a connector's context.
+
+    Only a connector whose hosts are all under ``.invalid``, which never exist, may bring
+    its own transport; a real one could use that to switch off TLS verification.
+    """
+    hosts = connector.manifest.hosts
+    transport = None
+    if isinstance(connector, SuppliesTransport) and all(h.endswith(".invalid") for h in hosts):
+        transport = connector.transport
+    return restricted_client(hosts, transport=transport)
+
+
+def _status_category(status: int) -> ErrorCategory | None:
+    """``None`` for success and for 401 and 403, whose meaning depends on the connector."""
+    if 200 <= status < 300 or status in (401, 403):
+        return None
+    if status == 429:
+        return ErrorCategory.RATE_LIMITED
+    if status == 408 or status >= 500:
+        return ErrorCategory.PROVIDER_UNAVAILABLE
+    return ErrorCategory.FORMAT_CHANGED
+
+
+async def send(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+    data: dict[str, str] | None = None,
+    json: Any = None,
+) -> httpx.Response:
+    """Make a request, turning failures into :class:`ConnectorError`.
+
+    The response is a success, a 401 or a 403; the connector decides what the last two mean.
+    """
+    try:
+        response = await client.request(
+            method, url, params=params, headers=headers, data=data, json=json
+        )
+    except httpx.TransportError:
+        raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error") from None
+    except (httpx.HTTPError, httpx.InvalidURL):
+        raise _unreadable("bad_response") from None
+    category = _status_category(response.status_code)
+    if category is not None:
+        raise ConnectorError(category, "http_status")
+    return response
+
+
+def parse_json(response: httpx.Response) -> Any:
+    """The body as JSON; anything else means the provider's format changed."""
+    try:
+        return response.json()
+    except (ValueError, RecursionError):
+        raise _unreadable("not_json") from None
