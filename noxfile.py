@@ -2,6 +2,9 @@
 
 Sessions run in the already active environment and do not depend on each other,
 so they can also be run one by one or in parallel.
+
+CI runs these same sessions. Those not in the default gate need Docker or take long:
+``python -m uv run nox -s secrets semgrep hadolint actionlint scan image wheel``.
 """
 
 import sys
@@ -63,11 +66,55 @@ def security(session: nox.Session) -> None:
     """Scan the code and the dependencies for known security problems."""
     sources = [name for name in ("src", "tools") if Path(name).is_dir()]
     _module(session, "bandit", "--recursive", "--severity-level", "medium", *sources)
+    # Fails on an exception that is incomplete or has expired.
+    listed = session.run(
+        sys.executable, "tools/check_exceptions.py", "--list", "pip-audit", silent=True
+    )
+    ignored = [f"--ignore-vuln={found}" for found in str(listed or "").split()]
     # The project itself is installed in editable mode and is not on PyPI.
-    _module(session, "pip_audit", "--skip-editable")
+    _module(session, "pip_audit", "--skip-editable", *ignored)
 
 
 @nox.session
 def docs(session: nox.Session) -> None:
     """Build the documentation, treating warnings as errors."""
     _module(session, "mkdocs", "build", "--strict")
+
+
+@nox.session
+def secrets(session: nox.Session) -> None:
+    """Scan the whole Git history for secrets (Docker)."""
+    session.run(sys.executable, "tools/scan.py", "secrets")
+
+
+@nox.session
+def semgrep(session: nox.Session) -> None:
+    """Static analysis with Semgrep (Docker)."""
+    session.run(sys.executable, "tools/scan.py", "semgrep")
+
+
+@nox.session
+def hadolint(session: nox.Session) -> None:
+    """Lint the Dockerfile (Docker)."""
+    session.run(sys.executable, "tools/scan.py", "hadolint")
+
+
+@nox.session
+def actionlint(session: nox.Session) -> None:
+    """Lint the GitHub workflows (Docker)."""
+    session.run(sys.executable, "tools/scan.py", "actionlint")
+
+
+@nox.session
+def scan(session: nox.Session) -> None:
+    """Build the image, list its packages, scan and start it (Docker).
+
+    For another processor: ``nox -s scan -- --platform linux/arm64``.
+    """
+    session.run(sys.executable, "tools/scan.py", "image", *session.posargs)
+
+
+@nox.session
+def wheel(session: nox.Session) -> None:
+    """Build the wheel, install it into an empty environment and start it."""
+    session.run(sys.executable, "tools/smoke.py")

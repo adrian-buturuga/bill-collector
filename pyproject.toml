@@ -47,8 +47,10 @@ dev = [
     "pip-audit>=2.8",
     "pytest>=8",
     "pytest-cov>=6",
+    "pyyaml>=6",
     "ruff>=0.9",
     "types-defusedxml>=0.7",
+    "types-pyyaml>=6",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -60,7 +62,7 @@ include = ["/src", "/tests", "/tools", "/alembic.ini"]
 [tool.ruff]
 target-version = "py313"
 line-length = 100
-src = ["src", "tests", "tools/discovery"]
+src = ["src", "tests", "tools", "tools/discovery"]
 # Markdown code blocks are illustrations, not code to lint or reformat.
 extend-exclude = ["*.md"]
 
@@ -74,6 +76,9 @@ max-complexity = 10
 # Tests need no docstrings, pytest is built around plain asserts (S101), and the commands that
 # tests start are fixed in the tests themselves (S603).
 "tests/**" = ["D1", "S101", "S603"]
+# These start git, gh, docker and uv with commands written in the script; nothing from outside
+# becomes a command.
+"tools/{release_check,scan,smoke}.py" = ["S603"]
 "src/bill_collector/storage/migrations/**" = ["D1"]
 
 [tool.mypy]
@@ -85,7 +90,7 @@ plugins = ["pydantic.mypy"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # The discovery scripts are run as files, not installed.
-pythonpath = ["tools/discovery"]
+pythonpath = ["tools", "tools/discovery"]
 # The image tests build and start containers, which takes minutes: python -m uv run nox -s image
 addopts = ["--strict-markers", "--strict-config", "-m", "not image"]
 markers = ["image: builds the Docker image and starts containers"]

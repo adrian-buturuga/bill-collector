@@ -1,0 +1,10 @@
+# Known vulnerabilities that are accepted for a while, each with a written reason.
+# tools/check_exceptions.py checks this file; pip-audit and Grype get their ignore lists from it.
+# An entry expires at most 180 days ahead. After that the checks fail until it is decided again.
+#
+#   - id: CVE-2026-12345            # or GHSA-xxxx-xxxx-xxxx, or PYSEC-2026-1
+#     scanner: grype                # or pip-audit
+#     reason: Why it is accepted, and why there is no other way for now.
+#     owner: who looks at it again  # a role or a handle, no email address
+#     expires: 2027-01-31
+exceptions: []

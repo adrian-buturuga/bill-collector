@@ -1,0 +1,198 @@
+"""The scripts that decide whether a workflow passes. Each must fail when in doubt."""
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import ci_gate
+import release_check
+import sarif_gate
+import scan
+
+ALL_GOOD = {name: {"result": "success"} for name in ("checks", "codeql", "dependency-review")}
+
+
+def gate(results: dict[str, str], *, event: str = "pull_request", private: str = "false") -> int:
+    needs = {**ALL_GOOD, **{name: {"result": result} for name, result in results.items()}}
+    environment = {"NEEDS": json.dumps(needs), "EVENT": event, "PRIVATE": private}
+    return ci_gate.main(environment)
+
+
+def test_the_gate_passes_when_everything_succeeded() -> None:
+    assert gate({}) == 0
+
+
+@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", "", "neutral"])
+def test_the_gate_needs_success(result: str) -> None:
+    assert gate({"checks": result}) == 1
+
+
+def test_only_deliberate_skips_pass(capsys: pytest.CaptureFixture[str]) -> None:
+    skipped = {"codeql": "skipped", "dependency-review": "skipped"}
+    assert gate(skipped, private="true") == 0
+    assert "private" in capsys.readouterr().out
+    assert gate(skipped) == 1
+    assert gate({"codeql": "skipped"}, event="push") == 1
+    assert gate({"dependency-review": "skipped"}, event="push") == 0
+    assert gate(skipped, private="") == 1
+    assert gate({"codeql": "failure"}, private="true") == 1
+
+
+@pytest.mark.parametrize("needs", ["", "{}", "[]", "nonsense", '{"checks": {}}'])
+def test_the_gate_fails_without_results(needs: str) -> None:
+    assert ci_gate.main({"NEEDS": needs, "EVENT": "push", "PRIVATE": "false"}) == 1
+
+
+def test_the_gate_writes_a_summary(tmp_path: Path) -> None:
+    summary = tmp_path / "summary.md"
+    environment = {
+        "NEEDS": json.dumps(ALL_GOOD | {"codeql": {"result": "skipped"}}),
+        "EVENT": "push",
+        "PRIVATE": "true",
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    assert ci_gate.main(environment) == 0
+    assert "| codeql | skipped | the repository is private |" in summary.read_text("utf-8")
+
+
+def sarif(folder: Path, *results: dict[str, Any], score: str | None = "8.8") -> Path:
+    properties = {} if score is None else {"security-severity": score}
+    rules = [{"id": "py/injection", "properties": properties}]
+    run: dict[str, Any] = {"tool": {"driver": {"name": "CodeQL"}, "extensions": [{"rules": rules}]}}
+    run["results"] = list(results)
+    (folder / "python.sarif").write_text(json.dumps({"runs": [run]}))
+    return folder
+
+
+FOUND = {"ruleId": "py/injection", "level": "warning", "message": {"text": "x"}}
+
+
+@pytest.mark.parametrize(("score", "code"), [("7.0", 1), ("9.8", 1), ("6.9", 0)])
+def test_a_high_severity_finding_fails(tmp_path: Path, score: str, code: int) -> None:
+    assert sarif_gate.main([str(sarif(tmp_path, FOUND, score=score))]) == code
+
+
+def test_an_error_without_a_score_and_an_unknown_rule_fail(tmp_path: Path) -> None:
+    assert sarif_gate.main([str(sarif(tmp_path, {**FOUND, "level": "error"}, score=None))]) == 1
+    assert sarif_gate.main([str(sarif(tmp_path, FOUND, score=None))]) == 0
+    assert sarif_gate.main([str(sarif(tmp_path, {**FOUND, "ruleId": "py/other"}))]) == 1
+
+
+def test_no_findings_pass_but_no_report_fails(tmp_path: Path) -> None:
+    assert sarif_gate.main([str(tmp_path)]) == 1
+    assert sarif_gate.main([str(sarif(tmp_path))]) == 0
+    (tmp_path / "python.sarif").write_text('{"runs": []}')
+    assert sarif_gate.main([str(tmp_path)]) == 1
+
+
+def release(
+    *,
+    tag: str = "v0.1.0",
+    ref: str = "refs/tags/v0.1.0",
+    private: str = "false",
+    on_main: int = 0,
+    answer: int = 0,
+    issues: str = "[]",
+) -> int:
+    def run(command: list[str]) -> subprocess.CompletedProcess[str]:
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, on_main, "", "")
+        assert "labels=release-blocker" in command[-1] and "state=open" in command[-1]
+        return subprocess.CompletedProcess(command, answer, issues, "")
+
+    environment = {
+        "GITHUB_REF": ref,
+        "GITHUB_REF_NAME": tag,
+        "GITHUB_SHA": "0" * 40,
+        "GITHUB_REPOSITORY": "someone/bill-collector",
+        "PRIVATE": private,
+    }
+    return release_check.main(environment, run, version="0.1.0")
+
+
+def test_a_good_tag_without_blockers_is_released() -> None:
+    assert release() == 0
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"tag": "v0.2.0", "ref": "refs/tags/v0.2.0"},
+        {"tag": "0.1.0", "ref": "refs/tags/0.1.0"},
+        {"ref": "refs/heads/v0.1.0"},
+        {"on_main": 1},
+        {"on_main": 128},
+        {"private": "true"},
+        {"private": ""},
+        {"issues": '[{"number": 3}]'},
+        {"answer": 1},
+        {"answer": 1, "issues": "[]"},
+        {"issues": ""},
+        {"issues": '{"message": "Not Found"}'},
+    ],
+    ids=str,
+)
+def test_anything_else_stops_the_release(wrong: dict[str, Any]) -> None:
+    assert release(**wrong) == 1
+
+
+@pytest.mark.parametrize(
+    ("output", "good"),
+    [
+        ("INF 42 commits scanned.\nINF no leaks found", True),
+        ("INF 43 commits scanned.", True),
+        ("INF 41 commits scanned.", False),
+        ("INF 0 commits scanned.\nINF no leaks found", False),
+        ("ERR fatal: detected dubious ownership\nINF no leaks found", False),
+        ("", False),
+    ],
+)
+def test_a_secret_scan_that_saw_too_little_fails(output: str, good: bool) -> None:
+    assert (scan.history_problem(output, expected=42) is None) is good
+
+
+def finding(severity: str, state: str) -> dict[str, Any]:
+    vulnerability = {"id": "CVE-2026-0001", "severity": severity, "fix": {"state": state}}
+    return {"vulnerability": vulnerability, "artifact": {"name": "lib", "version": "1"}}
+
+
+@pytest.mark.parametrize(
+    ("severity", "state", "blocked"),
+    [
+        ("Critical", "fixed", 1),
+        ("High", "fixed", 1),
+        ("Medium", "fixed", 0),
+        ("High", "not-fixed", 0),
+        ("Critical", "unknown", 0),
+    ],
+)
+def test_only_serious_findings_with_a_fix_block(severity: str, state: str, blocked: int) -> None:
+    report = {"matches": [finding(severity, state)]}
+    assert len(scan.blocking(report)) == blocked
+
+
+@pytest.mark.parametrize(
+    ("severity", "blocked"),
+    [
+        ("ERROR", 1),
+        ("HIGH", 1),
+        ("CRITICAL", 1),
+        ("?", 1),
+        ("WARNING", 0),
+        ("MEDIUM", 0),
+        ("LOW", 0),
+        ("INFO", 0),
+    ],
+)
+def test_only_high_severity_findings_of_semgrep_block(severity: str, blocked: int) -> None:
+    result = {
+        "check_id": "a.rule",
+        "path": "src/x.py",
+        "start": {"line": 3},
+        "extra": {"severity": severity},
+    }
+    high, other = scan.semgrep_findings({"results": [result]})
+    assert (len(high), len(other)) == (blocked, 1 - blocked)

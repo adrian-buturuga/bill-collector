@@ -1,0 +1,16 @@
+# Updates arrive as pull requests, and pass the same checks as any other change.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+  # The base images, and the images of the scanners in tools/scanners/Dockerfile.
+  - package-ecosystem: docker
+    directories: [/, /tools/scanners]
+    schedule:
+      interval: weekly
