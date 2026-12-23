@@ -1,0 +1,559 @@
+import json
+from collections.abc import Iterator
+from dataclasses import FrozenInstanceError, asdict
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import Engine, event
+
+from bill_collector.domain.bills import BillFacts, BillStatus, DueGroup, LocationFacts
+from bill_collector.domain.money import Money
+from bill_collector.overview import (
+    BillRow,
+    Completeness,
+    HouseholdOverview,
+    NextStep,
+    build_overview,
+    month_view,
+)
+from bill_collector.storage.repo import (
+    Account,
+    AccountState,
+    NotFoundError,
+    Repo,
+    RunOutcome,
+    open_database,
+)
+
+NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def engine(tmp_path: Path) -> Iterator[Engine]:
+    engine = open_database(tmp_path)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def repo(engine: Engine) -> Repo:
+    return Repo(engine)
+
+
+def ron(minor: int) -> Money:
+    return Money(minor, "RON")
+
+
+def fact(
+    bill_id: str,
+    remaining: Money | None,
+    due: date | None = date(2026, 12, 28),
+    *,
+    issued: date | None = None,
+) -> BillFacts:
+    return BillFacts(bill_id, None, issued, due, remaining, remaining)
+
+
+def place(name: str, *bills: BillFacts, balance: Money | None = None) -> LocationFacts:
+    return LocationFacts(name, name, bills, balance)
+
+
+def add_account(repo: Repo, household_id: str, label: str = "Engie") -> Account:
+    return repo.add_account(household_id, "simulated", label, {})
+
+
+def run(
+    repo: Repo,
+    account: Account,
+    ago: timedelta = timedelta(),
+    outcome: RunOutcome = RunOutcome.OK,
+    category: str | None = None,
+) -> None:
+    run_id = repo.start_run(account.id, NOW - ago)
+    repo.finish_run(run_id, outcome, category, 0, NOW - ago)
+
+
+def connected(
+    repo: Repo, household_id: str, *places: LocationFacts, label: str = "Engie"
+) -> Account:
+    """An account that was just checked successfully."""
+    account = add_account(repo, household_id, label)
+    repo.save_locations(account.id, places, NOW)
+    run(repo, account)
+    repo.set_state(account.id, AccountState.OK)
+    return account
+
+
+def only(repo: Repo, now: datetime = NOW) -> HouseholdOverview:
+    (household,) = build_overview(repo, now).households
+    return household
+
+
+def ids(rows: tuple[BillRow, ...] | list[BillRow]) -> list[str]:
+    return [row.location_label for row in rows]
+
+
+def test_household_totals_add_up_to_the_overall_total(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    connected(repo, home.id, place("a", fact("1", ron(1000))))
+    connected(repo, parents.id, place("b", fact("2", ron(250), date(2026, 12, 1))))
+
+    overview = build_overview(repo, NOW)
+
+    assert [h.slug for h in overview.households] == ["home", "parents"]
+    assert [h.amounts.due_now for h in overview.households] == [{"RON": 1000}, {"RON": 250}]
+    assert overview.total.due_now == {"RON": 1250}
+    assert overview.total.outstanding == {"RON": 250}
+    assert overview.total.this_month == {"RON": 1000}
+    assert overview.completeness is Completeness.COMPLETE
+
+
+def test_one_account_counts_separately_in_two_households(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    account = connected(
+        repo, home.id, place("a", fact("1", ron(1000))), place("b", fact("2", ron(70)))
+    )
+    moved = next(item for item in repo.list_locations() if item.label == "b")
+    repo.assign_location(moved.id, parents.id)
+
+    first, second = build_overview(repo, NOW).households
+
+    assert [a.id for a in first.accounts] == [a.id for a in second.accounts] == [account.id]
+    assert [loc.label for loc in first.accounts[0].locations] == ["a"]
+    assert [loc.label for loc in second.accounts[0].locations] == ["b"]
+    assert first.accounts[0].amounts.due_now == first.amounts.due_now == {"RON": 1000}
+    assert second.accounts[0].amounts.due_now == second.amounts.due_now == {"RON": 70}
+    assert ids(first.bills) == ["a"]
+    assert ids(second.bills) == ["b"]
+    assert second.bills[0].household_slug == "parents"
+
+
+def test_shared_account_is_counted_once_overall(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    account = add_account(repo, home.id)
+    repo.save_locations(account.id, [place("a"), place("b")], NOW)
+    repo.assign_location(repo.list_locations()[0].id, parents.id)
+
+    overview = build_overview(repo, NOW)
+
+    assert overview.never_succeeded_accounts == 1
+    assert [h.never_succeeded_accounts for h in overview.households] == [1, 1]
+
+
+def test_failing_account_keeps_amounts_and_makes_only_its_household_stale(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    old = add_account(repo, home.id)
+    repo.save_locations(old.id, [place("a", fact("1", ron(1000)))], NOW)
+    run(repo, old, timedelta(hours=49))
+    run(repo, old, outcome=RunOutcome.FAILED, category="provider_unavailable")
+    repo.set_state(old.id, AccountState.FAILING)
+    connected(repo, parents.id, place("b", fact("2", ron(5))))
+
+    overview = build_overview(repo, NOW)
+    first, second = overview.households
+
+    assert first.amounts.due_now == {"RON": 1000}
+    assert first.completeness is Completeness.STALE
+    assert second.completeness is Completeness.COMPLETE
+    assert overview.completeness is Completeness.STALE
+    assert overview.stale_accounts == first.stale_accounts == 1
+    assert second.stale_accounts == 0
+    (account,) = first.accounts
+    assert account.last_success == NOW - timedelta(hours=49)
+    assert account.next_step is NextStep.WAIT
+    assert account.last_error == "provider_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("ago", "expected"),
+    [
+        (timedelta(hours=48), Completeness.COMPLETE),
+        (timedelta(hours=48, seconds=1), Completeness.STALE),
+        (-timedelta(days=1), Completeness.COMPLETE),
+        (-timedelta(days=1, seconds=1), Completeness.STALE),
+    ],
+)
+def test_age_limits(repo: Repo, ago: timedelta, expected: Completeness) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+    run(repo, account, ago)
+
+    assert only(repo).completeness is expected
+
+
+def test_a_new_success_replaces_one_from_a_wrong_clock(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+    run(repo, account, -timedelta(days=400))
+    run(repo, account)
+
+    assert only(repo).completeness is Completeness.COMPLETE
+    assert only(repo).accounts[0].last_success == NOW
+
+
+def test_partial_runs_do_not_refresh_the_age_however_many(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+    run(repo, account, timedelta(hours=60))
+    for hour in range(30, 0, -1):
+        run(repo, account, timedelta(hours=hour), RunOutcome.PARTIAL)
+
+    assert only(repo).completeness is Completeness.STALE
+    assert only(repo).accounts[0].last_success == NOW - timedelta(hours=60)
+
+
+def test_account_that_never_succeeded_makes_household_incomplete(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(repo, home.id, place("a", fact("1", ron(10))))
+    broken = add_account(repo, home.id, "PPC")
+    run(repo, broken, outcome=RunOutcome.PARTIAL)
+
+    overview = build_overview(repo, NOW)
+
+    assert overview.completeness is Completeness.INCOMPLETE
+    assert only(repo).completeness is Completeness.INCOMPLETE
+    assert overview.never_succeeded_accounts == 1
+    assert overview.total.due_now == {"RON": 10}
+
+
+def test_incomplete_outranks_stale(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    old = add_account(repo, home.id)
+    run(repo, old, timedelta(days=5))
+    add_account(repo, home.id, "PPC")
+
+    assert only(repo).completeness is Completeness.INCOMPLETE
+    assert only(repo).stale_accounts == 1
+
+
+def test_unknown_amount_makes_household_incomplete(repo: Repo) -> None:
+    connected(repo, repo.add_household("Home").id, place("a", fact("1", None)))
+
+    household = only(repo)
+
+    assert household.completeness is Completeness.INCOMPLETE
+    assert household.accounts[0].completeness is Completeness.INCOMPLETE
+    assert household.unknown_bills == 1
+    assert household.never_succeeded_accounts == 0
+    assert build_overview(repo, NOW).unknown_bills == 1
+
+
+def test_mismatch_is_flagged_but_complete(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(repo, home.id, place("a", fact("1", ron(100)), balance=ron(900)))
+
+    household = only(repo)
+
+    assert household.amounts.mismatch
+    assert household.completeness is Completeness.COMPLETE
+
+
+def test_no_accounts_is_neither_complete_nor_incomplete(repo: Repo) -> None:
+    empty = build_overview(repo, NOW)
+    assert empty.households == ()
+    assert empty.completeness is None
+    assert empty.total.due_now == {}
+
+    repo.add_household("Home")
+
+    assert build_overview(repo, NOW).completeness is None
+    assert only(repo).completeness is None
+
+
+def test_account_without_locations_in_a_household_is_not_covered_by_it(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    account = add_account(repo, home.id)
+    repo.save_locations(account.id, [place("a")], NOW)
+    repo.assign_location(repo.list_locations()[0].id, parents.id)
+
+    first, second = build_overview(repo, NOW).households
+
+    assert (first.accounts, first.completeness) == ((), None)
+    assert second.completeness is Completeness.INCOMPLETE
+
+
+@pytest.mark.parametrize(
+    ("state", "step"),
+    [
+        (AccountState.OK, NextStep.NONE),
+        (AccountState.ACTION_REQUIRED, NextStep.SIGN_IN),
+        (AccountState.INVALID_CREDENTIALS, NextStep.CHECK_CREDENTIALS),
+        (AccountState.FAILING, NextStep.WAIT),
+        (AccountState.NEW, NextStep.FIRST_CHECK),
+    ],
+)
+def test_next_step(repo: Repo, state: AccountState, step: NextStep) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+    repo.set_state(account.id, state)
+
+    assert only(repo).accounts[0].next_step is step
+
+
+def test_new_account_with_a_run_has_no_step(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+    repo.start_run(account.id, NOW)
+
+    assert only(repo).accounts[0].next_step is NextStep.NONE
+
+
+def test_an_interrupted_run_does_not_hide_the_last_error(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+    run(repo, account, timedelta(hours=1), RunOutcome.FAILED, "blocked")
+    run(repo, account, outcome=RunOutcome.INTERRUPTED)
+
+    assert only(repo).accounts[0].last_error == "blocked"
+
+
+def test_open_bills_are_most_urgent_first_and_paid_ones_left_out(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(
+        repo,
+        home.id,
+        place("unknown", fact("1", None, date(2026, 1, 1))),
+        place("later", fact("2", ron(1), date(2027, 2, 1))),
+        place("soon", fact("3", ron(1), date(2026, 12, 23))),
+        place("no-date", fact("4", ron(1), None)),
+        place("late", fact("5", ron(1), date(2026, 12, 2))),
+        place("later-still", fact("6", ron(1), date(2026, 11, 2))),
+        place("paid", fact("7", ron(0))),
+        place("by-hand", fact("8", ron(9))),
+    )
+    by_hand = next(b for b in repo.list_bills() if b.provider_bill_id == "8")
+    repo.set_manual_paid(by_hand.id, True, NOW)
+
+    household = only(repo)
+
+    assert ids(household.bills) == ["later-still", "late", "no-date", "soon", "later", "unknown"]
+    assert household.amounts.outstanding == {"RON": 3}
+    assert household.bills[3].status is BillStatus.UNPAID
+
+
+def test_bill_row_says_everything_about_the_bill(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = connected(
+        repo, home.id, place("a", fact("1", ron(10), issued=date(2026, 12, 2))), label="Digi"
+    )
+    (stored,) = repo.list_bills()
+
+    assert only(repo).bills == (
+        BillRow(
+            bill_id=stored.id,
+            household_slug="home",
+            household_name="Home",
+            account_id=account.id,
+            account_label="Digi",
+            connector="simulated",
+            location_id=stored.location_id,
+            location_label="a",
+            status=BillStatus.UNPAID,
+            total=ron(10),
+            remaining=ron(10),
+            issue_date=date(2026, 12, 2),
+            due_date=date(2026, 12, 28),
+            manually_paid=False,
+            last_seen=NOW,
+            counted=ron(10),
+            group=DueGroup.THIS_MONTH,
+        ),
+    )
+
+
+def test_visible_lines_add_up_to_the_total_of_every_location(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(
+        repo,
+        home.id,
+        place(
+            "bills",
+            fact("1", ron(100), date(2026, 12, 1)),
+            fact("2", ron(20)),
+            fact("3", ron(3), date(2027, 1, 5)),
+            fact("4", ron(-50)),
+            fact("5", Money(7, "EUR")),
+        ),
+        place("balance-only", balance=ron(400)),
+        place(
+            "stands-in",
+            fact("1", None),
+            fact("2", ron(30)),
+            fact("3", Money(8, "EUR")),
+            balance=ron(500),
+        ),
+        place("balance-too-low", fact("1", None), fact("2", ron(30)), balance=ron(1)),
+        place("credit", balance=ron(-20)),
+        place("mismatch", fact("1", ron(60)), balance=ron(90)),
+    )
+
+    (account,) = only(repo).accounts
+
+    for location in account.locations:
+        for group in DueGroup:
+            lines = [(row.counted, row.group) for row in location.bills]
+            if location.balance_counted is not None:
+                lines.append((location.balance_counted, DueGroup.OUTSTANDING))
+            added: dict[str, int] = {}
+            for amount, its_group in lines:
+                if amount is not None and its_group is group:
+                    added[amount.currency] = added.get(amount.currency, 0) + amount.minor
+            assert added == getattr(location.amounts, group.value), (location.label, group)
+    by_label = {location.label: location for location in account.locations}
+    assert by_label["stands-in"].balance_counted == ron(500)
+    assert by_label["balance-only"].balance_counted == ron(400)
+    assert by_label["balance-too-low"].balance_counted is None
+    assert by_label["mismatch"].balance_counted is None
+    assert by_label["mismatch"].balance == ron(90)
+    assert by_label["mismatch"].balance_at == NOW
+    assert by_label["credit"].balance == ron(-20)
+
+
+def test_month_view_includes_paid_bills_and_keeps_currencies_apart(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(
+        repo,
+        home.id,
+        place(
+            "a",
+            fact("1", ron(0), date(2026, 11, 30)),
+            fact("2", ron(10), date(2026, 12, 1)),
+            fact("3", ron(0), date(2026, 12, 2)),
+            fact("4", Money(5, "EUR"), date(2026, 12, 3)),
+            fact("5", ron(1), date(2027, 1, 1)),
+        ),
+    )
+
+    rows = month_view(repo, 2026, 12, None, now=NOW)
+
+    assert [(row.total, row.status) for row in rows] == [
+        (ron(10), BillStatus.OVERDUE),
+        (ron(0), BillStatus.PAID),
+        (Money(5, "EUR"), BillStatus.OVERDUE),
+    ]
+
+
+def test_month_view_places_bills_without_a_due_date(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    # Just after midnight on 1 December in Bucharest, still November in UTC.
+    seen = datetime(2026, 11, 30, 22, 30, tzinfo=UTC)
+    repo.save_locations(
+        account.id,
+        [
+            place("seen", fact("1", ron(1), None)),
+            place("issued", fact("2", ron(1), None, issued=date(2026, 12, 9))),
+            place("issued-before", fact("3", ron(1), None, issued=date(2026, 11, 9))),
+            place("dated", fact("4", ron(1), date(2026, 12, 31))),
+        ],
+        seen,
+    )
+
+    december = month_view(repo, 2026, 12, None, now=NOW)
+    november = month_view(repo, 2026, 11, None, now=NOW)
+
+    assert ids(december) == ["dated", "issued", "seen"]
+    assert ids(november) == ["issued-before"]
+
+
+def test_month_view_orders_by_due_date_then_account(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(repo, home.id, place("z", fact("1", ron(1))), label="Vodafone")
+    connected(repo, home.id, place("d", fact("1", ron(1))), label="Digi")
+    connected(repo, home.id, place("e", fact("1", ron(1), date(2026, 12, 1))), label="Engie")
+
+    assert ids(month_view(repo, 2026, 12, None, now=NOW)) == ["e", "d", "z"]
+
+
+def test_household_filter(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Părinți")
+    connected(repo, home.id, place("a", fact("1", ron(1000))))
+    connected(repo, parents.id, place("b", fact("2", ron(7))))
+    add_account(repo, home.id, "PPC")
+
+    overview = build_overview(repo, NOW, "parinti")
+
+    assert [h.name for h in overview.households] == ["Părinți"]
+    assert overview.total.due_now == {"RON": 7}
+    assert overview.completeness is Completeness.COMPLETE
+    assert overview.never_succeeded_accounts == 0
+    assert ids(month_view(repo, 2026, 12, "parinti", now=NOW)) == ["b"]
+
+
+def test_unknown_household_is_not_found(repo: Repo) -> None:
+    with pytest.raises(NotFoundError):
+        build_overview(repo, NOW, "nowhere")
+    with pytest.raises(NotFoundError):
+        month_view(repo, 2026, 12, "nowhere", now=NOW)
+
+
+def test_month_view_refuses_a_month_that_does_not_exist(repo: Repo) -> None:
+    with pytest.raises(ValueError, match="month"):
+        month_view(repo, 2026, 13, None, now=NOW)
+
+
+def test_month_view_uses_the_current_time_by_default(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(repo, home.id, place("a", fact("1", ron(1), date(2000, 1, 1))))
+
+    assert month_view(repo, 2000, 1, None)[0].status is BillStatus.OVERDUE
+
+
+def test_today_is_the_date_in_bucharest(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(repo, home.id, place("a", fact("1", ron(1), date(2026, 12, 23))))
+
+    late = datetime(2026, 12, 23, 22, 30, tzinfo=UTC)
+
+    assert only(repo, late).bills[0].status is BillStatus.OVERDUE
+
+
+def test_result_is_frozen_and_ready_for_json(repo: Repo) -> None:
+    connected(repo, repo.add_household("Home").id, place("a", fact("1", ron(1))))
+    overview = build_overview(repo, NOW)
+
+    json.dumps(asdict(overview), default=lambda value: value.isoformat())
+    field = "completeness"
+    with pytest.raises(FrozenInstanceError):
+        setattr(overview, field, None)
+
+
+def statements(engine: Engine) -> list[str]:
+    seen: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    return seen
+
+
+def test_number_of_queries_does_not_grow_with_the_data(engine: Engine, repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(repo, home.id, place("a", fact("1", ron(1))))
+    seen = statements(engine)
+    build_overview(repo, NOW)
+    few = len(seen)
+    for label in ("b", "c", "d"):
+        connected(repo, home.id, place(label, fact("1", ron(1)), fact("2", ron(2))))
+    seen.clear()
+
+    build_overview(repo, NOW)
+
+    assert len(seen) == few
+
+
+def test_a_check_finishing_meanwhile_does_not_mix_into_the_totals(
+    engine: Engine, repo: Repo
+) -> None:
+    home = repo.add_household("Home")
+    account = connected(repo, home.id, place("a", fact("1", ron(100))))
+    pending = [[place("a", fact("1", ron(999)), fact("2", ron(1)))]]
+
+    def check_finishes(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if pending and "FROM household" in statement:
+            repo.save_locations(account.id, pending.pop(), NOW)
+
+    event.listen(engine, "after_cursor_execute", check_finishes)
+
+    during = build_overview(repo, NOW)
+
+    assert not pending
+    assert during.total.due_now == {"RON": 100}
+    assert build_overview(repo, NOW).total.due_now == {"RON": 1000}

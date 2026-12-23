@@ -22,10 +22,12 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import (
     URL,
+    ColumnClause,
     ColumnElement,
     Connection,
     Engine,
     RowMapping,
+    Select,
     Table,
     and_,
     case,
@@ -187,6 +189,26 @@ class SecretRecord:
     updated_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class Records:
+    """What the outputs are built from, all read at one moment.
+
+    "Latest" and "last" go by the order in which runs were started, not by their times,
+    so that a run recorded while the clock was wrong stops counting at the next one.
+    """
+
+    households: list[Household]
+    accounts: list[Account]
+    locations: list[Location]
+    bills: list[Bill]
+    # Per account: when its last OK run finished.
+    last_success: dict[str, datetime]
+    # Per account: the category of its last run that finished without being interrupted.
+    last_category: dict[str, str | None]
+    # Accounts with any run at all.
+    checked: frozenset[str]
+
+
 def _new_id() -> str:
     return secrets.token_urlsafe(16)
 
@@ -228,6 +250,44 @@ def _location(row: RowMapping) -> Location:
 def _bill(row: RowMapping) -> Bill:
     values = dict(row)
     return Bill(total=_money(values, "total"), remaining=_money(values, "remaining"), **values)
+
+
+def _household_query() -> Select[Any]:
+    return select(household).order_by(household.c.slug)
+
+
+def _account_query() -> Select[Any]:
+    return select(account).order_by(account.c.label, account.c.id)
+
+
+def _location_query(account_id: str | None = None) -> Select[Any]:
+    effective = func.coalesce(location.c.household_id, account.c.household_id)
+    query = (
+        select(location, effective.label("effective_household_id"))
+        .join(account)
+        .order_by(location.c.label, location.c.id)
+    )
+    return query if account_id is None else query.where(location.c.account_id == account_id)
+
+
+def _bill_query(account_id: str | None = None) -> Select[Any]:
+    query = select(bill).order_by(bill.c.due_date, bill.c.provider_bill_id, bill.c.id)
+    if account_id is None:
+        return query
+    return query.join(location).where(location.c.account_id == account_id)
+
+
+def _last_runs(connection: Connection, *outcomes: RunOutcome) -> Sequence[RowMapping]:
+    """The last started run of each account among those with one of these outcomes."""
+    rowid: ColumnClause[int] = literal_column("check_run.rowid")
+    newest = (
+        select(func.max(rowid))
+        .select_from(check_run)
+        .where(check_run.c.outcome.in_(outcomes))
+        .group_by(check_run.c.account_id)
+        .correlate(None)
+    )
+    return connection.execute(select(check_run).where(rowid.in_(newest))).mappings().all()
 
 
 def _require(connection: Connection, table: Table, row_id: str) -> None:
@@ -346,6 +406,29 @@ class Repo:
         with self._engine.connect() as connection:
             return connection.execute(query).scalar_one_or_none()
 
+    def read_records(self) -> Records:
+        """Everything the outputs show, in one transaction, so that nothing is half new."""
+        with self._engine.connect() as connection:
+
+            def rows(query: Select[Any]) -> Sequence[RowMapping]:
+                return connection.execute(query).mappings().all()
+
+            finished = _last_runs(connection, RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED)
+            return Records(
+                households=[Household(**row) for row in rows(_household_query())],
+                accounts=[_account(row) for row in rows(_account_query())],
+                locations=[_location(row) for row in rows(_location_query())],
+                bills=[_bill(row) for row in rows(_bill_query())],
+                last_success={
+                    row["account_id"]: row["finished_at"]
+                    for row in _last_runs(connection, RunOutcome.OK)
+                },
+                last_category={row["account_id"]: row["category"] for row in finished},
+                checked=frozenset(
+                    connection.execute(select(check_run.c.account_id).distinct()).scalars()
+                ),
+            )
+
     # Households
 
     def add_household(self, name: str) -> Household:
@@ -365,8 +448,7 @@ class Repo:
 
     def list_households(self) -> list[Household]:
         """All households, by slug."""
-        query = select(household).order_by(household.c.slug)
-        return [Household(**row) for row in self._rows(query)]
+        return [Household(**row) for row in self._rows(_household_query())]
 
     def delete_household(self, household_id: str) -> None:
         """Delete an unused household; raise :class:`HouseholdInUseError` otherwise."""
@@ -408,8 +490,7 @@ class Repo:
 
     def list_accounts(self) -> list[Account]:
         """All accounts, by label."""
-        query = select(account).order_by(account.c.label, account.c.id)
-        return [_account(row) for row in self._rows(query)]
+        return [_account(row) for row in self._rows(_account_query())]
 
     def delete_account(self, account_id: str) -> None:
         """Delete an account with its secrets, locations, bills and runs."""
@@ -463,22 +544,11 @@ class Repo:
 
     def list_locations(self, account_id: str | None = None) -> list[Location]:
         """Locations of one account or of all, with the household each counts towards."""
-        effective = func.coalesce(location.c.household_id, account.c.household_id)
-        query = (
-            select(location, effective.label("effective_household_id"))
-            .join(account)
-            .order_by(location.c.label, location.c.id)
-        )
-        if account_id is not None:
-            query = query.where(location.c.account_id == account_id)
-        return [_location(row) for row in self._rows(query)]
+        return [_location(row) for row in self._rows(_location_query(account_id))]
 
     def list_bills(self, account_id: str | None = None) -> list[Bill]:
         """Bills of one account or of all, by due date."""
-        query = select(bill).order_by(bill.c.due_date, bill.c.provider_bill_id, bill.c.id)
-        if account_id is not None:
-            query = query.join(location).where(location.c.account_id == account_id)
-        return [_bill(row) for row in self._rows(query)]
+        return [_bill(row) for row in self._rows(_bill_query(account_id))]
 
     # Check runs
 

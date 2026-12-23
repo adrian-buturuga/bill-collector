@@ -22,6 +22,14 @@ class BillStatus(StrEnum):
     UNKNOWN = auto()
 
 
+class DueGroup(StrEnum):
+    """Which total an amount belongs to; the values name the fields of :class:`Amounts`."""
+
+    OUTSTANDING = auto()
+    THIS_MONTH = auto()
+    UPCOMING = auto()
+
+
 @dataclass(frozen=True, slots=True)
 class BillFacts:
     """What a provider says about one bill. ``None`` means it did not say."""
@@ -74,6 +82,27 @@ class LocationFacts:
     balance: Money | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Counted:
+    """An amount that is part of a total, and which one."""
+
+    amount: Money
+    group: DueGroup
+
+
+@dataclass(frozen=True, slots=True)
+class LocationBreakdown:
+    """The totals of a location and the lines they are the sum of.
+
+    ``bills`` is in the order the bills were given; ``None`` means a bill, or the balance,
+    adds nothing to the totals.
+    """
+
+    amounts: Amounts
+    bills: tuple[Counted | None, ...]
+    balance: Counted | None
+
+
 def _add(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
     # Every value is positive, so Counter's dropping of non-positive results loses nothing.
     return dict(Counter(left) + Counter(right))
@@ -112,20 +141,22 @@ def derive_status(bill: BillFacts, today: date, *, manually_paid: bool = False) 
     return BillStatus.UNPAID
 
 
-def _group(due: date | None, today: date) -> str:
+def _group(due: date | None, today: date) -> DueGroup:
     if due is None or due < today:
-        return "outstanding"
+        return DueGroup.OUTSTANDING
     if (due.year, due.month) == (today.year, today.month):
-        return "this_month"
-    return "upcoming"
+        return DueGroup.THIS_MONTH
+    return DueGroup.UPCOMING
 
 
-def _by_due_group(bills: Sequence[BillFacts], today: date) -> dict[str, dict[str, int]]:
-    grouped: dict[str, list[Money]] = {"outstanding": [], "this_month": [], "upcoming": []}
-    for bill in bills:
-        if bill.remaining is not None:
-            grouped[_group(bill.due_date, today)].append(bill.remaining)
-    return {name: _sum(amounts) for name, amounts in grouped.items()}
+def _counted(bill: BillFacts, stand_in: Money | None, today: date) -> Counted | None:
+    """What an open bill adds to the totals, unless a balance stands in for it."""
+    remaining = bill.remaining
+    if remaining is None or remaining.minor <= 0:
+        return None
+    if stand_in is not None and remaining.currency == stand_in.currency:
+        return None
+    return Counted(remaining, _group(bill.due_date, today))
 
 
 def _owed(bills: Sequence[BillFacts], currency: str) -> int:
@@ -157,6 +188,13 @@ def _covers(balance: Money, bill: BillFacts) -> bool:
 def location_amounts(
     bills: Sequence[tuple[BillFacts, bool]], balance: Money | None, today: date
 ) -> Amounts:
+    """The totals of :func:`location_breakdown`."""
+    return location_breakdown(bills, balance, today).amounts
+
+
+def location_breakdown(
+    bills: Sequence[tuple[BillFacts, bool]], balance: Money | None, today: date
+) -> LocationBreakdown:
     """Total what one location owes. Each pair is a bill and its manually-paid flag.
 
     The bills are the source, unless one is unknown or there are none at all; then the
@@ -173,20 +211,23 @@ def location_amounts(
     stand_in = balance if unknown or not bills else None
     if stand_in is not None and max(stand_in.minor, 0) < _owed(open_bills, stand_in.currency):
         stand_in = None
-    counted = open_bills
     mismatch = False
     if stand_in is None:
         incomplete = bool(unknown)
         if balance is not None:
             mismatch = _disagrees(balance, open_bills, paid, bool(unknown))
     else:
-        counted = [
-            bill
-            for bill in open_bills
-            if bill.remaining is None or bill.remaining.currency != stand_in.currency
-        ]
         incomplete = not all(_covers(stand_in, bill) for bill in unknown)
-    groups = _by_due_group(counted, today)
-    if stand_in is not None:
-        groups["outstanding"] = _add(groups["outstanding"], _sum([stand_in]))
-    return Amounts(unknown_bills=len(unknown), mismatch=mismatch, incomplete=incomplete, **groups)
+    lines = tuple(None if manual else _counted(bill, stand_in, today) for bill, manual in bills)
+    balance_line = None
+    if stand_in is not None and stand_in.minor > 0:
+        balance_line = Counted(stand_in, DueGroup.OUTSTANDING)
+    every = [line for line in (*lines, balance_line) if line is not None]
+    groups = {
+        group.value: _sum(line.amount for line in every if line.group is group)
+        for group in DueGroup
+    }
+    amounts = Amounts(
+        unknown_bills=len(unknown), mismatch=mismatch, incomplete=incomplete, **groups
+    )
+    return LocationBreakdown(amounts, lines, balance_line)
