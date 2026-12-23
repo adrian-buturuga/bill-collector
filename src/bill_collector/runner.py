@@ -34,7 +34,7 @@ _log = logging.getLogger(__name__)
 _TIME_LIMIT = timedelta(minutes=5)
 _GRACE = timedelta(seconds=10)
 # Only the owner can get these accounts going again; trying anyway risks a lockout.
-_PAUSED = frozenset({AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIRED})
+PAUSED = frozenset({AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIRED})
 
 
 class AccountPausedError(RuntimeError):
@@ -169,7 +169,7 @@ class Runner:
         """
         async with self.lock(account_id):
             account = self._account(account_id)
-            if account.state in _PAUSED:
+            if account.state in PAUSED:
                 raise AccountPausedError("the account waits for its owner")
             started = self._clock()
             run_id = self._repo.start_run(account_id, started)
@@ -194,7 +194,7 @@ class Runner:
         async with self.lock(account_id):
             account = self._account(account_id)
             connector = self._connector(account)
-            if account.state in _PAUSED or connector is None:
+            if account.state in PAUSED or connector is None:
                 return
             # The account may be deleted while it is being refreshed.
             with suppress(NotFoundError):

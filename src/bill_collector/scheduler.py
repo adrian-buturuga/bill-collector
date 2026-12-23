@@ -1,0 +1,284 @@
+"""When each account is checked.
+
+Too often may get the owner blocked and never means missed bills, so: one check a day at a
+time of the account's own, a few retries after a temporary failure, and nothing for an
+account that waits for its owner.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, date, datetime, time, timedelta
+from hashlib import sha256
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+from bill_collector.connectors.base import ErrorCategory
+from bill_collector.connectors.registry import Registry
+from bill_collector.logs import SafeLogger
+from bill_collector.runner import PAUSED, AccountPausedError, Runner
+from bill_collector.storage.repo import Account, CheckRun, NotFoundError, Repo, RunOutcome
+
+_log = logging.getLogger(__name__)
+
+_LOCAL = ZoneInfo("Europe/Bucharest")
+_TICK = timedelta(seconds=30)
+_STOP_WAIT = timedelta(seconds=10)
+_COOLDOWN = timedelta(minutes=15)
+_RETRIES = (timedelta(minutes=5), timedelta(minutes=15), timedelta(minutes=45))
+_AT_ONCE = 3
+# A run further ahead of the clock than this was recorded while the clock was wrong. Counting
+# it would stop the checks until that time comes.
+_AHEAD = timedelta(days=1)
+# Failures that may pass by themselves. No category means our own vault failed.
+_TEMPORARY = frozenset({None, ErrorCategory.PROVIDER_UNAVAILABLE, ErrorCategory.FORMAT_CHANGED})
+
+Action = Literal["check", "keep_alive"]
+
+
+def slot_for(account_id: str, day: date, start: time, end: time) -> datetime:
+    """When on ``day`` the account is checked: a fixed local time in the window, in UTC.
+
+    On a clock-change day a local time that is missing or doubled still means one instant.
+    """
+    first, after = (t.hour * 3600 + t.minute * 60 + t.second for t in (start, end))
+    digest = int.from_bytes(sha256(account_id.encode()).digest())
+    offset = first + digest % max(after - first, 1)
+    local = datetime.combine(day, time(), _LOCAL) + timedelta(seconds=offset)
+    return local.astimezone(UTC)
+
+
+def _latest_slot(account_id: str, now: datetime, window: tuple[time, time]) -> datetime:
+    today = now.astimezone(_LOCAL).date()
+    slot = slot_for(account_id, today, *window)
+    return slot if slot <= now else slot_for(account_id, today - timedelta(days=1), *window)
+
+
+def _believable(runs: Sequence[CheckRun], now: datetime) -> list[CheckRun]:
+    return [run for run in runs if run.started_at <= now + _AHEAD]
+
+
+def _started(run: CheckRun) -> datetime:
+    return run.started_at
+
+
+def _temporary(run: CheckRun) -> bool:
+    """Whether a run that is over, or should be, failed in a way worth retrying."""
+    if run.outcome is RunOutcome.FAILED:
+        return run.category in _TEMPORARY
+    # Running here means the run could not be closed.
+    return run.outcome is not RunOutcome.OK
+
+
+def _check_due(
+    account_id: str, runs: Sequence[CheckRun], now: datetime, window: tuple[time, time]
+) -> bool:
+    slot = _latest_slot(account_id, now, window)
+    attempts = [run for run in runs if run.started_at >= slot]
+    if not attempts:
+        return True
+    last = max(attempts, key=_started)
+    if len(attempts) > len(_RETRIES) or not _temporary(last):
+        return False
+    return now >= (last.finished_at or last.started_at) + _RETRIES[len(attempts) - 1]
+
+
+def _refresh_due(now: datetime, interval: timedelta, moments: Sequence[datetime | None]) -> bool:
+    # A moment more than an interval ahead comes from a wrong clock.
+    past = [moment for moment in moments if moment is not None and moment <= now + interval]
+    return not past or now - max(past) >= interval
+
+
+def next_action(
+    account: Account,
+    runs: Sequence[CheckRun],
+    now: datetime,
+    *,
+    window: tuple[time, time],
+    keep_alive: timedelta | None,
+    last_session_save: datetime | None,
+    last_keep_alive: datetime | None = None,
+) -> Action | None:
+    """What is due for an account that nothing is being done with at the moment.
+
+    ``runs`` are its latest runs, ``keep_alive`` the interval its connector declares, and
+    ``last_session_save`` is ``None`` if no session is stored.
+    """
+    if account.state in PAUSED:
+        return None
+    if _check_due(account.id, _believable(runs, now), now, window):
+        return "check"
+    if keep_alive is None or last_session_save is None:
+        return None
+    due = _refresh_due(now, keep_alive, (last_session_save, last_keep_alive))
+    return "keep_alive" if due else None
+
+
+def can_check_now(runs: Sequence[CheckRun], now: datetime) -> bool:
+    """Whether the last attempt started long enough ago for the owner to ask for another."""
+    last = max(map(_started, _believable(runs, now)), default=None)
+    return last is None or now - last >= _COOLDOWN
+
+
+class Scheduler:
+    """Starts checks and keep-alives when they are due, a few at a time."""
+
+    def __init__(
+        self,
+        runner: Runner,
+        repo: Repo,
+        registry: Registry,
+        clock: Callable[[], datetime],
+        *,
+        window: tuple[time, time],
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        """``clock`` returns the time in UTC; ``window`` is in Bucharest time."""
+        self._runner = runner
+        self._repo = repo
+        self._registry = registry
+        self._clock = clock
+        self._window = window
+        self._sleep = sleep
+        self._events = SafeLogger()
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        # When each account last had its turn, as a count, so that the rest go first.
+        self._turns: dict[str, int] = {}
+        self._turn = 0
+        self._refreshed: dict[str, datetime] = {}
+        self._stopping = False
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Start what is due, every 30 seconds, until ``stop`` is set."""
+        try:
+            while not stop.is_set():
+                self._start_due()
+                await self._pause(stop)
+        finally:
+            await self._shut_down()
+
+    def check_now(self, account_id: str) -> bool:
+        """Start a check in the background if one may start now, and say whether it did."""
+        if self._stopping or len(self._tasks) >= _AT_ONCE or self._busy(account_id):
+            return False
+        try:
+            account = next((a for a in self._repo.list_accounts() if a.id == account_id), None)
+            now = self._clock()
+            if account is None or account.state in PAUSED:
+                return False
+            if not can_check_now(self._runs(account_id, now), now):
+                return False
+        except Exception as error:
+            _log.error("could not start a check", exc_info=error)
+            return False
+        self._start(account, "check")
+        return True
+
+    def _busy(self, account_id: str) -> bool:
+        # The lock also covers what others do with the account, such as a sign-in.
+        return account_id in self._tasks or self._runner.lock(account_id).locked()
+
+    def _start_due(self) -> None:
+        try:
+            accounts = self._repo.list_accounts()
+        except Exception as error:
+            _log.error("could not list the accounts", exc_info=error)
+            return
+        for account in sorted(accounts, key=lambda a: self._turns.get(a.id, 0)):
+            if len(self._tasks) >= _AT_ONCE:
+                return
+            if not self._busy(account.id) and (action := self._due(account)):
+                self._start(account, action)
+
+    def _due(self, account: Account) -> Action | None:
+        try:
+            now = self._clock()
+            interval = self._interval(account)
+            saved = self._repo.secret_updated_at(account.id, "session") if interval else None
+            return next_action(
+                account,
+                self._runs(account.id, now),
+                now,
+                window=self._window,
+                keep_alive=interval,
+                last_session_save=saved,
+                last_keep_alive=self._refreshed.get(account.id),
+            )
+        except Exception as error:
+            self._report("could not tell what is due", account, error)
+            return None
+
+    def _interval(self, account: Account) -> timedelta | None:
+        try:
+            return self._registry.get(account.connector).manifest.keep_alive
+        except KeyError:
+            # The check records that the connector is missing.
+            return None
+
+    def _runs(self, account_id: str, now: datetime) -> list[CheckRun]:
+        """Enough of the latest runs to count every attempt the limits care about."""
+        wanted = len(_RETRIES) + 1
+        limit = wanted * 4
+        while True:
+            runs = self._repo.list_runs(account_id, limit)
+            believable = _believable(runs, now)
+            # Runs from a wrong clock sort first and must not crowd out the others.
+            if len(believable) >= wanted or len(runs) < limit:
+                return believable
+            limit *= 4
+
+    def _start(self, account: Account, action: Action) -> None:
+        self._turn += 1
+        self._turns[account.id] = self._turn
+        if action == "keep_alive":
+            # Noted before it runs, so that a failing one waits for the next interval.
+            self._refreshed[account.id] = self._clock()
+        task = asyncio.create_task(self._perform(account, action))
+        self._tasks[account.id] = task
+        task.add_done_callback(lambda _: self._tasks.pop(account.id, None))
+
+    async def _perform(self, account: Account, action: Action) -> None:
+        try:
+            if action == "check":
+                await self._runner.check(account.id)
+            else:
+                await self._runner.keep_alive(account.id)
+        except (AccountPausedError, NotFoundError):
+            # Paused or deleted since it was found to be due.
+            self._events.info("skipped", account=account.short_id, connector=account.connector)
+        except Exception as error:
+            self._report("a scheduled operation failed", account, error)
+
+    def _report(self, message: str, account: Account, error: Exception) -> None:
+        # The formatter writes the type and our own frames, never the message.
+        _log.error(message, exc_info=error)
+        self._events.info("scheduler_error", account=account.short_id, connector=account.connector)
+
+    async def _pause(self, stop: asyncio.Event) -> None:
+        waits = [asyncio.ensure_future(stop.wait()), asyncio.ensure_future(self._sleep_tick())]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+
+    async def _sleep_tick(self) -> None:
+        await self._sleep(_TICK.total_seconds())
+
+    async def _shut_down(self) -> None:
+        """Give what is running a moment to end, then cancel it and see it through."""
+        self._stopping = True
+        running = set(self._tasks.values())
+        if not running:
+            return
+        timer = asyncio.ensure_future(self._sleep(_STOP_WAIT.total_seconds()))
+        try:
+            waiting: set[asyncio.Future[None]] = {timer, *running}
+            while not timer.done() and any(not task.done() for task in running):
+                _, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            timer.cancel()
+            for task in running:
+                task.cancel()
+            # A cancelled check still has to record itself and may be saving a new token.
+            await asyncio.wait(running)
