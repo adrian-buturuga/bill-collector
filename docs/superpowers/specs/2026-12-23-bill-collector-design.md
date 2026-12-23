@@ -143,7 +143,7 @@ Connectors ship inside the project and are added by pull request. Installing thi
 - Each account is checked **once a day**, at a stable time spread across a configurable window (default 06:00-09:00).
 - A check missed while the app was off runs shortly after startup.
 - Temporary failures are retried up to three times with increasing delays. `rate_limited` and `blocked` wait for the next day.
-- `invalid_credentials` and `action_required` **pause the account** until the owner acts, preventing lockouts and unwanted SMS codes.
+- `invalid_credentials` and `action_required` **pause the account** until the owner acts, preventing lockouts and unwanted SMS codes. The same applies when a sign-in ends in a way the connector does not recognise, or its result could not be recorded: a password is never resent automatically after an unclear sign-in.
 - "Check now" is available with a 15-minute cooldown per account.
 - One operation at a time per account, one process per database, enforced by a lock.
 - **Session keep-alive is a separate, lightweight job**, used only by connectors that declare it. Vodafone may need it more often than daily.
