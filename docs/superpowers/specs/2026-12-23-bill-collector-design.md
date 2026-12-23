@@ -142,7 +142,7 @@ Connectors ship inside the project and are added by pull request. Installing thi
 
 - Each account is checked **once a day**, at a stable time spread across a configurable window (default 06:00-09:00).
 - A check missed while the app was off runs shortly after startup.
-- Temporary failures are retried up to three times with increasing delays. `rate_limited` and `blocked` wait for the next day.
+- Temporary failures are retried up to three times with increasing delays. `rate_limited` and `blocked` wait for the next day. There are always at least 6 hours between such a refusal and the next automatic contact, including session keep-alive, and at least 15 minutes between any attempt and the daily check.
 - `invalid_credentials` and `action_required` **pause the account** until the owner acts, preventing lockouts and unwanted SMS codes. The same applies when a sign-in ends in a way the connector does not recognise, or its result could not be recorded: a password is never resent automatically after an unclear sign-in. A sign-in that only timed out, was cut off by a normal shutdown, or met an unavailable provider may be retried within the limits above.
 - "Check now" is available with a 15-minute cooldown per account.
 - One operation at a time per account, one process per database, enforced by a lock.
