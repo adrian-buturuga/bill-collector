@@ -81,13 +81,6 @@ def _over(run: CheckRun) -> datetime:
     return run.finished_at or run.started_at
 
 
-def _gap_over(last: CheckRun, now: datetime) -> bool:
-    """Whether enough time lies between the last attempt and the first one of a slot."""
-    if last.category in _REFUSALS:
-        return now >= _over(last) + _STAND_OFF
-    return now - last.started_at >= _COOLDOWN
-
-
 def _check_due(
     account_id: str, runs: Sequence[CheckRun], now: datetime, window: tuple[time, time]
 ) -> bool:
@@ -95,7 +88,7 @@ def _check_due(
     attempts = [run for run in runs if run.started_at >= slot]
     if not attempts:
         # Delayed if need be, and still the check of this slot.
-        return not runs or _gap_over(max(runs, key=_started), now)
+        return not runs or now - max(map(_started, runs)) >= _COOLDOWN
     last = max(attempts, key=_started)
     if len(attempts) > len(_RETRIES) or not _temporary(last):
         return False
@@ -108,22 +101,21 @@ def _refresh_due(now: datetime, interval: timedelta, moments: Sequence[datetime 
     return not past or now - max(past) >= interval
 
 
-def _keep_away(
-    runs: Sequence[CheckRun],
-    now: datetime,
-    session_saved: datetime,
-    answer: tuple[datetime, KeepAlive] | None,
+def _standing_off(
+    runs: Sequence[CheckRun], now: datetime, answer: tuple[datetime, KeepAlive] | None
 ) -> bool:
-    """Whether what the provider answered forbids a keep-alive for now."""
+    """Whether the provider refused us too recently for any automatic contact."""
     if any(run.category in _REFUSALS and now < _over(run) + _STAND_OFF for run in runs):
         return True
     if answer is None:
         return False
     answered, result = answer
-    if result is Refresh.REFUSED:
-        # Only a session that is newer than the refusal is worth another try.
-        return session_saved <= answered
     return result in _REFUSALS and answered <= now + _AHEAD and now < answered + _STAND_OFF
+
+
+def _unrenewed(session_saved: datetime, answer: tuple[datetime, KeepAlive] | None) -> bool:
+    """Whether the session a refresh was refused for is still the latest one."""
+    return answer is not None and answer[1] is Refresh.REFUSED and session_saved <= answer[0]
 
 
 def next_action(
@@ -146,11 +138,13 @@ def next_action(
     if account.state in PAUSED:
         return None
     runs = _believable(runs, now)
+    if _standing_off(runs, now, last_answer):
+        return None
     if _check_due(account.id, runs, now, window):
         return "check"
     if keep_alive is None or last_session_save is None:
         return None
-    if _keep_away(runs, now, last_session_save, last_answer):
+    if _unrenewed(last_session_save, last_answer):
         return None
     due = _refresh_due(now, keep_alive, (last_session_save, last_keep_alive))
     return "keep_alive" if due else None

@@ -71,6 +71,7 @@ def decide(
     keep_alive: timedelta | None = None,
     saved: datetime | None = None,
     kept: datetime | None = None,
+    answer: tuple[datetime, ErrorCategory] | None = None,
 ) -> str | None:
     return next_action(
         account(state),
@@ -80,6 +81,7 @@ def decide(
         keep_alive=keep_alive,
         last_session_save=saved,
         last_keep_alive=kept,
+        last_answer=answer,
     )
 
 
@@ -195,6 +197,42 @@ def test_a_late_retry_of_yesterday_delays_today_which_keeps_its_retries() -> Non
     assert decide(runs, SLOT + 5 * MINUTE) == "check"
     runs.insert(0, run(SLOT + 5 * MINUTE, RunOutcome.FAILED, down))
     assert decide(runs, SLOT + 10 * MINUTE) == "check"
+
+
+@pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
+def test_a_refused_refresh_before_the_slot_delays_the_check(category: ErrorCategory) -> None:
+    refused = SLOT - 10 * MINUTE
+    runs = [run(SLOT - DAY)]
+    end = refused + 6 * HOUR
+    assert decide(runs, SLOT, answer=(refused, category)) is None
+    assert decide(runs, end - timedelta(seconds=1), answer=(refused, category)) is None
+    assert decide(runs, end, answer=(refused, category)) == "check"
+
+
+def test_a_retry_waits_out_a_refused_refresh() -> None:
+    runs = [run(SLOT, RunOutcome.FAILED, ErrorCategory.PROVIDER_UNAVAILABLE)]
+    answer = (SLOT + MINUTE, ErrorCategory.RATE_LIMITED)
+    end = SLOT + MINUTE + 6 * HOUR
+    assert decide(runs, SLOT + 5 * MINUTE, answer=answer) is None
+    assert decide(runs, end - timedelta(seconds=1), answer=answer) is None
+    assert decide(runs, end, answer=answer) == "check"
+
+
+def test_a_later_check_does_not_lift_the_distance_from_a_refused_one() -> None:
+    refused = run(SLOT - 2 * HOUR, RunOutcome.FAILED, ErrorCategory.BLOCKED)
+    end = SLOT + 4 * HOUR
+    assert decide([run(SLOT - HOUR), refused], SLOT) is None
+    assert decide([run(SLOT - HOUR), refused], end) == "check"
+    down = ErrorCategory.PROVIDER_UNAVAILABLE
+    failed = run(SLOT - HOUR, RunOutcome.FAILED, down)
+    # Nor may a retry of that later check come sooner.
+    assert (
+        decide(
+            [failed, run(SLOT - 2 * HOUR, RunOutcome.FAILED, ErrorCategory.BLOCKED)],
+            SLOT - 30 * MINUTE,
+        )
+        is None
+    )
 
 
 # Keep-alive after a refusal
@@ -612,6 +650,8 @@ def test_a_refused_refresh_is_not_repeated_for_six_hours(
         await world.time.advance(20 * 60)
         assert world.keeping.refreshed == ["kept"]
         world.keeping.failing.clear()
+        assert world.scheduler.check_now(account_id)
+        await settle()
         await world.time.advance(6 * 3600 - 30)
         assert world.keeping.refreshed == ["kept"]
         await world.time.advance(30)
@@ -644,6 +684,31 @@ def test_a_refused_check_stops_keep_alives_for_six_hours(
         assert world.keeping.refreshed == ["kept"]
         await world.time.advance(20 * 60)
         assert world.keeping.refreshed == ["kept"] * 2
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_the_loop_delays_the_daily_check_after_a_blocked_refresh(world: World) -> None:
+    account_id = world.account("kept", "keeping")
+    slot = slot_for(account_id, date(2026, 12, 24), *WINDOW)
+
+    async def until(moment: datetime) -> None:
+        await world.time.advance((moment - world.time.now).total_seconds())
+
+    async def script() -> None:
+        await world.runner.check(account_id)
+        task = await world.start()
+        await until(slot - 30 * MINUTE)
+        world.keeping.failing.add("kept")
+        world.keeping.category = ErrorCategory.BLOCKED
+        await until(slot - 10 * MINUTE)
+        world.keeping.failing.clear()
+        await until(slot)
+        await until(slot - 10 * MINUTE + 6 * HOUR - timedelta(seconds=30))
+        assert world.keeping.fetched == ["kept"]
+        await until(slot - 10 * MINUTE + 6 * HOUR)
+        assert world.keeping.fetched == ["kept", "kept"]
         await world.finish(task)
 
     play(world, script)
