@@ -102,9 +102,9 @@ async def _finish_within(task: asyncio.Task[None], seconds: float) -> None:
     while not task.done():
         with suppress(asyncio.CancelledError):
             await asyncio.wait({task})
-    if not task.cancelled():
-        # Retrieved, so that asyncio does not report it with its message.
-        task.exception()
+    if not task.cancelled() and (error := task.exception()) is not None:
+        # The formatter writes the type and our own frames, never the message.
+        _log.error("a refresh that outlived a cancellation failed", exc_info=error)
 
 
 def _needs_owner() -> ConnectorError:
@@ -248,20 +248,18 @@ class Runner:
                 decided.append(_failed(ErrorCategory.ACTION_REQUIRED))
                 return
             async with self._context(account.id, connector) as ctx:
-                decided.append(await self._attempt(account.id, connector, ctx))
+                decided.append(await self._attempt(account, connector, ctx))
 
-    async def _attempt(self, account_id: str, connector: Connector, ctx: Context) -> _Result:
+    async def _attempt(self, account: Account, connector: Connector, ctx: Context) -> _Result:
         """Fetch and store, turning every failure into what to record."""
         try:
-            snapshot = await self._fetch(account_id, connector, ctx)
-            return self._store(account_id, snapshot)
+            snapshot = await self._fetch(account, connector, ctx)
+            return self._store(account.id, snapshot)
         except ConnectorError as error:
             return _failed(error.category)
         except SessionExpired:
-            # Where signing in is automatic, being refused right after it makes no sense.
-            if connector.manifest.interactive_login:
-                return _failed(ErrorCategory.ACTION_REQUIRED)
-            return _failed(ErrorCategory.FORMAT_CHANGED)
+            # A new session that never works may mean the password was not accepted.
+            return _failed(ErrorCategory.ACTION_REQUIRED)
         except _UnclearLoginError as unclear:
             return _unclear_login(unclear.error)
         except VaultError:
@@ -271,34 +269,34 @@ class Runner:
         except Exception as error:
             return _unexpected(error)
 
-    async def _fetch(self, account_id: str, connector: Connector, ctx: Context) -> Snapshot:
-        session = self._vault.load(account_id, "session")
+    async def _fetch(self, account: Account, connector: Connector, ctx: Context) -> Snapshot:
+        session = self._vault.load(account.id, "session")
         signed_in = session is None
         if session is None:
-            session = await self._login(account_id, connector, ctx)
+            session = await self._login(account, connector, ctx)
         try:
             return await connector.fetch(ctx, session)
         except SessionExpired:
             pass
         try:
             # The fetch may have replaced the token before it failed.
-            latest = self._vault.load(account_id, "session") or session
+            latest = self._vault.load(account.id, "session") or session
             renewed = await self._renew(connector, ctx, latest)
             return await connector.fetch(ctx, renewed)
         except SessionExpired:
             if signed_in:
                 raise
-        return await connector.fetch(ctx, await self._login(account_id, connector, ctx))
+        return await connector.fetch(ctx, await self._login(account, connector, ctx))
 
-    async def _login(self, account_id: str, connector: Connector, ctx: Context) -> Session:
+    async def _login(self, account: Account, connector: Connector, ctx: Context) -> Session:
         """Sign in with the stored credentials, unless that takes a person."""
         if connector.manifest.interactive_login:
             raise _needs_owner()
-        credentials = self._vault.load(account_id, "credentials")
+        credentials = self._vault.load(account.id, "credentials")
         if credentials is None:
             raise _needs_owner()
         # Committed first: if the result gets lost, the password is not sent again.
-        self._repo.set_state(account_id, AccountState.ACTION_REQUIRED)
+        self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
         try:
             session = await connector.login(ctx, credentials)
         except ConnectorError as error:
@@ -312,6 +310,8 @@ class Runner:
         if isinstance(session, Challenge):
             raise _needs_owner()
         ctx.save_session(session)
+        # The sign-in is on record now, so a kill from here on must not pause the account.
+        self._repo.set_state(account.id, account.state)
         return session
 
     def _store(self, account_id: str, snapshot: Snapshot) -> _Result:

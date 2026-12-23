@@ -35,7 +35,7 @@ from bill_collector.storage.repo import (
     RunOutcome,
     open_database,
 )
-from bill_collector.vault import Vault
+from bill_collector.vault import Vault, VaultError
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 HIDDEN = "not-a-real-password"
@@ -370,7 +370,7 @@ def test_one_login_and_one_refresh_at_most(world: World, stored: Session | None)
     assert world.check(account_id) is RunOutcome.FAILED
     assert world.scripted.calls.count("login") == 1
     assert world.scripted.calls.count("refresh") == 1
-    assert_failed(world, account_id, ErrorCategory.FORMAT_CHANGED, AccountState.FAILING)
+    assert_failed(world, account_id, ErrorCategory.ACTION_REQUIRED, AccountState.ACTION_REQUIRED)
 
 
 def test_a_failing_refresh_does_not_lead_to_login(world: World) -> None:
@@ -919,3 +919,63 @@ def test_keep_alive_of_an_account_deleted_meanwhile(
     world.scripted.refreshes = [delete]
     world.keep_alive(account_id)
     assert "keep_alive" not in caplog.text
+
+
+def test_a_new_session_that_never_works_pauses_the_account(world: World) -> None:
+    account_id = world.account()
+    world.scripted.fetches = [raises(SessionExpired())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+    assert world.scripted.calls.count("login") == 1
+
+
+def test_a_kill_during_fetch_after_login_does_not_pause(world: World) -> None:
+    account_id = world.account()
+    world.repo.set_state(account_id, AccountState.FAILING)
+    world.scripted.fetches = [raises(Killed()), returns(HOME)]
+    with pytest.raises(Killed):
+        world.check(account_id)
+    assert world.runner().recover() == 1
+    assert world.state(account_id) is AccountState.FAILING
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.calls.count("login") == 1
+
+
+def test_the_state_is_not_restored_before_the_session_is_saved(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = world.account()
+    world.scripted.logins = [returns({"token": object()})]
+    monkeypatch.setattr(world.repo, "finish_run", broken)
+    with pytest.raises(OSError):
+        world.check(account_id)
+    assert world.state(account_id) is AccountState.ACTION_REQUIRED
+
+
+def test_a_session_that_cannot_be_saved_after_cancellation_is_logged(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    account_id = world.account(session=STORED)
+
+    async def run() -> None:
+        started, answer = asyncio.Event(), asyncio.Event()
+
+        async def unsavable(ctx: Context, session: Session) -> Session:
+            started.set()
+            await answer.wait()
+            return {"token": object()}
+
+        world.scripted.refreshes = [unsavable]
+        task = asyncio.create_task(world.runner().keep_alive(account_id))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0.01)
+        answer.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    (record,) = [item for item in caplog.records if item.levelno == logging.ERROR]
+    assert record.getMessage() == "a refresh that outlived a cancellation failed"
+    assert record.exc_info and record.exc_info[0] is VaultError
