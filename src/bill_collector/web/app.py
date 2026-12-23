@@ -22,6 +22,7 @@ from bill_collector.storage.repo import Repo
 from bill_collector.vault import Vault
 from bill_collector.web import auth, pages, signin
 from bill_collector.web.auth import SIGNED_IN, Auth, SignInRequiredError, ask_to_sign_in
+from bill_collector.web.connections import LimitedConnection
 from bill_collector.web.rendering import Cookies, Renderer
 from bill_collector.web.shield import STATIC_PATH, Shield
 from bill_collector.web.signin import SignIns
@@ -126,6 +127,7 @@ def server_config(app: FastAPI, settings: Settings) -> uvicorn.Config:
         app,
         host=settings.host,
         port=settings.port,
+        http=LimitedConnection,
         log_config=None,
         access_log=False,
         server_header=False,
