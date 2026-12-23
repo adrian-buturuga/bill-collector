@@ -16,7 +16,7 @@ def _default_data_dir() -> Path:
 class Settings(BaseSettings):
     """Settings of one installation; the defaults only listen locally."""
 
-    model_config = SettingsConfigDict(env_prefix="BILL_COLLECTOR_")
+    model_config = SettingsConfigDict(env_prefix="BILL_COLLECTOR_", env_ignore_empty=True)
 
     data_dir: Path = Field(default_factory=_default_data_dir)
     key_file: Path | None = None

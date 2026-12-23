@@ -13,6 +13,8 @@ authors = [{ name = "Bill Collector contributors" }]
 requires-python = ">=3.13"
 dependencies = [
     "alembic>=1.14",
+    "cryptography>=44",
+    "keyring>=25",
     "platformdirs>=4",
     "pydantic-settings>=2",
     "sqlalchemy>=2.0.30",

@@ -55,3 +55,11 @@ def test_key_file_beside_data_dir_is_accepted(tmp_path: Path) -> None:
 def test_window_must_be_ordered(end: time) -> None:
     with pytest.raises(ValidationError, match="window_start must be before window_end"):
         Settings(window_start=time(9), window_end=end)
+
+
+def test_empty_variables_mean_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", "")
+    monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", "")
+    s = Settings()
+    assert s.key_file is None
+    assert s.data_dir == user_data_path("bill-collector", appauthor=False)
