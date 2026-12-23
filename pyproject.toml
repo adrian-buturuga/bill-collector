@@ -14,11 +14,13 @@ requires-python = ">=3.13"
 dependencies = [
     "platformdirs>=4",
     "pydantic-settings>=2",
+    "tzdata>=2024.1",
 ]
 
 [dependency-groups]
 dev = [
     "bandit[toml]>=1.8",
+    "hypothesis>=6",
     "mkdocs>=1.6,<2",
     "mypy>=1.14",
     "nox>=2025.2",

@@ -1,0 +1,169 @@
+"""Bill facts reported by providers, and the status and totals derived from them."""
+
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from enum import StrEnum, auto
+from zoneinfo import ZoneInfo
+
+from bill_collector.domain.money import Money
+
+_BUCHAREST = ZoneInfo("Europe/Bucharest")
+
+
+class BillStatus(StrEnum):
+    """Where a bill stands, as derived by :func:`derive_status`."""
+
+    PAID = auto()
+    OVERDUE = auto()
+    PARTIAL = auto()
+    UNPAID = auto()
+    UNKNOWN = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class BillFacts:
+    """What a provider says about one bill. ``None`` means it did not say."""
+
+    provider_bill_id: str
+    number: str | None
+    issue_date: date | None
+    due_date: date | None
+    total: Money | None
+    remaining: Money | None
+    explicitly_paid: bool = False
+    provider_status: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Amounts:
+    """Money still to pay, as currency -> minor units. Zero entries are left out."""
+
+    outstanding: dict[str, int]
+    this_month: dict[str, int]
+    upcoming: dict[str, int]
+    unknown_bills: int
+    mismatch: bool
+    incomplete: bool
+
+    @property
+    def due_now(self) -> dict[str, int]:
+        """Outstanding plus to pay this month."""
+        return _add(self.outstanding, self.this_month)
+
+    def __add__(self, other: "Amounts") -> "Amounts":
+        """Combine two totals, keeping currencies apart and any warning flag."""
+        return Amounts(
+            outstanding=_add(self.outstanding, other.outstanding),
+            this_month=_add(self.this_month, other.this_month),
+            upcoming=_add(self.upcoming, other.upcoming),
+            unknown_bills=self.unknown_bills + other.unknown_bills,
+            mismatch=self.mismatch or other.mismatch,
+            incomplete=self.incomplete or other.incomplete,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LocationFacts:
+    """A service location with its bills and, if the provider reports one, its balance."""
+
+    provider_location_id: str
+    label: str
+    bills: tuple[BillFacts, ...]
+    balance: Money | None = None
+
+
+def _add(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
+    # Every value is positive, so Counter's dropping of non-positive results loses nothing.
+    return dict(Counter(left) + Counter(right))
+
+
+def _sum(amounts: Iterable[Money]) -> dict[str, int]:
+    """Add up the positive amounts per currency; credits never reduce a debt."""
+    totals: Counter[str] = Counter()
+    for amount in amounts:
+        if amount.minor > 0:
+            totals[amount.currency] += amount.minor
+    return dict(totals)
+
+
+def today_in_bucharest(now: datetime) -> date:
+    """Return the calendar date in Romania at the given timezone-aware moment."""
+    if now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return now.astimezone(_BUCHAREST).date()
+
+
+def derive_status(bill: BillFacts, today: date, *, manually_paid: bool = False) -> BillStatus:
+    """Derive the status of a bill. A known remaining amount outranks a "paid" claim."""
+    if manually_paid:
+        return BillStatus.PAID
+    remaining = bill.remaining
+    if remaining is None:
+        return BillStatus.PAID if bill.explicitly_paid else BillStatus.UNKNOWN
+    if remaining.minor <= 0:
+        return BillStatus.PAID
+    if bill.due_date is not None and bill.due_date < today:
+        return BillStatus.OVERDUE
+    total = bill.total
+    if total and total.currency == remaining.currency and remaining.minor < total.minor:
+        return BillStatus.PARTIAL
+    return BillStatus.UNPAID
+
+
+def _group(due: date | None, today: date) -> str:
+    if due is None or due < today:
+        return "outstanding"
+    if (due.year, due.month) == (today.year, today.month):
+        return "this_month"
+    return "upcoming"
+
+
+def _by_due_group(bills: Sequence[BillFacts], today: date) -> dict[str, dict[str, int]]:
+    grouped: dict[str, list[Money]] = {"outstanding": [], "this_month": [], "upcoming": []}
+    for bill in bills:
+        if bill.remaining is not None:
+            grouped[_group(bill.due_date, today)].append(bill.remaining)
+    return {name: _sum(amounts) for name, amounts in grouped.items()}
+
+
+def _differs(bills: Sequence[BillFacts], balance: Money) -> bool:
+    owed = _sum(bill.remaining for bill in bills if bill.remaining is not None)
+    return owed.get(balance.currency, 0) != max(balance.minor, 0)
+
+
+def _covers(balance: Money, bill: BillFacts) -> bool:
+    return bill.total is None or bill.total.currency == balance.currency
+
+
+def location_amounts(
+    bills: Sequence[tuple[BillFacts, bool]], balance: Money | None, today: date
+) -> Amounts:
+    """Total what one location owes. Each pair is a bill and its manually-paid flag.
+
+    The bills are the source, unless one is unknown or there are none at all; then the
+    balance, if there is one, replaces the bills in its currency and counts as outstanding.
+    """
+    open_bills = [bill for bill, manual in bills if not manual]
+    unknown = [bill for bill in open_bills if derive_status(bill, today) is BillStatus.UNKNOWN]
+    # The balance that stands in for the bills, if any.
+    stand_in = balance if unknown or not bills else None
+    counted = open_bills
+    mismatch = False
+    if stand_in is None:
+        incomplete = bool(unknown)
+        # A manual payment is expected to make the provider's balance differ.
+        if balance is not None and not unknown and len(open_bills) == len(bills):
+            mismatch = _differs(open_bills, balance)
+    else:
+        counted = [
+            bill
+            for bill in open_bills
+            if bill.remaining is None or bill.remaining.currency != stand_in.currency
+        ]
+        incomplete = not all(_covers(stand_in, bill) for bill in unknown)
+    groups = _by_due_group(counted, today)
+    if stand_in is not None:
+        groups["outstanding"] = _add(groups["outstanding"], _sum([stand_in]))
+    return Amounts(unknown_bills=len(unknown), mismatch=mismatch, incomplete=incomplete, **groups)
