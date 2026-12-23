@@ -166,19 +166,22 @@ def test_of_two_simultaneous_setups_one_wins(new_site: Site, processes: int) -> 
     apps = [new_site.app, new_site.app if processes == 1 else new_site.start()]
     passwords = ["first password", "second password"]
 
-    async def set_up(client: httpx.AsyncClient, password: str) -> int:
+    async def set_up(client: httpx.AsyncClient, password: str) -> httpx.Response:
         page = await client.get("/setup")
         form = {"csrf_token": csrf_in(page), "setup_token": SETUP_CODE}
         both = {"password": password, "password_repeat": password}
-        return (await client.post("/setup", data=form | both)).status_code
+        return await client.post("/setup", data=form | both)
 
-    async def race() -> list[int]:
+    async def race() -> list[httpx.Response]:
         clients = [Browser(app, LOCAL, "192.0.2.7").client for app in apps]
         return await asyncio.gather(*map(set_up, clients, passwords))
 
-    statuses = asyncio.run(race())
+    answers = asyncio.run(race())
+    statuses = [answer.status_code for answer in answers]
     assert sorted(statuses) == [303, 409]
     won = statuses.index(303)
+    known = ["known_browser" in str(answer.headers) for answer in answers]
+    assert known[won] and not known[1 - won]
     assert new_site.browser().sign_in(passwords[won]).status_code == 303
     assert new_site.browser().sign_in(passwords[1 - won]).status_code == 401
 
@@ -468,6 +471,33 @@ def test_strangers_cannot_lock_a_known_browser_out(site: Site, browser: Browser)
     assert browser.sign_in().status_code == 303
     # Neither the failure nor the success counted for the others.
     assert site.browser().sign_in().headers["retry-after"] == "30"
+
+
+def test_strangers_cannot_lock_the_owner_out_after_setup(new_site: Site) -> None:
+    browser = new_site.browser()
+    answer = browser.set_up()
+    assert browser.cookie("session") is None
+    lock(new_site.browser())
+    signed_in = browser.sign_in()
+    assert signed_in.status_code == 303
+
+    def attributes(response: httpx.Response) -> list[str]:
+        cookies = response.headers.get_list("set-cookie")
+        return [c.partition(";")[2] for c in cookies if "known_browser=" in c]
+
+    assert len(attributes(answer)) == 1
+    assert attributes(answer) == attributes(signed_in)
+
+
+@pytest.mark.parametrize(
+    ("token", "password", "status"), [("wrong", RIGHT, 401), (SETUP_CODE, "too short", 422)]
+)
+def test_a_failed_setup_does_not_make_a_browser_known(
+    new_site: Site, token: str, password: str, status: int
+) -> None:
+    browser = new_site.browser()
+    assert browser.set_up(token, password).status_code == status
+    assert browser.cookie("known_browser") is None
 
 
 def test_known_browsers_share_a_throttle_of_their_own(site: Site, browser: Browser) -> None:

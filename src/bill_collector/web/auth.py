@@ -205,8 +205,12 @@ class Auth:
         async with self._strangers.attempt:
             self._check_setup_token(token)
 
-    async def set_up(self, token: str, password: str) -> None:
-        """Create the administrator with a password that :func:`password_problem` accepts."""
+    async def set_up(self, token: str, password: str) -> str:
+        """Create the administrator with a password that :func:`password_problem` accepts.
+
+        Returns the value that makes this browser known, so that strangers cannot lock the
+        first sign-in. It opens no session.
+        """
         async with self._strangers.attempt:
             self._check_setup_token(token)
             password_hash = await asyncio.to_thread(self._hasher.hash, _normal(password))
@@ -214,6 +218,7 @@ class Auth:
                 raise AlreadySetUpError
             self._setup_token = None
             self._events.info("administrator created")
+        return self._new_known_browser(password_hash)
 
     async def sign_in(
         self, password: str, old_token: str | None, known_browser: str | None
@@ -242,7 +247,7 @@ class Auth:
         return f"{claim}.{_known_browser_mac(password_hash, claim)}"
 
     def _is_known(self, value: str | None) -> bool:
-        """Whether this browser has signed in before with the current password.
+        """Whether this browser signed in, or did the setup, with the current password.
 
         That only earns it a throttle that strangers cannot lock.
         """
@@ -395,6 +400,11 @@ def _refused_form(
     return _form_page(request, template, 401, errors={field: message})
 
 
+def _remember_browser(request: Request, response: Response, value: str) -> None:
+    max_age = int(_KNOWN_FOR.total_seconds())
+    _cookies(request).set(response, "known_browser", value, max_age=max_age)
+
+
 def password_problem(t: Translator, password: str, repeated: str) -> dict[str, str]:
     """What is wrong with a new password, by form field; empty if nothing is."""
     if len(_normal(password)) < MIN_PASSWORD:
@@ -437,12 +447,14 @@ async def set_up(
         await auth.check_setup_token(setup_token)
         if errors := password_problem(t, password, password_repeat):
             return _form_page(request, "setup.html", 422, errors=errors)
-        await auth.set_up(setup_token, password)
+        known_browser = await auth.set_up(setup_token, password)
     except AlreadySetUpError:
         raise HTTPException(409) from None
     except (ThrottledError, WrongSecretError) as error:
         return _refused_form(request, "setup.html", error, "setup_token", t("setup.wrong_token"))
-    return RedirectResponse("/signin", 303)
+    response = RedirectResponse("/signin", 303)
+    _remember_browser(request, response, known_browser)
+    return response
 
 
 @public.get("/signin")
@@ -481,8 +493,7 @@ async def sign_in(
         return _refused_form(request, "signin.html", error, "password", message)
     response = RedirectResponse(local_path(target), 303)
     cookies.set(response, "session", signed_in.session, max_age=int(_LONGEST.total_seconds()))
-    known_for = int(_KNOWN_FOR.total_seconds())
-    cookies.set(response, "known_browser", signed_in.known_browser, max_age=known_for)
+    _remember_browser(request, response, signed_in.known_browser)
     cookies.delete(response, "form")
     return response
 
