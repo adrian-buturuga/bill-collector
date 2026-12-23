@@ -56,6 +56,10 @@ from bill_collector.storage.tables import meta as meta_table
 _DATABASE = "bill-collector.db"
 _log = logging.getLogger(__name__)
 
+# Names in the meta table.
+VAULT_MARKER = "vault-marker"
+DATABASE_ID = "database-id"
+
 SecretKind = Literal["credentials", "session"]
 
 
@@ -308,6 +312,20 @@ def _upsert_meta(connection: Connection, key: str, value: bytes) -> None:
     )
 
 
+def _meta_value(connection: Connection, key: str) -> bytes | None:
+    query = select(meta_table.c.value).where(meta_table.c.key == key)
+    value: bytes | None = connection.execute(query).scalar_one_or_none()
+    return value
+
+
+def _has_secrets(connection: Connection) -> bool:
+    return connection.execute(select(secret.c.account_id).limit(1)).first() is not None
+
+
+def _new_database_id() -> bytes:
+    return secrets.token_hex(16).encode()
+
+
 def _secret_is(account_id: str, kind: SecretKind) -> ColumnElement[bool]:
     return and_(secret.c.account_id == account_id, secret.c.kind == kind)
 
@@ -556,15 +574,53 @@ class Repo:
 
     def get_meta(self, key: str) -> bytes | None:
         """A stored application value."""
-        value: bytes | None = self._scalar(
-            select(meta_table.c.value).where(meta_table.c.key == key)
-        )
-        return value
+        with self._engine.connect() as connection:
+            return _meta_value(connection, key)
 
     def set_meta(self, key: str, value: bytes) -> None:
         """Store or replace an application value."""
         with self._writer.begin() as connection:
             _upsert_meta(connection, key, value)
+
+    def ensure_marker(self, sealed: bytes) -> bytes | None:
+        """Store the vault marker unless there is one, and return the one in force.
+
+        ``None``, with nothing stored, if there are secrets but no marker.
+        """
+        with self._writer.begin() as connection:
+            stored = _meta_value(connection, VAULT_MARKER)
+            if stored is not None:
+                return stored
+            if _has_secrets(connection):
+                return None
+            _upsert_meta(connection, VAULT_MARKER, sealed)
+        return sealed
+
+    def ensure_database_id(self) -> str | None:
+        """The random ID of this database, created on first use.
+
+        ``None``, with nothing stored, if there is a marker or a secret but no ID.
+        """
+        with self._writer.begin() as connection:
+            stored = _meta_value(connection, DATABASE_ID)
+            if stored is None:
+                if _has_secrets(connection) or _meta_value(connection, VAULT_MARKER) is not None:
+                    return None
+                stored = _new_database_id()
+                _upsert_meta(connection, DATABASE_ID, stored)
+        return stored.decode()
+
+    def reset_secrets(self) -> None:
+        """Forget every secret and the key they were sealed with; bills are kept.
+
+        The new database ID makes the vault start over with a new keychain entry. The
+        application must be stopped.
+        """
+        with self._writer.begin() as connection:
+            connection.execute(delete(secret))
+            connection.execute(delete(meta_table).where(meta_table.c.key == VAULT_MARKER))
+            _upsert_meta(connection, DATABASE_ID, _new_database_id())
+            connection.execute(update(account).values(state=AccountState.ACTION_REQUIRED))
 
 
 def _tighten_folder(folder: Path) -> None:

@@ -6,6 +6,7 @@ or Unicode decoding error, carry the text they failed on.
 
 import base64
 import json
+import logging
 import os
 import re
 import secrets
@@ -25,7 +26,9 @@ from keyring.backend import KeyringBackend
 from keyring.backends.chainer import ChainerBackend
 
 from bill_collector.config import Settings
-from bill_collector.storage.repo import Repo, SecretKind
+from bill_collector.storage.repo import VAULT_MARKER, Repo, SecretKind
+
+_log = logging.getLogger(__name__)
 
 _KEY_BYTES = 32
 _KEY_TEXT = re.compile(r"([A-Za-z0-9_-]{43}=)(?:\r?\n)?")
@@ -34,7 +37,6 @@ _KEY_FILE_LIMIT = 64
 _VERSION = b"\x01"
 _NONCE_BYTES = 12
 
-_MARKER = "vault-marker"
 _MARKER_VALUE = b"bill-collector"
 # Records are bound to "account:kind", so without a colon no record can match this.
 _MARKER_BINDING = b"vault-marker"
@@ -42,10 +44,11 @@ _MARKER_BINDING = b"vault-marker"
 # Docker mounts secrets here, often readable by everyone inside the container.
 _SECRET_MOUNT = Path("/run/secrets")
 
+# Keychain services end in ":" and the database ID, so databases do not share a key. Neither
+# the ID nor "pending" can be in the username: with two usernames in one service, the Windows
+# backend moves entries around and would leave a copy of the old key behind after a rotation.
 _USERNAME = "master-key"
 _CURRENT = "bill-collector"
-# A service of its own: with two usernames in one service, the Windows backend moves
-# entries around and would leave a copy of the old key behind after a rotation.
 _PENDING = "bill-collector-pending"
 
 
@@ -77,10 +80,12 @@ def decode_key(text: str) -> bytes:
     raise VaultError("malformed key: expected 32 bytes as URL-safe base64")
 
 
-def read_key_file(path: Path) -> bytes:
+def read_key_file(path: Path, setting: str = "BILL_COLLECTOR_KEY_FILE") -> bytes:
     """Read a key file, refusing one that other users can access.
 
-    Files under ``/run/secrets`` are exempt, since Docker decides their mode.
+    Files under ``/run/secrets`` are exempt, since Docker decides their mode. ``setting`` is
+    where the path came from. It is named instead of a path that leads nowhere, because that
+    may be a key pasted by mistake.
     """
     content = None
     with suppress(OSError):
@@ -90,7 +95,7 @@ def read_key_file(path: Path) -> bytes:
                 mode = os.fstat(file.fileno()).st_mode
                 content = file.read(_KEY_FILE_LIMIT)
     if content is None:
-        raise VaultError(f"key file {path} is missing or cannot be read")
+        raise VaultError(f"the key file set by {setting} is missing or cannot be read")
     exposed = sys.platform != "win32" and stat.S_IMODE(mode) & 0o077
     if exposed and not path.is_relative_to(_SECRET_MOUNT):
         raise VaultError(f"key file {path} is open to other users; run: chmod 600 {path}")
@@ -127,18 +132,26 @@ def _seal_marker(cipher: AESGCM) -> bytes:
     return _seal(cipher, _MARKER_VALUE, _MARKER_BINDING)
 
 
-def _opens(cipher: AESGCM, marker: bytes | None) -> bool:
-    return marker is not None and _unseal(cipher, marker, _MARKER_BINDING) == _MARKER_VALUE
+def _opens(cipher: AESGCM, marker: bytes) -> bool:
+    return _unseal(cipher, marker, _MARKER_BINDING) == _MARKER_VALUE
 
 
 def _binding(account_id: str, kind: SecretKind) -> bytes:
     return f"{account_id}:{kind}".encode()
 
 
+def _has_text_keys(value: Any) -> bool:
+    """Whether every dictionary inside has only text keys; json would convert others."""
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _has_text_keys(item) for key, item in value.items())
+    return not isinstance(value, list | tuple) or all(map(_has_text_keys, value))
+
+
 def _to_json(value: dict[str, Any]) -> bytes:
     if isinstance(value, dict):
         with suppress(TypeError, ValueError, RecursionError):
-            return json.dumps(value, allow_nan=False).encode()
+            if _has_text_keys(value):
+                return json.dumps(value, allow_nan=False).encode()
     raise VaultError("a secret must be a JSON object")
 
 
@@ -157,16 +170,17 @@ class Vault:
     def __init__(self, repo: Repo, key: bytes, clock: Callable[[], datetime]) -> None:
         """Open the vault; raise :class:`VaultError` if the key is not the database's.
 
-        A database without secrets adopts the key. ``clock`` returns the time in UTC.
+        A database without secrets adopts the key. ``clock`` returns the time in UTC. Only one
+        process may use the vault of a database at a time; the marker is still never
+        overwritten if two of them start together.
         """
         self._repo = repo
         self._cipher = _cipher(key)
         self._clock = clock
-        if repo.get_meta(_MARKER) is None:
-            if repo.list_secrets():
-                raise VaultError("the database has secrets but nothing to check the key against")
-            repo.set_meta(_MARKER, _seal_marker(self._cipher))
-        if not _opens(self._cipher, repo.get_meta(_MARKER)):
+        marker = repo.ensure_marker(_seal_marker(self._cipher))
+        if marker is None:
+            raise VaultError("the database has secrets but nothing to check the key against")
+        if not _opens(self._cipher, marker):
             raise VaultError("the key does not match the database")
 
     def store(self, account_id: str, kind: SecretKind, value: dict[str, Any]) -> None:
@@ -192,7 +206,7 @@ class Vault:
             plain = self._open(record.account_id, record.kind, record.sealed)
             sealed = _seal(cipher, plain, _binding(record.account_id, record.kind))
             records.append(replace(record, sealed=sealed))
-        self._repo.replace_secrets(records, {_MARKER: _seal_marker(cipher)})
+        self._repo.replace_secrets(records, {VAULT_MARKER: _seal_marker(cipher)})
         self._cipher = cipher
 
     def _open(self, account_id: str, kind: SecretKind, sealed: bytes) -> bytes:
@@ -237,12 +251,26 @@ def _write_entry(service: str, key: bytes) -> None:
         raise VaultError("the system keychain did not keep the key")
 
 
-def _promote(key: bytes) -> None:
-    """Make the pending key the current one."""
-    _write_entry(_CURRENT, key)
-    # A leftover is harmless: it is only looked at when the current key does not fit.
+def _promote(database_id: str, key: bytes) -> bool:
+    """Make the pending key the current one; ``False`` if the keychain did not allow it."""
     with suppress(VaultError):
-        _in_keychain(lambda backend: backend.delete_password(_PENDING, _USERNAME))
+        _write_entry(f"{_CURRENT}:{database_id}", key)
+        # A leftover is harmless: it is only looked at when the current key does not fit.
+        with suppress(VaultError):
+            pending = f"{_PENDING}:{database_id}"
+            _in_keychain(lambda backend: backend.delete_password(pending, _USERNAME))
+        return True
+    return False
+
+
+def _database_id(repo: Repo) -> str:
+    database_id = repo.ensure_database_id()
+    if database_id is None:
+        raise VaultError(
+            "the database was not used with the system keychain before; "
+            "set BILL_COLLECTOR_KEY_FILE to its key file"
+        )
+    return database_id
 
 
 def _matching_key(service: str, marker: bytes) -> bytes | None:
@@ -256,15 +284,15 @@ def _matching_key(service: str, marker: bytes) -> bytes | None:
     return None
 
 
-def _first_key(repo: Repo) -> bytes:
+def _first_key(repo: Repo, service: str) -> bytes:
     """The key for a database that has no marker yet."""
-    text = _read_entry(_CURRENT)
+    text = _read_entry(service)
     if text is not None:
         return decode_key(text)
     if repo.list_secrets():
         raise VaultError("the database has secrets but the system keychain has no key")
     key = generate_key()
-    _write_entry(_CURRENT, key)
+    _write_entry(service, key)
     return key
 
 
@@ -273,18 +301,23 @@ def load_or_create_key(settings: Settings, repo: Repo) -> bytes:
 
     A key is only ever created in the keychain, for a database that never had one. If a
     keychain rotation was cut short, this finds which key the database uses and settles on it.
+    Two processes must not do this for one database at a time: each could create a key.
     """
     if settings.key_file is not None:
         return read_key_file(settings.key_file)
-    marker = repo.get_meta(_MARKER)
+    # Stored before the key, and the key before the marker, so stopping in between is safe.
+    database_id = _database_id(repo)
+    current = f"{_CURRENT}:{database_id}"
+    marker = repo.get_meta(VAULT_MARKER)
     if marker is None:
-        return _first_key(repo)
-    key = _matching_key(_CURRENT, marker)
+        return _first_key(repo, current)
+    key = _matching_key(current, marker)
     if key is None:
-        key = _matching_key(_PENDING, marker)
+        key = _matching_key(f"{_PENDING}:{database_id}", marker)
         if key is None:
             raise VaultError("the system keychain has no key that matches the database")
-        _promote(key)
+        if not _promote(database_id, key):
+            _log.warning("could not finish the key rotation in the keychain; will try again")
     return key
 
 
@@ -297,9 +330,17 @@ def rotate_keychain_key(settings: Settings, repo: Repo, clock: Callable[[], date
     """
     if settings.key_file is not None:
         raise VaultError("the key is in a key file, not in the system keychain")
-    # This also moves a pending key that is in use to safety before it is overwritten.
-    vault = Vault(repo, load_or_create_key(settings, repo), clock)
+    key = load_or_create_key(settings, repo)
+    database_id = _database_id(repo)
+    # If an earlier rotation is unfinished, pending may be the only copy of the key in use.
+    if _read_entry(f"{_CURRENT}:{database_id}") != encode_key(key):
+        raise VaultError("an earlier key rotation could not be finished in the system keychain")
+    vault = Vault(repo, key, clock)
     new_key = generate_key()
-    _write_entry(_PENDING, new_key)
+    _write_entry(f"{_PENDING}:{database_id}", new_key)
     vault.rotate(new_key)
-    _promote(new_key)
+    if not _promote(database_id, new_key):
+        raise VaultError(
+            "the database already uses the new key, but the system keychain still lists it as "
+            "pending; the next start finishes the job"
+        )

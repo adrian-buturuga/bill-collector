@@ -4,6 +4,7 @@ import sqlite3
 import stat
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -436,6 +437,93 @@ def test_meta(repo: Repo) -> None:
     repo.set_meta("k", b"1")
     repo.set_meta("k", b"2")
     assert repo.get_meta("k") == b"2"
+
+
+def test_first_marker_stays(repo: Repo) -> None:
+    assert repo.ensure_marker(b"first") == b"first"
+    assert repo.ensure_marker(b"second") == b"first"
+    assert repo.get_meta("vault-marker") == b"first"
+
+
+def test_no_marker_is_added_to_existing_secrets(repo: Repo, account: Account) -> None:
+    repo.put_secret(account.id, "session", b"sealed", NOW)
+    assert repo.ensure_marker(b"late") is None
+    assert repo.get_meta("vault-marker") is None
+
+
+def test_marker_and_database_id_have_one_winner(repo: Repo) -> None:
+    with ThreadPoolExecutor(8) as pool:
+        markers = set(pool.map(repo.ensure_marker, [bytes([n]) for n in range(8)]))
+    assert markers == {repo.get_meta("vault-marker")}
+
+    repo.reset_secrets()
+    with ThreadPoolExecutor(8) as pool:
+        ids = set(pool.map(lambda _: repo.ensure_database_id(), range(8)))
+    assert len(ids) == 1
+
+
+def test_database_id_is_random_and_stays(repo: Repo, tmp_path: Path) -> None:
+    first = repo.ensure_database_id()
+    assert first is not None and len(bytes.fromhex(first)) == 16
+    repo.ensure_marker(b"marker")
+    assert repo.ensure_database_id() == first
+
+    engine = open_database(tmp_path / "other")
+    assert Repo(engine).ensure_database_id() != first
+    engine.dispose()
+
+
+@pytest.mark.parametrize("existing", ["marker", "secret"])
+def test_no_database_id_is_added_to_a_used_vault(
+    repo: Repo, account: Account, existing: str
+) -> None:
+    if existing == "marker":
+        repo.ensure_marker(b"marker")
+    else:
+        repo.put_secret(account.id, "session", b"sealed", NOW)
+    assert repo.ensure_database_id() is None
+    assert repo.get_meta("database-id") is None
+
+
+def test_reset_secrets_keeps_bills(repo: Repo, account: Account) -> None:
+    first_id = repo.ensure_database_id()
+    repo.ensure_marker(b"marker")
+    repo.set_meta("other", b"kept")
+    second = repo.add_account(account.household_id, "simulated", "Second", {})
+    repo.set_state(second.id, AccountState.OK)
+    repo.save_locations(account.id, [at(bill())], NOW)
+    for owner in (account, second):
+        repo.put_secret(owner.id, "credentials", b"sealed", NOW)
+        repo.put_secret(owner.id, "session", b"sealed", NOW)
+
+    repo.reset_secrets()
+
+    assert repo.list_secrets() == []
+    assert repo.get_meta("vault-marker") is None
+    assert repo.get_meta("other") == b"kept"
+    assert repo.get_meta("database-id") not in (None, str(first_id).encode())
+    assert {a.state for a in repo.list_accounts()} == {AccountState.ACTION_REQUIRED}
+    assert len(repo.list_bills()) == 1
+
+
+def test_failed_reset_changes_nothing(repo: Repo, engine: Engine, account: Account) -> None:
+    first_id = repo.ensure_database_id()
+    repo.ensure_marker(b"marker")
+    repo.put_secret(account.id, "session", b"sealed", NOW)
+    for event in ("UPDATE ON account", "DELETE ON secret", "DELETE ON meta", "UPDATE ON meta"):
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER stop BEFORE {event} BEGIN SELECT RAISE(ABORT, 'disk'); END"
+            )
+        with pytest.raises(IntegrityError, match="disk"):
+            repo.reset_secrets()
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER stop")
+
+        assert repo.get_secret(account.id, "session") == b"sealed"
+        assert repo.get_meta("vault-marker") == b"marker"
+        assert repo.ensure_database_id() == first_id
+        assert [a.state for a in repo.list_accounts()] == [AccountState.NEW]
 
 
 # Time

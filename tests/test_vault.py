@@ -32,10 +32,23 @@ OTHER_KEY = bytes(range(100, 132))
 HIDDEN = "correct-horse-battery"
 VALUE = {"user": "someone", "password": HIDDEN, "cookies": [{"n": "ș", "v": None}]}
 
-MAIN = ("bill-collector", "master-key")
-PENDING = ("bill-collector-pending", "master-key")
+DATABASE_ID = "0123456789abcdef" * 2
 
 type Keychain = dict[tuple[str, str], str]
+
+
+def main_entry(repo: Repo) -> tuple[str, str]:
+    return f"bill-collector:{database_id(repo)}", "master-key"
+
+
+def pending_entry(repo: Repo) -> tuple[str, str]:
+    return f"bill-collector-pending:{database_id(repo)}", "master-key"
+
+
+def database_id(repo: Repo) -> str:
+    stored = repo.get_meta("database-id")
+    assert stored is not None
+    return stored.decode()
 
 
 def clock() -> datetime:
@@ -177,6 +190,8 @@ def test_any_changed_or_missing_byte_is_refused(repo: Repo, account_id: str) -> 
         {"password": HIDDEN, "extra": object()},
         {"password": HIDDEN, "extra": float("nan")},
         {"password": HIDDEN, "extra": HIDDEN.encode()},
+        {1: HIDDEN},
+        {"password": HIDDEN, "extra": [({"a": {None: 1}},)]},
         [HIDDEN],
         HIDDEN,
     ],
@@ -236,6 +251,18 @@ def test_secrets_without_a_marker_are_refused(repo: Repo, account_id: str) -> No
     with pytest.raises(VaultError):
         Vault(repo, KEY, clock)
     assert repo.get_meta("vault-marker") is None
+
+
+def test_marker_of_another_process_is_not_overwritten(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Vault(repo, KEY, clock)
+    with monkeypatch.context() as patch:
+        # What a process sees that looked just before the other one wrote.
+        patch.setattr(repo, "get_meta", lambda key: None)
+        with pytest.raises(VaultError):
+            Vault(repo, OTHER_KEY, clock)
+    Vault(repo, KEY, clock)
 
 
 # Rotation
@@ -344,9 +371,18 @@ def write_key_file(path: Path, content: bytes, mode: int = 0o600) -> Path:
 def test_key_file_is_used_instead_of_the_keychain(
     settings: Settings, repo: Repo, tmp_path: Path, keychain: Keychain
 ) -> None:
-    keychain[MAIN] = encode_key(OTHER_KEY)
+    repo.set_meta("database-id", DATABASE_ID.encode())
+    keychain[main_entry(repo)] = encode_key(OTHER_KEY)
     path = write_key_file(tmp_path / "key", encode_key(KEY).encode() + b"\n")
     assert load_or_create_key(with_key_file(settings, path), repo) == KEY
+
+
+def test_key_given_instead_of_a_path_is_not_shown(settings: Settings, repo: Repo) -> None:
+    mistaken = with_key_file(settings, Path(encode_key(KEY)))
+    with pytest.raises(VaultError, match="BILL_COLLECTOR_KEY_FILE") as caught:
+        load_or_create_key(mistaken, repo)
+    assert_reveals_nothing(caught.value)
+    assert encode_key(KEY) not in repr(mistaken)
 
 
 def test_missing_key_file_is_never_created(
@@ -422,49 +458,59 @@ def test_mounted_secret_may_be_open_but_not_point_elsewhere(
 
 def test_first_start_creates_one_key(settings: Settings, repo: Repo, keychain: Keychain) -> None:
     key = load_or_create_key(settings, repo)
-    assert keychain == {MAIN: encode_key(key)}
+    assert keychain == {main_entry(repo): encode_key(key)}
     assert load_or_create_key(settings, repo) == key
     Vault(repo, key, clock)
     assert load_or_create_key(settings, repo) == key
 
 
+@pytest.mark.parametrize("known", [True, False])
 def test_missing_key_with_secrets_creates_nothing(
-    settings: Settings, repo: Repo, account_id: str, keychain: Keychain
+    settings: Settings, repo: Repo, account_id: str, keychain: Keychain, known: bool
 ) -> None:
+    if known:
+        repo.set_meta("database-id", DATABASE_ID.encode())
     repo.put_secret(account_id, "session", b"sealed", NOW)  # no marker either
     with pytest.raises(VaultError):
         load_or_create_key(settings, repo)
     assert not keychain
+    assert (repo.get_meta("database-id") is not None) is known
 
 
+@pytest.mark.parametrize("known", [True, False])
 def test_missing_key_with_a_marker_creates_nothing(
-    settings: Settings, repo: Repo, keychain: Keychain
+    settings: Settings, repo: Repo, keychain: Keychain, known: bool
 ) -> None:
+    if known:
+        repo.set_meta("database-id", DATABASE_ID.encode())
     Vault(repo, KEY, clock)
     with pytest.raises(VaultError):
         load_or_create_key(settings, repo)
     assert not keychain
+    assert (repo.get_meta("database-id") is not None) is known
 
 
 @pytest.mark.parametrize("stored", ["garbage", encode_key(OTHER_KEY)])
 def test_unusable_entry_is_refused_and_kept(
     settings: Settings, repo: Repo, keychain: Keychain, stored: str
 ) -> None:
+    repo.set_meta("database-id", DATABASE_ID.encode())
     Vault(repo, KEY, clock)
-    keychain[MAIN] = stored
+    keychain[main_entry(repo)] = stored
     with pytest.raises(VaultError) as caught:
         load_or_create_key(settings, repo)
     assert_reveals_nothing(caught.value)
-    assert keychain == {MAIN: stored}
+    assert keychain == {main_entry(repo): stored}
 
 
 def test_malformed_entry_is_not_replaced_on_first_start(
     settings: Settings, repo: Repo, keychain: Keychain
 ) -> None:
-    keychain[MAIN] = "garbage"
+    repo.set_meta("database-id", DATABASE_ID.encode())
+    keychain[main_entry(repo)] = "garbage"
     with pytest.raises(VaultError):
         load_or_create_key(settings, repo)
-    assert keychain == {MAIN: "garbage"}
+    assert keychain == {main_entry(repo): "garbage"}
 
 
 class PlaintextKeyring(KeyringBackend):
@@ -514,7 +560,7 @@ def test_chained_backends_use_only_a_secure_one(
     secure = keyring.get_keyring()
     chain(monkeypatch, PlaintextKeyring(), secure)
     assert keychain == {} and load_or_create_key(settings, repo)
-    assert MAIN in keychain
+    assert main_entry(repo) in keychain
 
     chain(monkeypatch, PlaintextKeyring(), PlaintextKeyring())
     with pytest.raises(VaultError, match="BILL_COLLECTOR_KEY_FILE"):
@@ -562,7 +608,7 @@ def assert_recovers(settings: Settings, repo: Repo, account_id: str) -> bytes:
     """Startup finds the current key, settles on it, and the secret opens."""
     key = load_or_create_key(settings, repo)
     assert Vault(repo, key, clock).load(account_id, "credentials") == VALUE
-    assert keyring.get_password(*MAIN) == encode_key(key)
+    assert keyring.get_password(*main_entry(repo)) == encode_key(key)
     return key
 
 
@@ -572,7 +618,7 @@ def test_keychain_rotation(
     rotate_keychain_key(settings, repo, clock)
     new_key = assert_recovers(settings, repo, account_id)
     assert new_key != old_key
-    assert keychain == {MAIN: encode_key(new_key)}
+    assert keychain == {main_entry(repo): encode_key(new_key)}
     with pytest.raises(VaultError):
         Vault(repo, old_key, clock)
 
@@ -586,10 +632,11 @@ def crash_after(
 ) -> None:
     original = getattr(target, name)
 
-    def step(*args: Any) -> None:
-        original(*args)
+    def step(*args: Any) -> Any:
+        result = original(*args)
         if matches(*args):
             raise Crash
+        return result
 
     monkeypatch.setattr(target, name, step)
 
@@ -612,7 +659,7 @@ def test_crash_after_each_rotation_step(
         elif step == "clean":
             crash_after(patch, backend, "delete_password", lambda *args: True)
         else:
-            entry = {"pending": PENDING, "main": MAIN}[step]
+            entry = {"pending": pending_entry(repo), "main": main_entry(repo)}[step]
             crash_after(patch, backend, "set_password", lambda *args: args[:2] == entry)
         with pytest.raises(Crash):
             rotate_keychain_key(settings, repo, clock)
@@ -636,9 +683,11 @@ def test_second_rotation_right_after_a_crash_never_loses_the_key(
     # Without a startup in between, `pending` holds the only copy of the current key.
     with pytest.MonkeyPatch.context() as patch:
         if step == "database":
-            crash_after(patch, backend, "set_password", lambda *args: args[:2] == PENDING)
+            crash_after(
+                patch, backend, "set_password", lambda *args: args[:2] == pending_entry(repo)
+            )
         else:
-            crash_after(patch, backend, "set_password", lambda *args: args[:2] == MAIN)
+            crash_after(patch, backend, "set_password", lambda *args: args[:2] == main_entry(repo))
         with pytest.raises(Crash):
             rotate_keychain_key(settings, repo, clock)
     assert assert_recovers(settings, repo, account_id) != old_key
@@ -680,3 +729,118 @@ def test_keychain_rotation_is_refused_with_a_key_file(
         rotate_keychain_key(with_key_file(settings, path), repo, clock)
     assert not keychain
     assert path.read_bytes() == encode_key(KEY).encode()
+
+
+def test_failed_promotion_is_explained_and_finished_later(
+    settings: Settings,
+    repo: Repo,
+    account_id: str,
+    old_key: bytes,
+    keychain: Keychain,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    backend = keyring.get_keyring()
+    original = backend.set_password
+    main = main_entry(repo)
+
+    def main_is_locked(service: str, username: str, password: str) -> None:
+        if (service, username) == main:
+            raise OSError(password)
+        original(service, username, password)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backend, "set_password", main_is_locked)
+        with pytest.raises(VaultError, match="already uses the new key.*next start") as caught:
+            rotate_keychain_key(settings, repo, clock)
+        new_text = keychain[pending_entry(repo)]
+        assert_reveals_nothing(caught.value, new_text, encode_key(old_key))
+
+        # Still locked: startup goes on with the pending key and says so.
+        assert encode_key(load_or_create_key(settings, repo)) == new_text
+        [record] = caplog.records
+        assert record.levelname == "WARNING"
+        for hidden in (new_text, encode_key(old_key), database_id(repo)):
+            assert hidden not in record.getMessage()
+
+        # Another rotation would overwrite the only copy of the key in use.
+        with pytest.raises(VaultError):
+            rotate_keychain_key(settings, repo, clock)
+        assert keychain[pending_entry(repo)] == new_text
+
+    assert encode_key(assert_recovers(settings, repo, account_id)) == new_text
+
+
+# One key per database
+
+
+@pytest.mark.parametrize("step", ["id", "key", "marker"])
+def test_crash_after_each_step_of_first_use(
+    settings: Settings, repo: Repo, account_id: str, keychain: Keychain, step: str
+) -> None:
+    target, name = {
+        "id": (repo, "ensure_database_id"),
+        "key": (keyring.get_keyring(), "set_password"),
+        "marker": (repo, "ensure_marker"),
+    }[step]
+    with pytest.MonkeyPatch.context() as patch:
+        crash_after(patch, target, name, lambda *args: True)
+        with pytest.raises(Crash):
+            Vault(repo, load_or_create_key(settings, repo), clock)
+    first_id, first_entries = database_id(repo), dict(keychain)
+    assert bool(first_entries) is (step != "id")
+    assert (repo.get_meta("vault-marker") is not None) is (step == "marker")
+
+    key = load_or_create_key(settings, repo)
+    Vault(repo, key, clock).store(account_id, "credentials", VALUE)
+    assert assert_recovers(settings, repo, account_id) == key
+    assert database_id(repo) == first_id
+    assert keychain == (first_entries or {main_entry(repo): encode_key(key)})
+
+
+def test_databases_of_one_user_rotate_independently(
+    settings: Settings, repo: Repo, account_id: str, old_key: bytes, tmp_path: Path
+) -> None:
+    engine = open_database(tmp_path / "second")
+    try:
+        other = Repo(engine)
+        home = other.add_household("Home")
+        other_account = other.add_account(home.id, "simulated", "A", {}).id
+        other_key = load_or_create_key(settings, other)
+        Vault(other, other_key, clock).store(other_account, "credentials", VALUE)
+        assert other_key != old_key
+
+        rotate_keychain_key(settings, repo, clock)
+        new_key = assert_recovers(settings, repo, account_id)
+        assert assert_recovers(settings, other, other_account) == other_key
+
+        rotate_keychain_key(settings, other, clock)
+        assert assert_recovers(settings, other, other_account) not in (other_key, new_key)
+        assert assert_recovers(settings, repo, account_id) == new_key
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("damage", ["malformed", "lost"])
+def test_fresh_key_after_a_reset(
+    settings: Settings,
+    repo: Repo,
+    account_id: str,
+    old_key: bytes,
+    keychain: Keychain,
+    damage: str,
+) -> None:
+    old_entry = main_entry(repo)
+    keychain.clear()
+    if damage == "malformed":
+        keychain[old_entry] = "garbage"
+    with pytest.raises(VaultError):
+        load_or_create_key(settings, repo)
+
+    repo.reset_secrets()
+
+    key = load_or_create_key(settings, repo)
+    vault = Vault(repo, key, clock)
+    assert key != old_key and main_entry(repo) != old_entry
+    assert vault.load(account_id, "credentials") is None
+    vault.store(account_id, "credentials", VALUE)
+    assert assert_recovers(settings, repo, account_id) == key

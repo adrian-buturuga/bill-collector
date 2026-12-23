@@ -63,3 +63,18 @@ def test_empty_variables_mean_the_default(monkeypatch: pytest.MonkeyPatch) -> No
     s = Settings()
     assert s.key_file is None
     assert s.data_dir == user_data_path("bill-collector", appauthor=False)
+
+
+def test_key_given_instead_of_a_path_is_not_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    monkeypatch.chdir(tmp_path)  # so that the key, as a relative path, is inside data_dir
+    monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", ".")
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", key)
+    with pytest.raises(ValidationError, match="key_file must be outside") as caught:
+        Settings()
+    shown = str(caught.value) + repr(caught.value)
+    assert "input_value" not in shown
+    # pydantic shortens long input, so look for a part of the key too.
+    assert key[:8] not in shown and key[-12:] not in shown
