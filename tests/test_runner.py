@@ -25,7 +25,7 @@ from bill_collector.connectors.base import (
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
 from bill_collector.domain.bills import LocationFacts
-from bill_collector.runner import AccountPausedError, Runner
+from bill_collector.runner import AccountPausedError, Refresh, Runner
 from bill_collector.storage.repo import (
     Account,
     AccountState,
@@ -574,6 +574,35 @@ def test_operation_gives_a_ready_context_under_the_lock(world: World) -> None:
 
 
 # Keep-alive
+
+
+@pytest.mark.parametrize(
+    ("error", "result"),
+    [
+        (None, Refresh.DONE),
+        (SessionExpired(), Refresh.REFUSED),
+        (ConnectorError(ErrorCategory.BLOCKED, "blocked"), ErrorCategory.BLOCKED),
+        (TimeoutError(), ErrorCategory.PROVIDER_UNAVAILABLE),
+        (RuntimeError("crash"), ErrorCategory.FORMAT_CHANGED),
+    ],
+)
+def test_keep_alive_says_how_it_went(
+    world: World, error: Exception | None, result: Refresh | ErrorCategory
+) -> None:
+    account_id = world.account(session=STORED)
+
+    async def refresh(ctx: Context, session: Session) -> Session:
+        if error is not None:
+            raise error
+        return session
+
+    world.scripted.refreshes = [refresh]
+    assert asyncio.run(world.runner().keep_alive(account_id)) == result
+
+
+def test_keep_alive_without_a_session_is_skipped(world: World) -> None:
+    account_id = world.account()
+    assert asyncio.run(world.runner().keep_alive(account_id)) is Refresh.SKIPPED
 
 
 def test_keep_alive_only_refreshes(world: World) -> None:

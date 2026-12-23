@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from enum import StrEnum, auto
 
 from bill_collector.connectors.base import (
     Challenge,
@@ -39,6 +40,18 @@ PAUSED = frozenset({AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIR
 
 class AccountPausedError(RuntimeError):
     """The account waits for its owner, so it is not checked."""
+
+
+class Refresh(StrEnum):
+    """How a keep-alive went, unless the provider or the way to it failed."""
+
+    DONE = auto()
+    SKIPPED = auto()
+    # The provider no longer takes the session.
+    REFUSED = auto()
+
+
+type KeepAlive = Refresh | ErrorCategory
 
 
 class _UnclearLoginError(Exception):
@@ -189,35 +202,41 @@ class Runner:
             self._record(account, run_id, started, decided[0])
             return decided[0].outcome
 
-    async def keep_alive(self, account_id: str) -> None:
-        """Refresh the stored session, and do nothing else."""
+    async def keep_alive(self, account_id: str) -> KeepAlive:
+        """Refresh the stored session, do nothing else, and say how it went."""
         async with self.lock(account_id):
             account = self._account(account_id)
             connector = self._connector(account)
             if account.state in PAUSED or connector is None:
-                return
+                return Refresh.SKIPPED
             # The account may be deleted while it is being refreshed.
             with suppress(NotFoundError):
-                await self._keep_alive(account, connector)
+                return await self._keep_alive(account, connector)
+            return Refresh.SKIPPED
 
-    async def _keep_alive(self, account: Account, connector: Connector) -> None:
+    async def _keep_alive(self, account: Account, connector: Connector) -> KeepAlive:
         try:
-            await self._refresh_stored(account.id, connector)
+            refreshed = await self._refresh_stored(account.id, connector)
         except SessionExpired:
             # Without a person the others simply sign in again at the next check.
             if connector.manifest.interactive_login:
                 self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
                 self._note("keep_alive_expired", account)
+            return Refresh.REFUSED
         except ConnectorError as error:
             self._note("keep_alive_failed", account, category=error.category)
+            return error.category
         except TimeoutError:
             category = ErrorCategory.PROVIDER_UNAVAILABLE
             self._note("keep_alive_failed", account, category=category)
+            return category
         except NotFoundError:
             raise
         except Exception as error:
             _log.error("unexpected error during keep-alive", exc_info=error)
             self._note("keep_alive_failed", account)
+            return ErrorCategory.FORMAT_CHANGED
+        return Refresh.DONE if refreshed else Refresh.SKIPPED
 
     def _account(self, account_id: str) -> Account:
         for account in self._repo.list_accounts():
@@ -323,12 +342,14 @@ class Runner:
             return _Result(RunOutcome.PARTIAL, AccountState.FAILING, bills=bills)
         return _Result(RunOutcome.OK, AccountState.OK, bills=bills)
 
-    async def _refresh_stored(self, account_id: str, connector: Connector) -> None:
+    async def _refresh_stored(self, account_id: str, connector: Connector) -> bool:
+        """Refresh the session if there is one, and say whether there was."""
         session = self._vault.load(account_id, "session")
         if session is None:
-            return
+            return False
         async with asyncio.timeout(self._limit), self._context(account_id, connector) as ctx:
             await self._renew(connector, ctx, session)
+        return True
 
     async def _renew(self, connector: Connector, ctx: Context, session: Session) -> Session:
         """Refresh and save, seeing it through if cancelled: the old token may be spent."""

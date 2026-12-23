@@ -1,8 +1,8 @@
 """When each account is checked.
 
 Too often may get the owner blocked and never means missed bills, so: one check a day at a
-time of the account's own, a few retries after a temporary failure, and nothing for an
-account that waits for its owner.
+time of the account's own, a few retries after a temporary failure, distance from a provider
+that has refused us, and nothing for an account that waits for its owner.
 """
 
 import asyncio
@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from bill_collector.connectors.base import ErrorCategory
 from bill_collector.connectors.registry import Registry
 from bill_collector.logs import SafeLogger
-from bill_collector.runner import PAUSED, AccountPausedError, Runner
+from bill_collector.runner import PAUSED, AccountPausedError, KeepAlive, Refresh, Runner
 from bill_collector.storage.repo import Account, CheckRun, NotFoundError, Repo, RunOutcome
 
 _log = logging.getLogger(__name__)
@@ -32,6 +32,13 @@ _AT_ONCE = 3
 _AHEAD = timedelta(days=1)
 # Failures that may pass by themselves. No category means our own vault failed.
 _TEMPORARY = frozenset({None, ErrorCategory.PROVIDER_UNAVAILABLE, ErrorCategory.FORMAT_CHANGED})
+# The provider told us to keep away.
+_REFUSALS = frozenset({ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED})
+_STAND_OFF = timedelta(hours=6)
+# After an error of our own, so that a fault such as a full disk is not met every look.
+_HOLD = timedelta(minutes=5)
+# Covers every attempt that can start within the stand-off.
+_ENOUGH = 32
 
 Action = Literal["check", "keep_alive"]
 
@@ -70,23 +77,53 @@ def _temporary(run: CheckRun) -> bool:
     return run.outcome is not RunOutcome.OK
 
 
+def _over(run: CheckRun) -> datetime:
+    return run.finished_at or run.started_at
+
+
+def _gap_over(last: CheckRun, now: datetime) -> bool:
+    """Whether enough time lies between the last attempt and the first one of a slot."""
+    if last.category in _REFUSALS:
+        return now >= _over(last) + _STAND_OFF
+    return now - last.started_at >= _COOLDOWN
+
+
 def _check_due(
     account_id: str, runs: Sequence[CheckRun], now: datetime, window: tuple[time, time]
 ) -> bool:
     slot = _latest_slot(account_id, now, window)
     attempts = [run for run in runs if run.started_at >= slot]
     if not attempts:
-        return True
+        # Delayed if need be, and still the check of this slot.
+        return not runs or _gap_over(max(runs, key=_started), now)
     last = max(attempts, key=_started)
     if len(attempts) > len(_RETRIES) or not _temporary(last):
         return False
-    return now >= (last.finished_at or last.started_at) + _RETRIES[len(attempts) - 1]
+    return now >= _over(last) + _RETRIES[len(attempts) - 1]
 
 
 def _refresh_due(now: datetime, interval: timedelta, moments: Sequence[datetime | None]) -> bool:
     # A moment more than an interval ahead comes from a wrong clock.
     past = [moment for moment in moments if moment is not None and moment <= now + interval]
     return not past or now - max(past) >= interval
+
+
+def _keep_away(
+    runs: Sequence[CheckRun],
+    now: datetime,
+    session_saved: datetime,
+    answer: tuple[datetime, KeepAlive] | None,
+) -> bool:
+    """Whether what the provider answered forbids a keep-alive for now."""
+    if any(run.category in _REFUSALS and now < _over(run) + _STAND_OFF for run in runs):
+        return True
+    if answer is None:
+        return False
+    answered, result = answer
+    if result is Refresh.REFUSED:
+        # Only a session that is newer than the refusal is worth another try.
+        return session_saved <= answered
+    return result in _REFUSALS and answered <= now + _AHEAD and now < answered + _STAND_OFF
 
 
 def next_action(
@@ -98,17 +135,22 @@ def next_action(
     keep_alive: timedelta | None,
     last_session_save: datetime | None,
     last_keep_alive: datetime | None = None,
+    last_answer: tuple[datetime, KeepAlive] | None = None,
 ) -> Action | None:
     """What is due for an account that nothing is being done with at the moment.
 
     ``runs`` are its latest runs, ``keep_alive`` the interval its connector declares, and
-    ``last_session_save`` is ``None`` if no session is stored.
+    ``last_session_save`` is ``None`` if no session is stored. ``last_answer`` is when the
+    latest keep-alive ended and how.
     """
     if account.state in PAUSED:
         return None
-    if _check_due(account.id, _believable(runs, now), now, window):
+    runs = _believable(runs, now)
+    if _check_due(account.id, runs, now, window):
         return "check"
     if keep_alive is None or last_session_save is None:
+        return None
+    if _keep_away(runs, now, last_session_save, last_answer):
         return None
     due = _refresh_due(now, keep_alive, (last_session_save, last_keep_alive))
     return "keep_alive" if due else None
@@ -146,6 +188,8 @@ class Scheduler:
         self._turns: dict[str, int] = {}
         self._turn = 0
         self._refreshed: dict[str, datetime] = {}
+        self._answers: dict[str, tuple[datetime, KeepAlive]] = {}
+        self._held: dict[str, datetime] = {}
         self._stopping = False
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -187,8 +231,15 @@ class Scheduler:
         for account in sorted(accounts, key=lambda a: self._turns.get(a.id, 0)):
             if len(self._tasks) >= _AT_ONCE:
                 return
-            if not self._busy(account.id) and (action := self._due(account)):
+            if self._busy(account.id) or self._holding(account.id):
+                continue
+            if action := self._due(account):
                 self._start(account, action)
+
+    def _holding(self, account_id: str) -> bool:
+        until = self._held.get(account_id)
+        # Further ahead than a whole hold means the clock was set back.
+        return until is not None and timedelta() < until - self._clock() <= _HOLD
 
     def _due(self, account: Account) -> Action | None:
         try:
@@ -203,6 +254,7 @@ class Scheduler:
                 keep_alive=interval,
                 last_session_save=saved,
                 last_keep_alive=self._refreshed.get(account.id),
+                last_answer=self._answers.get(account.id),
             )
         except Exception as error:
             self._report("could not tell what is due", account, error)
@@ -217,13 +269,12 @@ class Scheduler:
 
     def _runs(self, account_id: str, now: datetime) -> list[CheckRun]:
         """Enough of the latest runs to count every attempt the limits care about."""
-        wanted = len(_RETRIES) + 1
-        limit = wanted * 4
+        limit = _ENOUGH
         while True:
             runs = self._repo.list_runs(account_id, limit)
             believable = _believable(runs, now)
             # Runs from a wrong clock sort first and must not crowd out the others.
-            if len(believable) >= wanted or len(runs) < limit:
+            if len(believable) >= _ENOUGH or len(runs) < limit:
                 return believable
             limit *= 4
 
@@ -242,11 +293,14 @@ class Scheduler:
             if action == "check":
                 await self._runner.check(account.id)
             else:
-                await self._runner.keep_alive(account.id)
+                result = await self._runner.keep_alive(account.id)
+                if result is not Refresh.SKIPPED:
+                    self._answers[account.id] = (self._clock(), result)
         except (AccountPausedError, NotFoundError):
             # Paused or deleted since it was found to be due.
             self._events.info("skipped", account=account.short_id, connector=account.connector)
         except Exception as error:
+            self._held[account.id] = self._clock() + _HOLD
             self._report("a scheduled operation failed", account, error)
 
     def _report(self, message: str, account: Account, error: Exception) -> None:

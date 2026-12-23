@@ -21,6 +21,7 @@ from bill_collector.connectors.base import (
     Manifest,
     Reply,
     Session,
+    SessionExpired,
     Snapshot,
 )
 from bill_collector.connectors.registry import Registry
@@ -153,8 +154,60 @@ def test_a_missed_slot_runs_once_even_after_days() -> None:
     assert decide([run(NOW), old], NOW + MINUTE) is None
 
 
-def test_a_manual_run_before_the_slot_does_not_replace_it() -> None:
-    assert decide([run(SLOT - MINUTE)], SLOT) == "check"
+def test_a_manual_run_before_the_slot_delays_it_but_does_not_replace_it() -> None:
+    runs = [run(SLOT - MINUTE)]
+    assert decide(runs, SLOT) is None
+    assert decide(runs, SLOT + 14 * MINUTE - timedelta(seconds=1)) is None
+    assert decide(runs, SLOT + 14 * MINUTE) == "check"
+
+
+# Distance before the first check of a slot
+
+
+@pytest.mark.parametrize(
+    ("category", "before"),
+    [(ErrorCategory.BLOCKED, MINUTE), (ErrorCategory.RATE_LIMITED, timedelta(seconds=30))],
+)
+def test_a_refusal_just_before_the_slot_delays_it_by_six_hours(
+    category: ErrorCategory, before: timedelta
+) -> None:
+    runs = [run(SLOT - before, RunOutcome.FAILED, category, took=before)]
+    due = SLOT + 6 * HOUR
+    assert decide(runs, SLOT) is None
+    assert decide(runs, due - timedelta(seconds=1)) is None
+    # Well past the end of the window, and still run.
+    assert due.astimezone(LOCAL).time() > WINDOW[1]
+    assert decide(runs, due) == "check"
+
+
+def test_a_start_just_before_the_slot_after_days_off_keeps_a_gap() -> None:
+    runs = [run(SLOT - 3 * DAY)]
+    assert decide(runs, SLOT - 5 * MINUTE) == "check"
+    runs.insert(0, run(SLOT - 5 * MINUTE))
+    assert decide(runs, SLOT) is None
+    assert decide(runs, SLOT + 10 * MINUTE) == "check"
+
+
+def test_a_late_retry_of_yesterday_delays_today_which_keeps_its_retries() -> None:
+    down = ErrorCategory.PROVIDER_UNAVAILABLE
+    runs = [run(SLOT - 10 * MINUTE, RunOutcome.FAILED, down)]
+    assert decide(runs, SLOT) is None
+    assert decide(runs, SLOT + 5 * MINUTE) == "check"
+    runs.insert(0, run(SLOT + 5 * MINUTE, RunOutcome.FAILED, down))
+    assert decide(runs, SLOT + 10 * MINUTE) == "check"
+
+
+# Keep-alive after a refusal
+
+
+@pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
+def test_no_keep_alive_for_six_hours_after_a_refused_check(category: ErrorCategory) -> None:
+    refused = run(SLOT, RunOutcome.FAILED, category, took=MINUTE)
+    # Also when the owner has checked successfully since.
+    runs = [run(SLOT + HOUR), refused]
+    end = SLOT + MINUTE + 6 * HOUR
+    assert decide(runs, end - MINUTE, keep_alive=HOUR, saved=SLOT) is None
+    assert decide(runs, end, keep_alive=HOUR, saved=SLOT) == "keep_alive"
 
 
 # Retries
@@ -307,6 +360,9 @@ class Scripted:
         self.fetched: list[str] = []
         self.refreshed: list[str] = []
         self.failing: set[str] = set()
+        self.category = ErrorCategory.PROVIDER_UNAVAILABLE
+        self.expired: set[str] = set()
+        self.refreshing: asyncio.Event | None = None
         self.held: dict[str, asyncio.Event] = {}
         self.cancelled: list[str] = []
         self.running = 0
@@ -319,9 +375,15 @@ class Scripted:
         raise AssertionError("nobody answers")
 
     async def refresh(self, ctx: Context, session: Session) -> Session:
-        self.refreshed.append(str(session["token"]))
-        if session["token"] in self.failing:
-            raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
+        name = str(session["token"])
+        self.refreshed.append(name)
+        if name in self.expired:
+            raise SessionExpired
+        if name in self.failing:
+            raise ConnectorError(self.category, "network_error")
+        if self.refreshing is not None:
+            await self.refreshing.wait()
+            return {"token": f"new-{name}"}
         return session
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
@@ -338,7 +400,7 @@ class Scripted:
         finally:
             self.running -= 1
         if name in self.failing:
-            raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
+            raise ConnectorError(self.category, "network_error")
         return HOME
 
 
@@ -510,7 +572,8 @@ def test_accounts_that_stay_due_do_not_starve_the_others(
 
     async def script() -> None:
         task = await world.start()
-        await world.time.advance(30)
+        # By now a, b and c may be tried again, and they sort first.
+        await world.time.advance(300)
         assert world.scripted.fetched == ["d", "e"]
         await world.finish(task)
 
@@ -532,6 +595,132 @@ def test_a_failing_keep_alive_is_tried_once_per_interval(world: World) -> None:
         assert len(world.runs(account_id)) == 1
         await world.finish(task)
 
+    play(world, script)
+
+
+@pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
+def test_a_refused_refresh_is_not_repeated_for_six_hours(
+    world: World, category: ErrorCategory
+) -> None:
+    account_id = world.account("kept", "keeping")
+
+    async def script() -> None:
+        await world.runner.check(account_id)
+        world.keeping.failing.add("kept")
+        world.keeping.category = category
+        task = await world.start()
+        await world.time.advance(20 * 60)
+        assert world.keeping.refreshed == ["kept"]
+        world.keeping.failing.clear()
+        await world.time.advance(6 * 3600 - 30)
+        assert world.keeping.refreshed == ["kept"]
+        await world.time.advance(30)
+        assert world.keeping.refreshed == ["kept"] * 2
+        # And from then on at the normal interval.
+        await world.time.advance(19 * 60)
+        assert world.keeping.refreshed == ["kept"] * 2
+        await world.time.advance(60)
+        assert world.keeping.refreshed == ["kept"] * 3
+        await world.finish(task)
+
+    play(world, script)
+
+
+@pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
+def test_a_refused_check_stops_keep_alives_for_six_hours(
+    world: World, category: ErrorCategory
+) -> None:
+    account_id = world.account("kept", "keeping")
+    world.keeping.failing.add("kept")
+    world.keeping.category = category
+
+    async def script() -> None:
+        await world.runner.check(account_id)
+        world.keeping.failing.clear()
+        task = await world.start()
+        await world.time.advance(6 * 3600 - 30)
+        assert world.keeping.refreshed == []
+        await world.time.advance(30)
+        assert world.keeping.refreshed == ["kept"]
+        await world.time.advance(20 * 60)
+        assert world.keeping.refreshed == ["kept"] * 2
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_a_refusal_is_not_crowded_out_by_later_checks(world: World) -> None:
+    account_id = world.account("kept", "keeping")
+
+    def record(started: datetime, category: ErrorCategory | None) -> None:
+        outcome = RunOutcome.FAILED if category else RunOutcome.OK
+        run_id = world.repo.start_run(account_id, started)
+        world.repo.finish_run(run_id, outcome, category, 0, started)
+
+    record(NOW - 5 * HOUR, ErrorCategory.BLOCKED)
+    for number in range(19):
+        record(NOW - 5 * HOUR + (number + 1) * 15 * MINUTE, None)
+    world.vault.store(account_id, "session", {"token": "kept"})
+
+    async def script() -> None:
+        task = await world.start()
+        await world.time.advance(30 * 60)
+        assert world.keeping.refreshed == []
+        await world.time.advance(30 * 60)
+        assert world.keeping.refreshed == ["kept"]
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_a_session_that_was_not_refreshed_waits_for_a_newer_one(world: World) -> None:
+    account_id = world.account("kept", "keeping")
+
+    async def script() -> None:
+        await world.runner.check(account_id)
+        world.keeping.expired.add("kept")
+        task = await world.start()
+        await world.time.advance(20 * 60)
+        assert world.keeping.refreshed == ["kept"]
+        await world.time.advance(8 * 3600)
+        await world.time.advance(30)
+        assert world.keeping.refreshed == ["kept"]
+        world.vault.store(account_id, "session", {"token": "signed-in-again"})
+        await world.time.advance(19 * 60)
+        assert world.keeping.refreshed == ["kept"]
+        await world.time.advance(60)
+        assert world.keeping.refreshed == ["kept", "signed-in-again"]
+        await world.time.advance(20 * 60)
+        assert world.keeping.refreshed == ["kept", "signed-in-again", "signed-in-again"]
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_after_an_error_nothing_automatic_starts_for_five_minutes(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = world.account("first")
+    attempts: list[datetime] = []
+
+    def broken(account_id: str, now: datetime) -> str:
+        attempts.append(now)
+        raise OperationalError("insert", {}, Exception("disk full"))
+
+    async def script() -> None:
+        task = await world.start()
+        for _ in range(9):
+            await world.time.advance(30)
+        assert attempts == [NOW]
+        await world.time.advance(30)
+        assert attempts == [NOW, NOW + 5 * MINUTE]
+        # The owner asking is not held back.
+        assert world.scheduler.check_now(account_id)
+        await settle()
+        assert len(attempts) == 3
+        await world.finish(task)
+
+    monkeypatch.setattr(world.repo, "start_run", broken)
     play(world, script)
 
 
@@ -572,7 +761,7 @@ def test_an_error_from_the_runner_is_logged_and_the_loop_goes_on(
         task = await world.start()
         assert world.scripted.fetched == []
         monkeypatch.undo()
-        await world.time.advance(30)
+        await world.time.advance(300)
         assert world.scripted.fetched == ["first"]
         await world.finish(task)
 
@@ -722,6 +911,27 @@ def test_stopping_cancels_after_ten_seconds_and_starts_nothing(world: World) -> 
     assert world.scripted.cancelled == ["first"]
     assert world.scripted.fetched == ["first"]
     assert [item.outcome for item in world.runs(account_id)] == [RunOutcome.INTERRUPTED]
+
+
+def test_stopping_during_a_refresh_saves_the_new_token(world: World) -> None:
+    account_id = world.account("kept", "keeping")
+
+    async def script() -> None:
+        await world.runner.check(account_id)
+        world.keeping.refreshing = asyncio.Event()
+        task = await world.start()
+        await world.time.advance(20 * 60)
+        assert world.keeping.refreshed == ["kept"]
+        world.stop.set()
+        await settle()
+        # The scheduler gives up waiting and cancels; the refresh still has to end.
+        await world.time.advance(10)
+        assert not task.done()
+        world.keeping.refreshing.set()
+        await asyncio.wait_for(task, 5)
+
+    play(world, script)
+    assert world.vault.load(account_id, "session") == {"token": "new-kept"}
 
 
 def test_cancelling_the_loop_still_ends_what_is_running(world: World) -> None:
