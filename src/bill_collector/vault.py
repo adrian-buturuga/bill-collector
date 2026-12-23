@@ -26,6 +26,7 @@ from keyring.backend import KeyringBackend
 from keyring.backends.chainer import ChainerBackend
 
 from bill_collector.config import Settings
+from bill_collector.files import give_name
 from bill_collector.storage.repo import VAULT_MARKER, Repo, SecretKind
 
 _log = logging.getLogger(__name__)
@@ -50,6 +51,12 @@ _SECRET_MOUNT = Path("/run/secrets")
 _USERNAME = "master-key"
 _CURRENT = "bill-collector"
 _PENDING = "bill-collector-pending"
+_TRIAL = "bill-collector-trial"
+
+_FOLDER = (
+    "Docker creates one if it starts before the key file exists. Remove that empty folder first, "
+    "on the computer itself if this runs in a container"
+)
 
 
 class VaultError(Exception):
@@ -76,6 +83,8 @@ def decode_key(text: str) -> bytes:
         key = base64.urlsafe_b64decode(match[1])
         # Differs when the unused last bits are set, which means the text was altered.
         if encode_key(key) == match[1]:
+            if not any(key):
+                raise VaultError("the key is all zeros, which anyone could guess")
             return key
     raise VaultError("malformed key: expected 32 bytes as URL-safe base64")
 
@@ -85,6 +94,11 @@ def current_user() -> str:
     if sys.platform == "win32":
         return "this user"
     return f"this user (UID {os.geteuid()})"
+
+
+def is_mounted_secret(path: Path) -> bool:
+    """Whether the path leads to where Docker mounts secrets."""
+    return path.resolve().is_relative_to(_SECRET_MOUNT)
 
 
 def _denied(path: Path, setting: str) -> str:
@@ -102,9 +116,10 @@ def read_key_file(path: Path, setting: str = "BILL_COLLECTOR_KEY_FILE") -> bytes
     may be a key pasted by mistake.
     """
     content = None
-    denied = False
+    denied = is_folder = False
     try:
         path = path.resolve()
+        is_folder = path.is_dir()
         if path.is_file():
             with path.open("rb") as file:
                 mode = os.fstat(file.fileno()).st_mode
@@ -115,21 +130,22 @@ def read_key_file(path: Path, setting: str = "BILL_COLLECTOR_KEY_FILE") -> bytes
         pass
     if denied:
         raise VaultError(_denied(path, setting))
+    if is_folder:
+        raise VaultError(
+            f"there is a folder where the key file set by {setting} should be; {_FOLDER}"
+        )
     if content is None:
         raise VaultError(f"the key file set by {setting} is missing or cannot be read")
     exposed = sys.platform != "win32" and stat.S_IMODE(mode) & 0o077
     if exposed and not path.is_relative_to(_SECRET_MOUNT):
         raise VaultError(f"key file {path} is open to other users; run: chmod 600 {path}")
+    if not content:
+        raise VaultError(
+            f"the key file set by {setting} is empty, probably left by an interrupted command; "
+            "delete it and use the right file or a new one"
+        )
     # Latin-1 accepts any byte, so decode_key gives the only error there is.
     return decode_key(content.decode("latin-1"))
-
-
-def _keep(descriptor: int, content: bytes) -> None:
-    """Write and close, and return only when the content is on disk."""
-    with os.fdopen(descriptor, "wb") as file:
-        file.write(content)
-        file.flush()
-        os.fsync(file.fileno())
 
 
 def _sync_folder(folder: Path) -> None:
@@ -143,30 +159,65 @@ def _sync_folder(folder: Path) -> None:
                 os.close(descriptor)
 
 
+def is_free(path: Path) -> bool:
+    """Whether a new key file can get this name.
+
+    Raises :class:`VaultError` if something is there that is no key and has to go first.
+    """
+    if path.is_dir():
+        raise VaultError(f"there is a folder where the new key file should be; {_FOLDER}")
+    if path.is_file() and path.stat().st_size == 0:
+        raise VaultError(
+            "the file exists already but is empty, probably left by an interrupted command; "
+            "delete it and try again"
+        )
+    return not os.path.lexists(path)
+
+
+def _write_new(path: Path, content: bytes) -> None:
+    """Write a file that does not exist yet, and return once it is on disk and read back."""
+    kept = False
+    # Exclusive: also refuses a link, and a file that appears at the last moment.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        kept = path.read_bytes() == content
+    finally:
+        if not kept:
+            with suppress(OSError):
+                path.unlink()
+    if not kept:
+        raise OSError("the file was not kept")
+
+
 def write_key_file(path: Path, key: bytes) -> None:
     """Write a key to a new file for its owner only; an existing file is never touched.
 
-    When this returns, the file is on disk and was read back, so data may depend on it.
+    When this returns, the file is on disk and was read back, so data may depend on it. The
+    name appears only with the whole key behind it, except on file systems without links.
     """
     content = encode_key(key).encode() + b"\n"
+    taken = VaultError("the file exists already, and a key file is never overwritten")
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
     try:
-        # Exclusive: also refuses a link, and a file that appears at the last moment.
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if not is_free(path):
+            raise taken
+        try:
+            _write_new(temporary, content)
+            if not give_name(temporary, path):
+                _write_new(path, content)
+        finally:
+            with suppress(OSError):
+                temporary.unlink()
     except FileExistsError:
-        raise VaultError("the file exists already, and a key file is never overwritten") from None
+        raise taken from None
     except OSError:
         raise VaultError(
-            "cannot create the key file: its folder must exist and be writable"
+            "cannot write the key file: its folder must exist and be writable, with free space"
         ) from None
-    try:
-        _keep(descriptor, content)
-        kept = path.read_bytes().split() == content.split()
-    except OSError:
-        kept = False
-    if not kept:
-        with suppress(OSError):
-            path.unlink()
-        raise VaultError("cannot write the key file; is the disk full?")
     _sync_folder(path.parent)
 
 
@@ -345,8 +396,17 @@ def _promote(database_id: str, key: bytes) -> bool:
 
 
 def check_keychain() -> None:
-    """Raise :class:`VaultError` unless the system keychain can be used at the moment."""
-    _read_entry(_CURRENT)
+    """Raise :class:`VaultError` unless the system keychain keeps what is written to it.
+
+    Tried with an entry of its own, which is deleted again.
+    """
+    service = f"{_TRIAL}:{secrets.token_hex(8)}"
+    try:
+        _write_entry(service, generate_key())
+    finally:
+        # A leftover is harmless: it is no key of any database.
+        with suppress(VaultError):
+            _in_keychain(lambda backend: backend.delete_password(service, _USERNAME))
 
 
 def _database_id(repo: Repo) -> str:

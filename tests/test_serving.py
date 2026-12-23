@@ -25,10 +25,10 @@ from bill_collector.serving import (
     serve_together,
 )
 from bill_collector.storage.repo import AccountState, Repo, RunOutcome, open_database
-from bill_collector.vault import Vault, read_key_file
+from bill_collector.vault import Vault, generate_key, read_key_file, write_key_file
 from bill_collector.web.app import server_config
 
-HIDDEN = "correct-horse-battery"
+TIME_LIMIT = 10
 RUN = "import sys; from bill_collector.cli import main; sys.exit(main(sys.argv[1:]))"
 
 if sys.platform == "win32":
@@ -76,16 +76,23 @@ def serve(checks: Checks, *, port: int = 0, on_ready: Callable[[], None] | None 
         signal.raise_signal(signal.SIGTERM)
 
     config = uvicorn.Config(web, port=port, lifespan="off", log_config=None, ws="none")
-    with StopSignals() as signals:
-        asyncio.run(
-            serve_together(
-                config,
-                checks,
-                signals,
-                on_ready=on_ready or interrupt,
-                on_stop=lambda: checks.events.append("stopping"),
-            )
+
+    async def bounded() -> None:
+        together = serve_together(
+            config,
+            checks,
+            signals,
+            on_ready=on_ready or interrupt,
+            on_stop=lambda: checks.events.append("stopping"),
         )
+        task = asyncio.create_task(together)
+        # A broken stop must fail, and waiting for a cancelled one could take forever.
+        done, _ = await asyncio.wait({task}, timeout=TIME_LIMIT)
+        assert done, "it does not stop"
+        task.result()
+
+    with StopSignals() as signals:
+        asyncio.run(bounded())
 
 
 def test_a_signal_stops_both() -> None:
@@ -94,6 +101,18 @@ def test_a_signal_stops_both() -> None:
     serve(checks)
     assert checks.events == ["ready", "started", "stopping", "ended"]
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_the_server_leaves_the_signals_alone() -> None:
+    """Uvicorn's own handler would end the process while checks are still being recorded."""
+    owners: list[object] = []
+
+    def look() -> None:
+        owners.append(getattr(signal.getsignal(signal.SIGTERM), "__self__", None))
+        signal.raise_signal(signal.SIGTERM)
+
+    serve(Checks(), on_ready=look)
+    assert [type(owner) for owner in owners] == [StopSignals]
 
 
 def test_a_failed_scheduler_stops_the_server(caplog: pytest.LogCaptureFixture) -> None:
@@ -206,7 +225,7 @@ class Process:
 @pytest.fixture
 def app(tmp_path: Path) -> Iterator[Process]:
     app = Process(tmp_path)
-    assert app.run("create-key", "--out", str(app.key))[0] == 0
+    write_key_file(app.key, generate_key())
     yield app
     if app.process is not None:
         with suppress(OSError):

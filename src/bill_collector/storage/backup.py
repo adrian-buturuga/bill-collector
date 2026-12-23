@@ -1,11 +1,13 @@
 """A copy of the database, also while the application is using it."""
 
+import glob
 import os
 import sqlite3
-import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
+
+from bill_collector.files import give_name
 
 
 class BackupError(Exception):
@@ -33,20 +35,16 @@ def _flush(path: Path) -> None:
 
 
 def _publish(temporary: Path, target: Path) -> None:
-    """Give the file its final name, unless that name is taken."""
-    if sys.platform != "win32":
-        # Renaming would replace a file there; a second name for the same file never does.
-        try:
-            os.link(temporary, target)
-        except FileExistsError:
-            raise
-        except OSError:
-            # Not every file system has links. Windows never replaces a file.
-            if os.path.lexists(target):
-                raise FileExistsError from None
-        else:
-            return
-    temporary.rename(target)
+    if not give_name(temporary, target):
+        # Between these two lines a file could still appear; nothing better is possible there.
+        if os.path.lexists(target):
+            raise FileExistsError
+        temporary.rename(target)
+
+
+def partial_files(target: Path) -> list[Path]:
+    """What killed backups to the same target left behind, or a running one is writing."""
+    return sorted(target.parent.glob(f".{glob.escape(target.name)}.*.tmp"))
 
 
 def back_up(source: Path, target: Path) -> None:

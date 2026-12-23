@@ -489,6 +489,68 @@ def test_new_key_file_is_flushed_and_read_back(
     assert vault.read_key_file(tmp_path / "key") == KEY
 
 
+@pytest.mark.parametrize("killed", [True, False])
+def test_interrupted_key_file_leaves_no_empty_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, killed: bool
+) -> None:
+    """The final name appears only with the whole key behind it."""
+    path, seen = tmp_path / "key", list[bool]()
+    real = os.fsync
+
+    def look(descriptor: int) -> None:
+        seen.append(path.exists())
+        real(descriptor)
+        if killed:
+            raise Crash
+
+    monkeypatch.setattr(os, "fsync", look)
+    if killed:
+        with pytest.raises(Crash):
+            vault.write_key_file(path, KEY)
+        assert not path.exists()
+    else:
+        vault.write_key_file(path, KEY)
+        assert vault.read_key_file(path) == KEY
+        assert [item.name for item in tmp_path.iterdir()] == ["key"]
+    assert seen[0] is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows renames without replacing")
+def test_new_key_file_without_links_never_overwrites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def link(old: Path, new: Path) -> None:
+        if (tmp_path / "taken").name == Path(new).name:
+            Path(new).write_text("precious")
+        raise PermissionError
+
+    monkeypatch.setattr(os, "link", link)
+    vault.write_key_file(tmp_path / "key", KEY)
+    assert vault.read_key_file(tmp_path / "key") == KEY
+    with pytest.raises(VaultError, match="exists"):
+        vault.write_key_file(tmp_path / "taken", KEY)
+    assert (tmp_path / "taken").read_text() == "precious"
+    assert {item.name for item in tmp_path.iterdir()} == {"key", "taken"}
+
+
+def test_a_key_of_zeros_is_refused(tmp_path: Path) -> None:
+    text = encode_key(bytes(32))
+    with pytest.raises(VaultError, match="zero"):
+        decode_key(text)
+    path = write_key_file(tmp_path / "key", text.encode())
+    with pytest.raises(VaultError, match="zero"):
+        vault.read_key_file(path)
+
+
+def test_empty_and_missing_places_are_told_apart(tmp_path: Path) -> None:
+    empty = write_key_file(tmp_path / "empty", b"")
+    with pytest.raises(VaultError, match="empty"):
+        vault.read_key_file(empty)
+    (tmp_path / "folder").mkdir()
+    with pytest.raises(VaultError, match="Docker"):
+        vault.read_key_file(tmp_path / "folder")
+
+
 @pytest.mark.parametrize("fault", ["disk full", "content lost"])
 def test_unusable_new_key_file_is_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
@@ -505,17 +567,36 @@ def test_unusable_new_key_file_is_removed(
         monkeypatch.setattr(Path, "read_bytes", lost)
     with pytest.raises(VaultError, match="cannot write the key file"):
         vault.write_key_file(tmp_path / "key", KEY)
-    assert not (tmp_path / "key").exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 # Keychain
 
 
-def test_checking_the_keychain_changes_nothing(
+def test_checking_the_keychain_tries_it_and_cleans_up(
     keychain: Keychain, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    vault.check_keychain()
-    assert not keychain
+    main = ("bill-collector:some-database", "master-key")
+    keychain[main] = "kept"
+    written: list[str] = []
+    backend = type(keyring.get_keyring())
+    real = backend.set_password
+
+    def note(self: Any, service: str, username: str, password: str) -> None:
+        written.append(service)
+        real(self, service, username, password)
+
+    def forget(self: Any, service: str, username: str, password: str) -> None:
+        pass
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "set_password", note)
+        vault.check_keychain()
+    assert len(written) == 1 and written[0] != main[0]
+    assert keychain == {main: "kept"}
+    with monkeypatch.context() as patch, pytest.raises(VaultError, match="did not keep"):
+        patch.setattr(backend, "set_password", forget)
+        vault.check_keychain()
     monkeypatch.setattr(keyring, "get_keyring", fail.Keyring)
     with pytest.raises(VaultError, match="keychain"):
         vault.check_keychain()

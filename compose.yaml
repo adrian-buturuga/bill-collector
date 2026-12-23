@@ -19,13 +19,15 @@
 #
 #        mkdir -m 700 secrets
 #        docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/secrets:/keys" bill-collector:local create-key --out /keys/bill_collector.key
-#        chmod 444 secrets/bill_collector.key
+#        cp -p secrets/bill_collector.key ~/bill_collector.key.copy
+#        docker run --rm --user 0 -v "$PWD/secrets:/keys" --entrypoint chown bill-collector:local 10001 /keys/bill_collector.key
 #
-#      About the last line: Docker on Linux keeps the owner and mode of the file, and the
-#      application runs as another user (UID 10001), who could not read a file that is only
-#      yours. The file itself may be readable because the folder around it, with mode 700,
-#      keeps the other users of this computer out. So do not change the mode of the folder.
-#      (Rootless Docker: use --user 0 in the command before.)
+#      The third line makes the copy to put in a safe place; afterwards you cannot read the file
+#      yourself any more. The last line gives it to the user of the application (UID 10001),
+#      because Docker on Linux keeps the owner of a file and nobody else may read this one.
+#      (Rootless Docker: use --user 0 in the second line.)
+#
+#      Windows users skip the last line. Copy secrets/bill_collector.key to a safe place too.
 #
 #   3. Start it and read the setup token, which is printed only until you have chosen a password:
 #
@@ -34,8 +36,12 @@
 #
 #      Then open http://localhost:8080
 #
-# Keep a copy of the key in a safe place, apart from your backups. Without it the saved passwords
-# are lost; the bills are not.
+# Keep that copy apart from your backups. Without the key the saved passwords are lost; the bills
+# are not.
+#
+# "There is a folder where the key file should be": the application was started before step 2, and
+# Docker created a folder with that name. "docker compose down", remove the empty folder
+# secrets/bill_collector.key, and go on with step 2.
 #
 # LATER ("docker compose down" stops it and keeps the data):
 #
@@ -52,14 +58,16 @@
 #        docker compose up -d
 #        docker compose logs
 #
-#   New encryption key: create it as in step 2, but as bill_collector_new.key (on macOS and Linux
-#   with the chmod for that file too). Then:
+#   New encryption key: run the commands of step 2 again, except mkdir and icacls, with
+#   bill_collector_new.key in place of bill_collector.key everywhere, also in the name of the
+#   copy. Windows users again skip the line with chown. The new file has to exist before the next
+#   commands, or the new key would be lost with the container that made it.
 #
 #        docker compose down
 #        docker compose run --rm -v ./secrets/bill_collector_new.key:/run/secrets/new_key:ro bill-collector rotate-key --new-key-file /run/secrets/new_key --use-existing
 #
 #      Change the file name at the end of this file to the new one, and "docker compose up -d".
-#      Keep the old key for as long as you keep older backups.
+#      Keep the old key for as long as you keep older backups, but never use it again otherwise.
 #
 #   Lost key: create a new one as in step 2, then:
 #
@@ -80,7 +88,7 @@ services:
       # from elsewhere put an HTTPS reverse proxy in front of it.
       - "127.0.0.1:8080:8080"
     environment:
-      # True because of the line above. Remove this if you publish the port more widely.
+      # True because of the port line above. Delete this line if you change the port line.
       BILL_COLLECTOR_PUBLISHED_LOCALLY: "true"
       # Invented providers to try the application with:
       # BILL_COLLECTOR_ENABLE_SIMULATED: "true"

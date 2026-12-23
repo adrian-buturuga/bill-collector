@@ -26,6 +26,8 @@ ROOT = Path(__file__).parents[2]
 RUN_ID = f"bill-collector-test-{secrets.token_hex(4)}"
 LABEL = f"bill-collector-test={RUN_ID}"
 CANARY = f"canary-{secrets.token_hex(16)}"
+# /tmp, which compose.yaml keeps in memory.
+MEMORY = "/" + "tmp"
 CHOSEN = "correct horse battery"
 KEY_PATH = "/run/secrets/bill_collector_key"
 
@@ -157,7 +159,8 @@ def create_key(image: str, path: Path) -> None:
         f"/keys/{path.name}",
     )
     if sys.platform != "win32":
-        path.chmod(0o444)
+        chown = ("--entrypoint", "chown", image, "10001", f"/keys/{path.name}")
+        docker("run", "--rm", "--label", LABEL, "--user", "0", *keys, *chown)
 
 
 @pytest.fixture
@@ -253,6 +256,38 @@ def test_the_key_can_be_replaced(installation: Installation, image: str, tmp_pat
     installation.start()
 
 
+@pytest.mark.parametrize("yes", [(), ("--yes",)])
+def test_a_rotation_cannot_lose_the_key(installation: Installation, yes: tuple[str, ...]) -> None:
+    """The new key would be gone with the container of this command."""
+    installation.start()
+    installation.compose("down")
+    rotate = ("rotate-key", "--new-key-file", f"{MEMORY}/new.key", *yes)
+    done = installation.compose("run", "--rm", "-T", "bill-collector", *rotate, check=False)
+    assert done.returncode == 2
+    assert "compose.yaml" in done.stdout and "Nothing was changed" in done.stdout
+    # The mounted key is still the right one.
+    installation.start()
+
+
+@pytest.mark.parametrize("folder", [MEMORY, "/", "/run/secrets", "/data"])
+def test_no_key_is_made_inside_a_container(image: str, folder: str) -> None:
+    # As with "docker run" and without the restrictions of compose.yaml, so that writing works.
+    run = ("run", "--rm", "--label", LABEL, "--user", "0", "--tmpfs", MEMORY)
+    done = docker(*run, image, "create-key", "--out", f"{folder}/new.key", check=False)
+    assert done.returncode == 2
+    assert "Nothing was changed" in done.stdout
+
+
+def test_a_folder_that_docker_made_is_explained(image: str, tmp_path: Path) -> None:
+    folder = tmp_path / "bill_collector.key"
+    folder.mkdir()
+    run = ("run", "--rm", "--label", LABEL, "--volume", f"{folder}:{KEY_PATH}:ro")
+    done = docker(*run, image, check=False)
+    assert done.returncode == 2
+    assert "Remove that empty folder" in done.stdout and "create-key" in done.stdout
+    assert folder.is_dir()
+
+
 def test_without_a_key_it_says_what_is_missing(image: str) -> None:
     done = docker("run", "--rm", "--label", LABEL, image, check=False)
     assert done.returncode == 2
@@ -269,13 +304,13 @@ def linux_file(image: str) -> Iterator[str]:
     docker("volume", "rm", name)
 
 
-@pytest.mark.parametrize(("mode", "works"), [(0o600, False), (0o444, True)])
-def test_a_key_file_of_another_user(image: str, linux_file: str, mode: int, works: bool) -> None:
+@pytest.mark.parametrize(("owner", "works"), [(1000, False), (10001, True)])
+def test_a_key_file_of_another_user(image: str, linux_file: str, owner: int, works: bool) -> None:
     """On Linux the mounted key belongs to the owner of the file, not to the application."""
     write = (
         "import os, pathlib; path = pathlib.Path('/files/key'); "
         f"path.write_text({encode_key(generate_key())!r}); "
-        f"path.chmod({mode}); os.chown(path, 1000, 1000)"
+        f"path.chmod(0o600); os.chown(path, {owner}, {owner})"
     )
     root = ("run", "--rm", "--label", LABEL, "--user", "0", "--entrypoint", "python")
     docker(*root, "--volume", f"{linux_file}:/files", image, "-c", write)

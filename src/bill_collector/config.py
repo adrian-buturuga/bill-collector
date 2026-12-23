@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default_factory=_default_data_dir)
     key_file: Path | None = Field(default=None, repr=False)
     host: str = "127.0.0.1"
+    # Set by the image: what is not mounted disappears with the container.
+    in_container: bool = False
     # For a container whose port is published on this machine only, as compose.yaml does.
     published_locally: bool = False
     port: int = 8080

@@ -33,6 +33,7 @@ COPY --from=build /opt/bill-collector /opt/bill-collector
 ENV PATH=/opt/bill-collector/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    BILL_COLLECTOR_IN_CONTAINER=true \
     BILL_COLLECTOR_DATA_DIR=/data \
     BILL_COLLECTOR_HOST=0.0.0.0 \
     BILL_COLLECTOR_KEY_FILE=/run/secrets/bill_collector_key

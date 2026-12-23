@@ -2,6 +2,7 @@ import io
 import os
 import pkgutil
 import re
+import signal
 import sqlite3
 import stat
 import sys
@@ -11,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import keyring
 import pytest
 from filelock import FileLock
 
@@ -31,6 +33,7 @@ from bill_collector.vault import (
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 HIDDEN = "correct-horse-battery"
 ANYWHERE = ".".join("0000")
+OTHER_HOST = '["localhost", "192.168.1.5"]'
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 # Commands that change data, which must not run beside "serve".
 CHANGING = ["rotate-key", "reset-admin", "reset-credentials"]
@@ -112,6 +115,8 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in [name for name in os.environ if name.upper().startswith("BILL_COLLECTOR_")]:
         monkeypatch.delenv(name)
     monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(tmp_path / "data"))
+    # Where the tests keep their files must not matter; some systems have /tmp in memory.
+    monkeypatch.setattr("bill_collector.files._MOUNTS", tmp_path / "no-mounts")
 
 
 @pytest.fixture
@@ -244,16 +249,19 @@ def test_a_wrong_data_folder_is_not_filled(home: Home, command: str) -> None:
 
 
 @pytest.mark.parametrize("command", CHANGING)
-@pytest.mark.parametrize("answer", [None, "", "y\n", "no\n"])
+@pytest.mark.parametrize("answer", [None, "", "y\n", "no\n", "piped"])
 def test_nothing_happens_without_confirmation(
     with_keychain: Home, monkeypatch: pytest.MonkeyPatch, command: str, answer: str | None
 ) -> None:
-    monkeypatch.setattr(sys, "stdin", io.StringIO() if answer is None else Terminal(answer))
+    # The right words, but from a pipe, where nobody has read the explanation.
+    piped = io.StringIO("reset credentials\n" if command == "reset-credentials" else "yes\n")
+    given = {None: io.StringIO(), "piped": piped}
+    monkeypatch.setattr(sys, "stdin", given.get(answer) or Terminal(answer or ""))
     key = with_keychain.use(lambda repo: load_or_create_key(with_keychain.settings(), repo))
     code, text = with_keychain.run(command)
     assert code == 2
     assert "Nothing was changed" in text
-    assert ("--yes" in text) == (not answer)
+    assert ("--yes" in text) == (answer in (None, "", "piped"))
     assert with_keychain.opens_with(key)
     assert with_keychain.use(Repo.has_admin)
 
@@ -301,7 +309,152 @@ def test_create_key_stays_out_of_the_data_folder(home: Home) -> None:
     assert list(home.data.iterdir()) == []
 
 
+def test_paths_are_resolved_before_the_data_folder_is_compared(home: Home) -> None:
+    home.data.mkdir()
+    (home.folder / "other").mkdir()
+    code, text = home.run("create-key", "--out", home.folder / "other" / ".." / "data" / "k")
+    assert code == 2 and "outside the data" in text
+    assert list(home.data.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_a_link_into_the_data_folder_is_followed(home: Home) -> None:
+    home.data.mkdir()
+    (home.folder / "link").symlink_to(home.data, target_is_directory=True)
+    code, text = home.run("create-key", "--out", home.folder / "link" / "k")
+    assert code == 2 and "outside the data" in text
+    assert list(home.data.iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["create-key", "rotate-key", "reset-credentials"])
+def test_a_folder_in_place_of_the_key_is_explained(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """Docker makes one when it is started before the key exists."""
+    old = read_key_file(with_file.key)
+    with_file.new.mkdir()
+    args: list[str | Path]
+    if command == "create-key":
+        args = ["--out", with_file.new]
+    elif command == "rotate-key":
+        args = ["--new-key-file", with_file.new, "--yes"]
+    else:
+        args = ["--yes"]
+        monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.new))
+    code, text = with_file.run(command, *args)
+    assert code == 2
+    assert "folder" in text and "Docker" in text and "Remove" in text
+    assert with_file.new.is_dir()
+    assert with_file.opens_with(old)
+
+
+def test_an_empty_file_of_an_interrupted_command_is_explained(home: Home) -> None:
+    home.key.touch(mode=0o600)
+    code, text = home.run("create-key", "--out", home.key)
+    assert code == 2
+    assert "empty" in text and "delete" in text.lower()
+    assert home.key.read_bytes() == b""
+
+
+# In a container
+
+
+@pytest.fixture
+def in_container(with_file: Home, monkeypatch: pytest.MonkeyPatch) -> Home:
+    """The key is mounted as a secret, everything else goes away with the container."""
+    mount = with_file.folder / "secrets"
+    mount.mkdir()
+    with_file.key = with_file.key.rename(mount / "bill_collector_key")
+    monkeypatch.setattr("bill_collector.vault._SECRET_MOUNT", mount)
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.key))
+    return with_file
+
+
+@pytest.mark.parametrize("yes", [[], ["--yes"]])
+@pytest.mark.parametrize("place", ["tmp", "secrets"])
+def test_rotation_in_a_container_never_creates_a_key(
+    in_container: Home, yes: list[str], place: str
+) -> None:
+    new = in_container.folder / place / "new.key"
+    new.parent.mkdir(exist_ok=True)
+    old = read_key_file(in_container.key)
+    code, text = in_container.run("rotate-key", "--new-key-file", new, *yes)
+    assert code == 2
+    assert "compose.yaml" in text and "--use-existing" in text and "Nothing was changed" in text
+    assert not new.exists()
+    assert in_container.opens_with(old)
+
+
+@pytest.mark.parametrize("new", ["none", "elsewhere", "by a detour", "the same"])
+def test_rotation_in_a_container_needs_another_mounted_key(in_container: Home, new: str) -> None:
+    old = read_key_file(in_container.key)
+    elsewhere = in_container.folder / "elsewhere.key"
+    assert in_container.run("create-key", "--out", elsewhere)[0] == 0
+    paths: dict[str, list[str | Path]] = {
+        "none": [],
+        "elsewhere": ["--new-key-file", elsewhere],
+        "by a detour": ["--new-key-file", in_container.key.parent / ".." / elsewhere.name],
+        "the same": ["--new-key-file", in_container.key],
+    }
+    code, text = in_container.run("rotate-key", *paths[new], "--use-existing", "--yes")
+    assert code == 2
+    assert "compose.yaml" in text
+    assert in_container.opens_with(old)
+
+
+def test_rotation_in_a_container_to_a_mounted_key(in_container: Home) -> None:
+    new = in_container.key.with_name("new_key")
+    assert in_container.run("create-key", "--out", new)[0] == 0
+    args = ("rotate-key", "--new-key-file", new, "--use-existing", "--yes")
+    code, text = in_container.run(*args)
+    assert code == 0
+    assert "compose.yaml" in text
+    assert in_container.opens_with(read_key_file(new))
+
+
+def test_reset_in_a_container_says_how_to_replace_a_leaked_key(in_container: Home) -> None:
+    code, text = in_container.run("reset-credentials")
+    assert code == 2
+    assert f"stays in use: {in_container.key}" in text and "compose.yaml" in text
+    # The setting never changes there.
+    assert "BILL_COLLECTOR_KEY_FILE" not in text
+
+
+def test_reset_in_a_container_never_creates_a_key(in_container: Home) -> None:
+    old = read_key_file(in_container.key)
+    moved = in_container.key.rename(in_container.folder / "moved")
+    code, text = in_container.run("reset-credentials", "--yes")
+    assert code == 2
+    assert "compose.yaml" in text and "Nothing was changed" in text
+    assert not in_container.key.exists() and moved.exists()
+    assert in_container.opens_with(old)
+
+
+@pytest.mark.parametrize("command", ["create-key", "rotate-key", "reset-credentials"])
+def test_no_key_is_made_where_it_would_vanish(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    old = read_key_file(with_file.key)
+    args: list[str | Path] = ["--yes"]
+    if command == "create-key":
+        args = ["--out", with_file.new]
+    elif command == "rotate-key":
+        args += ["--new-key-file", with_file.new]
+    else:
+        monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.new))
+    monkeypatch.setattr(cli, "is_short_lived", lambda path, *, in_container: True)
+    code, text = with_file.run(command, *args)
+    assert code == 2
+    assert "would be lost" in text
+    assert not with_file.new.exists()
+    assert with_file.opens_with(old)
+
+
 # rotate-key
+
+
+def test_rotation_help_warns_about_old_keys(home: Home) -> None:
+    assert "Never go back to a key" in home.run("rotate-key", "--help")[1]
 
 
 def test_rotation_with_a_key_file(with_file: Home) -> None:
@@ -424,7 +577,7 @@ def test_a_crash_during_rotation_leaves_a_usable_key(
     assert with_file.opens_with(read_key_file(usable))
     # Trying again never destroys the key in force, and says how to go on.
     code, text = with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")
-    if with_file.new.exists() and in_force == "old" and code == 2:
+    if code == 2:
         assert "--use-existing" in text
     assert with_file.opens_with(
         read_key_file(with_file.new if code == 0 or in_force == "new" else with_file.key)
@@ -471,6 +624,36 @@ def assert_reset(home: Home) -> None:
         Vault(repo, load_or_create_key(home.settings(), repo), clock)
 
     home.use(check)
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_reset_says_first_whether_the_key_changes(with_file: Home, exists: bool) -> None:
+    if not exists:
+        with_file.key.unlink()
+    code, text = with_file.run("reset-credentials")
+    assert code == 2 and "Nothing was changed" in text
+    assert with_file.key.exists() == exists
+    if exists:
+        assert f"stays in use: {with_file.key}" in text
+        assert "somebody else may have" in text and "create-key" in text
+    else:
+        assert f"new key will be made in {with_file.key}" in text
+
+
+def test_reset_needs_a_keychain_that_can_be_written(
+    with_keychain: Home, keychain: Keychain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = decode_key(next(iter(keychain.values())))
+
+    def read_only(*args: Any) -> None:
+        raise RuntimeError("read-only")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(keyring.get_keyring()), "set_password", read_only)
+        code, text = with_keychain.run("reset-credentials", "--yes")
+    assert code == 2
+    assert "Nothing was changed" in text
+    assert with_keychain.opens_with(key)
 
 
 def test_reset_with_a_lost_keychain_entry(
@@ -599,6 +782,19 @@ def test_backup_never_overwrites(with_file: Home) -> None:
     assert out.read_text() == "precious"
 
 
+def test_a_partial_file_of_a_killed_backup_is_pointed_out(with_file: Home) -> None:
+    ours = with_file.folder / ".copy.db.abc123.tmp"
+    other = with_file.folder / ".other.db.abc123.tmp"
+    for path in (ours, other):
+        path.write_text("bills")
+    code, text = with_file.run("backup", "--out", with_file.folder / "copy.db")
+    assert code == 0
+    # It may belong to a backup that is running, so it is not removed.
+    assert ours.exists() and str(ours) in text and "delete" in text
+    assert str(other) not in text
+    assert "hidden" in with_file.run("backup", "--help")[1]
+
+
 @pytest.mark.parametrize("out", ["none/copy.db", "data/bill-collector.db-wal"])
 def test_backup_refuses_a_useless_place(with_file: Home, out: str) -> None:
     code, _ = with_file.run("backup", "--out", with_file.folder / out)
@@ -622,6 +818,11 @@ def test_backup_refuses_a_useless_place(with_file: Home, out: str) -> None:
             {"HOST": ANYWHERE, "PUBLISHED_LOCALLY": "true", "PUBLIC_URL": "http://bills.lan"},
             True,
         ),
+        # Whoever allows another name means to use it from another device.
+        ({"HOST": ANYWHERE, "PUBLISHED_LOCALLY": "true", "ALLOWED_HOSTS": OTHER_HOST}, True),
+        ({"ALLOWED_HOSTS": OTHER_HOST}, True),
+        ({"ALLOWED_HOSTS": OTHER_HOST, "PUBLIC_URL": "https://bills.lan"}, False),
+        ({"ALLOWED_HOSTS": '["localhost", "127.0.0.1", "::1"]'}, False),
     ],
 )
 def test_warning_about_an_unencrypted_way_in(
@@ -650,6 +851,7 @@ def test_first_start_with_a_damaged_key_file_only_names_that(
     home: Home, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home.key.touch(mode=0o600)
+    home.key.write_text("damaged")
     monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(home.key))
     code, text = home.run("serve")
     assert code == 2
@@ -664,6 +866,26 @@ def test_start_with_the_wrong_key_says_what_to_do(with_file: Home) -> None:
     assert code == 2
     assert "does not match" in text and "reset-credentials" in text and "rotate-key" in text
     assert with_file.opens_with(right)
+
+
+def test_a_signal_during_the_start_ends_it_properly(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Already while the lock is taken, or the first process of a container would ignore it."""
+    reached: list[int] = []
+
+    def folder(data_dir: Path) -> Path:
+        signal.raise_signal(signal.SIGTERM)
+        raise PermissionError
+
+    monkeypatch.setattr(cli, "private_folder", folder)
+    before = signal.signal(signal.SIGTERM, lambda number, frame: reached.append(number))
+    try:
+        code, text = with_file.run("serve")
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert code == 130 and "Interrupted" in text
+    assert reached == []
 
 
 def test_a_database_of_a_newer_version_is_refused(with_file: Home) -> None:

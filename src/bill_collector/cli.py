@@ -28,6 +28,7 @@ import asyncio
 
 from bill_collector.config import Settings
 from bill_collector.connectors.registry import Registry
+from bill_collector.files import is_short_lived
 from bill_collector.logs import configure_logging
 from bill_collector.runner import Runner
 from bill_collector.scheduler import Scheduler
@@ -37,7 +38,7 @@ from bill_collector.serving import (
     StopSignals,
     serve_together,
 )
-from bill_collector.storage.backup import BackupError, back_up
+from bill_collector.storage.backup import BackupError, back_up, partial_files
 from bill_collector.storage.repo import (
     VAULT_MARKER,
     Repo,
@@ -52,6 +53,8 @@ from bill_collector.vault import (
     current_user,
     decode_key,
     generate_key,
+    is_free,
+    is_mounted_secret,
     load_or_create_key,
     read_key_file,
     rotate_keychain_key,
@@ -63,14 +66,14 @@ from bill_collector.web.auth import new_setup_token
 _log = logging.getLogger(__name__)
 
 _LOCK = "bill-collector.lock"
-_CONTAINER_SECRETS = Path("/run/secrets")
 _UNCHANGED = "Nothing was changed."
 
 _ROTATE_HELP = """\
 Replace the encryption key and encrypt all saved sign-in data with the new one.
 
 With the key in the system keychain, no option is needed. With a key file, the new key is
-written to another file, and afterwards the setting has to name that one.
+written to another file, and afterwards the setting has to name that one. Never go back to a key
+that was replaced: somebody may have it.
 """
 _RESET_HELP = """\
 Delete all saved passwords and sessions and start with a new key.
@@ -79,6 +82,14 @@ For when the key is lost. Every provider account then has to be signed in again;
 addresses and history are kept. It is also the way to move an installation from a key file
 to the system keychain: remove BILL_COLLECTOR_KEY_FILE from the settings first.
 """
+_BACKUP_HELP = """\
+Copy the database, also while the application runs. The key is not in the copy.
+
+A backup that is killed half way can leave a hidden, partial file beside the target, named like
+it with a dot in front and .tmp at the end. It holds bill data, so delete it.
+"""
+_NEW_KEY = 'A key file is made with "bill-collector create-key --out PATH".'
+_CONTAINER_STEPS = "The comments in compose.yaml give the steps for Docker."
 
 
 class Problem(Exception):
@@ -189,12 +200,18 @@ def _engine(settings: Settings) -> Iterator[Repo]:
         engine.dispose()
 
 
+def _in_container(settings: Settings) -> bool:
+    """Whether files that are not mounted from outside disappear with this process."""
+    is_secret = settings.key_file is not None and is_mounted_secret(settings.key_file)
+    return settings.in_container or is_secret
+
+
 def _advice(settings: Settings, repo: Repo) -> str:
     """How to go on when the key cannot be used."""
     if repo.get_meta(VAULT_MARKER) is None:
-        if settings.key_file is not None and os.path.lexists(settings.key_file):
+        if settings.key_file is not None and os.path.isfile(settings.key_file):
             return "Nothing is encrypted yet, so another key file will do as well."
-        return 'A key file is made with "bill-collector create-key --out PATH".'
+        return f"{_NEW_KEY} {_CONTAINER_STEPS}" if _in_container(settings) else _NEW_KEY
     texts = ["Nothing is lost if the right key is still somewhere, so look for it first."]
     if settings.key_file is not None:
         texts.append("After an interrupted rotate-key, the new key file may be the right one.")
@@ -225,7 +242,9 @@ def _is_local(host: str) -> bool:
 def _warn_if_exposed(settings: Settings) -> None:
     url = urlsplit(settings.public_url)
     listens_locally = _is_local(settings.host) or settings.published_locally
-    if url.scheme == "https" or (listens_locally and _is_local(url.hostname or "")):
+    # Whoever allows the name of this computer in the network means to use it from there.
+    names = (url.hostname or "", *settings.allowed_hosts)
+    if url.scheme == "https" or (listens_locally and all(map(_is_local, names))):
         return
     _complain(
         "WARNING: other devices may reach this address, and the connection is not encrypted, so "
@@ -286,8 +305,21 @@ def _new_key_path(settings: Settings, path: Path) -> Path:
     return path.absolute()
 
 
+def _require_lasting(settings: Settings, path: Path) -> None:
+    """Refuse a place where the only copy of a key would disappear by itself."""
+    in_container = _in_container(settings)
+    if is_short_lived(path, in_container=in_container):
+        steps = f" {_CONTAINER_STEPS}" if in_container else ""
+        raise Problem(
+            "The key would be lost: that folder is only in memory or part of a container, and "
+            f"disappears with it. Choose a folder on a disk.{steps} {_UNCHANGED}"
+        )
+
+
 def _create_key(args: argparse.Namespace) -> None:
-    path = _new_key_path(Settings(), args.out)
+    settings = Settings()
+    path = _new_key_path(settings, args.out)
+    _require_lasting(settings, path)
     write_key_file(path, generate_key())
     _say(
         f"The new key is in {path}\n"
@@ -298,7 +330,7 @@ def _create_key(args: argparse.Namespace) -> None:
 
 
 def _where_to_set(path: Path) -> str:
-    if path.is_relative_to(_CONTAINER_SECRETS):
+    if is_mounted_secret(path):
         return "name the new key file under secrets in compose.yaml"
     return f"set BILL_COLLECTOR_KEY_FILE to {path}"
 
@@ -306,9 +338,10 @@ def _where_to_set(path: Path) -> str:
 def _key_for_rotation(args: argparse.Namespace, settings: Settings) -> tuple[Path, bytes | None]:
     """The file for the new key, and the key if the file was made before."""
     path = _new_key_path(settings, args.new_key_file)
+    _require_lasting(settings, path)
     if args.use_existing:
         return path, read_key_file(path, "--new-key-file")
-    if os.path.lexists(path):
+    if not is_free(path):
         raise Problem(
             "The new key file exists already, and a key file is never overwritten. Choose another "
             "name. If you made it with create-key, or a rotate-key was cut short, add "
@@ -382,8 +415,23 @@ def _rotate_in_keychain(args: argparse.Namespace, settings: Settings, repo: Repo
     _say("The database and the system keychain now use the new key.")
 
 
+def _require_mounted_key(args: argparse.Namespace, old: Path) -> None:
+    """In a container the new key has to come from outside, or it is lost with the container."""
+    new = args.new_key_file
+    is_another = new is not None and is_mounted_secret(new) and new.resolve() != old.resolve()
+    if args.use_existing and is_another:
+        return
+    raise Problem(
+        "In a container this command creates no key, because the key would be lost with the "
+        "container. Make the new key file first, mount it as another file beside the old one and "
+        f'add --use-existing: see "New encryption key" in compose.yaml. {_UNCHANGED}'
+    )
+
+
 def _rotate_key(args: argparse.Namespace) -> None:
     settings = Settings()
+    if settings.key_file is not None and is_mounted_secret(settings.key_file):
+        _require_mounted_key(args, settings.key_file)
     if args.new_key_file is None and (settings.key_file is not None or args.use_existing):
         raise Problem(f"Add --new-key-file with a path for the new key. {_UNCHANGED}")
     with _database(settings) as repo:
@@ -393,39 +441,64 @@ def _rotate_key(args: argparse.Namespace) -> None:
             _rotate_to_file(args, settings, repo)
 
 
-def _key_file_after_reset(path: Path) -> bytes:
-    """The key in the file the settings name; a new one if there is no such file."""
+def _key_after_reset(settings: Settings) -> tuple[bytes | None, str]:
+    """The key that stays in use, if there is a usable key file, and what will happen."""
+    path = settings.key_file
+    if path is None:
+        return None, "A new key will be made in the system keychain."
     if os.path.lexists(path):
-        return read_key_file(path)
+        setting = "BILL_COLLECTOR_KEY_FILE to it"
+        if is_mounted_secret(path):
+            setting = "the file name at the end of compose.yaml to it"
+        return read_key_file(path), (
+            f"The key file stays in use: {path}\n"
+            "That is right if you have just made it. It does not help if somebody else may have "
+            "seen the key: then stop here, make another one with create-key, set "
+            f"{setting}, and run this again. Change your passwords at the "
+            "providers as well."
+        )
     with suppress(VaultError):
         decode_key(str(path))
-        raise Problem("BILL_COLLECTOR_KEY_FILE must be the path of a file, not a key.")
-    key = generate_key()
-    write_key_file(path, key)
+        raise Problem(
+            f"BILL_COLLECTOR_KEY_FILE must be the path of a file, not a key. {_UNCHANGED}"
+        )
+    if is_mounted_secret(path):
+        raise Problem(f"There is no key file. {_CONTAINER_STEPS} {_UNCHANGED}")
+    _require_lasting(settings, path)
+    return None, f"There is no key file, so a new key will be made in {path}"
+
+
+def _agree_and_prepare(args: argparse.Namespace, settings: Settings) -> bytes | None:
+    """Everything that comes before deleting; the key, unless it is still to be made.
+
+    The old key may not be lost at all, so first make sure that a new one can be kept.
+    """
+    key, change = _key_after_reset(settings)
+    _confirm(
+        args,
+        "This deletes all saved passwords and sessions for good. "
+        "You have to sign in to every provider account again.\n"
+        f"{change}\n"
+        "Kept: households, accounts, addresses, bills, your paid marks, the history of checks "
+        "and your own password for this application.\n"
+        "If the old key may still turn up, stop here: with it, nothing needs to be deleted.",
+        "reset credentials",
+    )
+    if settings.key_file is None:
+        check_keychain()
+    elif key is None:
+        key = generate_key()
+        write_key_file(settings.key_file, key)
     return key
 
 
 def _reset_credentials(args: argparse.Namespace) -> None:
     settings = Settings()
     with _database(settings) as repo:
-        _confirm(
-            args,
-            "This deletes all saved passwords and sessions for good, and starts with a new key. "
-            "You have to sign in to every provider account again.\n"
-            "Kept: households, accounts, addresses, bills, your paid marks, the history of checks "
-            "and your own password for this application.\n"
-            "If the old key may still turn up, stop here: with it, nothing needs to be deleted.",
-            "reset credentials",
-        )
-        # First make sure that there will be a key, as the old one may not be lost at all.
         try:
-            if settings.key_file is None:
-                check_keychain()
-                key = None
-            else:
-                key = _key_file_after_reset(settings.key_file)
-        except (VaultError, Problem) as error:
-            raise Problem(f"There is no place for a new key: {error}\n{_UNCHANGED}") from None
+            key = _agree_and_prepare(args, settings)
+        except VaultError as error:
+            raise Problem(f"Problem with the key: {error}.\n{_UNCHANGED}") from None
         repo.reset_secrets()
         Vault(repo, load_or_create_key(settings, repo) if key is None else key, now)
     where = "the system keychain" if settings.key_file is None else settings.key_file
@@ -473,6 +546,11 @@ def _backup(args: argparse.Namespace) -> None:
         "is not in it. Keep a copy of a key file somewhere else; a key in the system keychain "
         "stays on this computer."
     )
+    for path in partial_files(target):
+        _say(
+            f"Note: {path} was left by an interrupted backup and holds bill data. Unless another "
+            "backup is running at the moment, delete it."
+        )
 
 
 # The command line
@@ -538,7 +616,9 @@ def _parser() -> argparse.ArgumentParser:
             _RESET_HELP,
         )
     )
-    backup = command("backup", _backup, "copy the database, also while the application runs")
+    backup = command(
+        "backup", _backup, "copy the database, also while the application runs", _BACKUP_HELP
+    )
     backup.add_argument("--out", type=Path, required=True, metavar="PATH", help="the new file")
     return parser
 
