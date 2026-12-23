@@ -98,7 +98,8 @@ def _provider_names(request: Request) -> dict[str, str]:
 
 def _reasons(request: Request, view: Overview) -> list[str]:
     t = renderer_of(request).translator(request)
-    return reasons(t, view, request.app.state.services.scheduler.next_check)
+    services = request.app.state.services
+    return reasons(t, view, services.scheduler.next_check, services.clock)
 
 
 # What is shown

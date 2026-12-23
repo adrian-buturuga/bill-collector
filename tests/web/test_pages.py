@@ -334,15 +334,15 @@ def test_a_refusal_is_not_a_fresh_check(
     text = part(page, "live")
     assert "Last successful check: 23 Dec 2026, 10:00" in text and "11:00" not in text
     found = part(page, "reasons")
-    assert "The provider refused the last request for Digi" in found
+    assert "The provider refused a recent request for Digi" in found
     if state in PAUSED:
         assert "paused until you sign in" in found
     else:
         assert "Automatic checks are paused until 24 Dec 2026, 0" in found
     assert "had problems" not in found
-    assert "refused the last request for Digi" in part(browser.get("/bills"), "reasons")
+    assert "refused a recent request for Digi" in part(browser.get("/bills"), "reasons")
     romanian = part(browser.get("/?lang=ro"), "live")
-    assert "Furnizorul a refuzat ultima cerere pentru Digi" in romanian
+    assert "Furnizorul a refuzat o cerere recentă pentru Digi" in romanian
     assert "Ultima verificare reușită: 23 dec. 2026, 10:00" in romanian
     # Until a check gets an answer again.
     site.wait(hours=7)
@@ -350,12 +350,28 @@ def test_a_refusal_is_not_a_fresh_check(
     assert "refused" not in part(browser.get("/?lang=en"), "live")
 
 
+def test_a_pause_that_is_over_is_not_announced(site: Site, home: Home, browser: Browser) -> None:
+    account = home.account(home.household(), "Digi", place("Main", OVERDUE))
+    run = site.repo.start_run(account, NOW)
+    site.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.BLOCKED, 0, NOW)
+    # The check of the next day is due and has not started yet.
+    site.wait(days=1, hours=1)
+    assert site.services.scheduler.next_check(account) == site.now
+    browser.sign_in()
+    english = part(browser.get("/?lang=en"), "reasons")
+    assert "The provider refused a recent request for Digi." in english
+    assert "paused" not in english
+    romanian = part(browser.get("/?lang=ro"), "reasons")
+    assert "Furnizorul a refuzat o cerere recentă pentru Digi." in romanian
+    assert "oprite" not in romanian
+
+
 def test_a_refusal_before_the_first_data_is_told(home: Home, browser: Browser) -> None:
     account = home.account(home.household(), "Digi", checked=None, state=AccountState.NEW)
     run = home.repo.start_run(account, NOW)
     home.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.BLOCKED, 0, NOW)
     page = browser.get("/")
-    assert "refused the last request for Digi" in part(page, "reasons")
+    assert "refused a recent request for Digi" in part(page, "reasons")
     assert "Last successful check" not in part(page, "live")
 
 

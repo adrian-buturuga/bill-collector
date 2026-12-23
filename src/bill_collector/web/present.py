@@ -182,7 +182,10 @@ def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[st
 
 
 def _refusal_reasons(
-    t: Translator, accounts: Iterable[AccountView], next_check: Callable[[str], datetime | None]
+    t: Translator,
+    accounts: Iterable[AccountView],
+    next_check: Callable[[str], datetime | None],
+    clock: Callable[[], datetime],
 ) -> list[str]:
     """Accounts whose provider did not want to answer, whatever state they are in."""
     reasons = []
@@ -190,13 +193,19 @@ def _refusal_reasons(
         label, expected = clean(account.label), next_check(account.id)
         if expected is None:
             reasons.append(t("reason.refused_and_paused", account=label))
+        elif expected <= clock():
+            # A check that is due counts as expected now, so the clock is read after asking.
+            reasons.append(t("reason.refused", account=label))
         else:
-            reasons.append(t("reason.refused", account=label, moment=t.moment(expected)))
+            reasons.append(t("reason.refused_until", account=label, moment=t.moment(expected)))
     return reasons
 
 
 def reasons(
-    t: Translator, view: Overview, next_check: Callable[[str], datetime | None]
+    t: Translator,
+    view: Overview,
+    next_check: Callable[[str], datetime | None],
+    clock: Callable[[], datetime],
 ) -> list[str]:
     """Why the totals may not be the whole truth, in words.
 
@@ -205,7 +214,7 @@ def reasons(
     accounts = _accounts(view)
     refused = [account for account in accounts if account.last_error in REFUSALS]
     found = _account_reasons(t, accounts) + _location_reasons(t, accounts)
-    found += _refusal_reasons(t, refused, next_check)
+    found += _refusal_reasons(t, refused, next_check, clock)
     if view.unknown_bills:
         found.append(t.count("reason.unknown_bills", view.unknown_bills))
     known = [account for account in accounts if account.last_success is not None]
