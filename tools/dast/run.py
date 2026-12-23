@@ -4,7 +4,8 @@
 invented data and the invented provider. Each pair has a network of its own without a way out, so
 nothing else can be reached. The results are in ``build/dast``. Everything started is removed.
 
-It fails on a finding of high risk, on an error of the application, and on a scan that does not
+It fails on a finding of high risk, on one of medium risk without an entry in
+``security-exceptions.yml``, on an error of the application, and on a scan that does not
 show that it got through to the pages behind the sign-in.
 """
 
@@ -24,6 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import check_exceptions
 import judge
 from scan import ROOT, Failed, tool_image
 
@@ -35,16 +37,15 @@ _LEFT_OUT = (r"/signout.*", r"/accounts/[^/]+/delete.*")
 _PAGES = ("/", "/bills", "/accounts", "/health", "/settings", "/accounts/{account_id}/signin")
 # ZAP tries this rule in Firefox, for a quarter of an hour. The pages have no script of their own.
 _NO_BROWSER = {"id": 40026, "name": "DOM XSS", "threshold": "off"}
-# A false alarm: the throttle answers later attempts otherwise than the first, which this rule takes
-# for the effect of its condition. "next" is only compared with a pattern and shown again; no
-# query gets it. The other rules for SQL still try it. See docs/security/2026-m1-review.md.
+# A false alarm, for one field or another: the throttle answers later attempts otherwise than the
+# first, which this rule takes for the effect of its condition. No query gets anything from this
+# form. The other rules for SQL still try it. See docs/security/2026-m1-review.md.
 _FALSE_ALARMS = [
     {
         "ruleId": 40018,
         "newRisk": "False Positive",
         "url": f"{_SITE}/signin.*",
         "urlRegex": True,
-        "parameter": "next",
     }
 ]
 # The log says what each rule did; the report does not.
@@ -161,10 +162,14 @@ def _operations(description: dict[str, Any]) -> list[tuple[str, str]]:
     ]
 
 
-def _judge(target: Target, har: dict[str, Any], wanted: list[tuple[str, str]]) -> dict[str, Any]:
+def _judge(
+    target: Target, har: dict[str, Any], wanted: list[tuple[str, str]], proven: list[list[str]]
+) -> dict[str, Any]:
     """What holds for both scanners. Returns what the application says at the end."""
     if missed := judge.not_reached(har, wanted):
         raise Failed(f"nothing got through, signed in, to: {', '.join(missed)}")
+    if missed := judge.not_shown(har, proven):
+        raise Failed(f"nothing shows that these changes work: {', '.join(missed)}")
     if errors := judge.server_errors(har):
         raise Failed(f"the application failed at: {', '.join(errors)}")
     if errors := judge.log_problems(_docker("logs", target.name)):
@@ -173,6 +178,17 @@ def _judge(target: Target, har: dict[str, Any], wanted: list[tuple[str, str]]) -
     if not after["signed_in"]:
         raise Failed("the session of the scan did not last until its end")
     return after
+
+
+def _refusals(har: dict[str, Any], wanted: list[tuple[str, str]], proven: list[list[str]]) -> str:
+    """What the scanner itself never brought about, and what nobody did."""
+    refused = judge.only_refused(har, wanted)
+    known = {" ".join(change) for change in proven}
+    never = [change for change in refused if change not in known]
+    return (
+        f"  answered only with refusals, or without a visible effect: {', '.join(refused) or '-'}\n"
+        f"  of these, not made with valid input before the scan either: {', '.join(never) or '-'}"
+    )
 
 
 def _plan(cookie: str) -> dict[str, Any]:
@@ -229,24 +245,28 @@ def zap(image: str) -> str:
             raise Failed(f"ZAP did not finish its plan:\n{said[-3000:]}")
         report, har = _read(target.out / "zap.json"), _read(target.out / "requests.har")
         changes = [("POST", "/households"), ("POST", "/accounts"), ("POST", "/settings")]
-        after = _judge(target, har, [("GET", path) for path in _PAGES] + changes)
+        wanted = [("GET", path) for path in _PAGES] + changes
+        after = _judge(target, har, wanted, given["proven"])
         rules, sent = judge.attacks((target.out / "zap.log").read_text("utf-8"))
         if rules < 20 or sent < 5000:
             raise Failed(f"the active scan ran {rules} rules with only {sent} requests")
         # Attacks, not only links, got through: they left households with strange names.
         if after["households"] < 10:
             raise Failed(f"the attacks left only {after['households']} households")
-        high, other = judge.alerts(report)
+        excused = check_exceptions.ids_for("zap")
+        if excused is None:
+            raise Failed("security-exceptions.yml is not valid")
+        blocking, other = judge.alerts(report, excused)
         if judge.scanned_sites(report) != [_SITE]:
             raise Failed(f"ZAP reports on {judge.scanned_sites(report)} instead of {_SITE}")
         # Hundreds of megabytes.
         (target.out / "requests.har").unlink()
     lines = [
         f"ZAP: {rules} rules sent {sent} requests, signed in",
-        f"ZAP: {len(high)} findings of high risk, {len(other)} others",
+        f"ZAP: {len(blocking)} findings that fail the scan, {len(other)} others",
     ]
-    if high:
-        raise Failed("\n".join([*lines, *high, *other]))
+    if blocking:
+        raise Failed("\n".join([*lines, *blocking, *other]))
     return "\n".join([*lines, *other])
 
 
@@ -270,11 +290,13 @@ def schemathesis(image: str) -> str:
         said = target.scanner("schemathesis", *options, *header, options=folder)
         har = _read(target.out / "requests.har")
         wanted = _operations(given["openapi"])
-        _judge(target, har, wanted)
+        _judge(target, har, wanted, given["proven"])
+        refusals = _refusals(har, wanted, given["proven"])
         summary = re.search(r"\d+ generated.*", said)
         if summary is None:
             raise Failed(f"Schemathesis gave no summary:\n{said[-3000:]}")
-    return f"Schemathesis: {summary[0]}; all {len(wanted)} operations reached, signed in"
+    lines = f"Schemathesis: {summary[0]}; {len(wanted)} operations answered, signed in"
+    return f"{lines}\n{refusals}"
 
 
 def main() -> int:

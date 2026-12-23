@@ -261,7 +261,7 @@ def _is_serious(match: dict[str, Any]) -> bool:
 def unfixed(report: dict[str, Any]) -> list[str]:
     """High and critical findings that nobody has fixed, one line for each vulnerability.
 
-    They do not stop a build, but each needs a written exception.
+    They do not stop a build, but each needs a written exception, or the nightly scan fails.
     """
     packages: dict[tuple[str, str, str], set[str]] = {}
     for match in filter(_is_serious, report["matches"]):
@@ -275,6 +275,15 @@ def unfixed(report: dict[str, Any]) -> list[str]:
         f"{found} ({severity}, {state}): {', '.join(sorted(names))}"
         for (severity, found, state), names in sorted(packages.items())
     ]
+
+
+def image_problem(report: dict[str, Any], *, needs_exceptions: bool) -> str | None:
+    """Why these findings fail the scan, if they do."""
+    if blocking(report):
+        return "the image has vulnerabilities that can be fixed"
+    if needs_exceptions and unfixed(report):
+        return "the image has vulnerabilities without a fix and without a written exception"
+    return None
 
 
 def grype_problem(report: dict[str, Any]) -> str | None:
@@ -335,7 +344,7 @@ def _database_mount() -> str:
     return f"{folder}:/db"
 
 
-def _vulnerabilities(out: Path) -> None:
+def _vulnerabilities(out: Path, *, needs_exceptions: bool) -> None:
     database = _database_mount()
     (out / "grype.yaml").write_text(_ignore_list(), "utf-8")
     code, _ = _container(
@@ -371,7 +380,8 @@ def _vulnerabilities(out: Path) -> None:
     if found:
         print("High or critical with a fix:")
         print(*found, sep="\n")
-        raise Failed("the image has vulnerabilities that can be fixed")
+    if problem := image_problem(report, needs_exceptions=needs_exceptions):
+        raise Failed(problem)
 
 
 def _start(tag: str, platform: str) -> None:
@@ -424,8 +434,11 @@ def _wait_until_healthy(name: str) -> None:
     raise Failed(f"the container did not become healthy, it is: {state}")
 
 
-def image(platform: str) -> None:
-    """Build the image for one platform, list its packages, scan it and start it."""
+def image(platform: str, *, needs_exceptions: bool = False) -> None:
+    """Build the image for one platform, list its packages, scan it and start it.
+
+    With ``needs_exceptions`` a finding without a fix fails too, unless it is written down.
+    """
     out = OUT / platform.replace("/", "-")
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
@@ -434,7 +447,7 @@ def image(platform: str) -> None:
     try:
         _docker("save", "--output", str(out / "image.tar"), tag)
         _inventory(out)
-        _vulnerabilities(out)
+        _vulnerabilities(out, needs_exceptions=needs_exceptions)
         _start(tag, platform)
     finally:
         _docker("image", "rm", "--force", tag, capture=True)
@@ -452,10 +465,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a check that needs Docker.")
     parser.add_argument("check", choices=[*simple, "image"])
     parser.add_argument("--platform", choices=["linux/amd64", "linux/arm64"], default="linux/amd64")
+    parser.add_argument(
+        "--needs-exceptions",
+        action="store_true",
+        help="fail on high and critical findings without a fix that have no written exception",
+    )
     args = parser.parse_args(argv)
     try:
         if args.check == "image":
-            image(args.platform)
+            image(args.platform, needs_exceptions=args.needs_exceptions)
         else:
             simple[args.check]()
     except Failed as error:

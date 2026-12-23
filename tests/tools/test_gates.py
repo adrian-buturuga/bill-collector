@@ -298,6 +298,32 @@ def test_serious_findings_without_a_fix_are_listed() -> None:
 
 
 @pytest.mark.parametrize(
+    ("severity", "state", "nightly", "word"),
+    [
+        ("High", "fixed", False, "can be fixed"),
+        ("High", "fixed", True, "can be fixed"),
+        ("High", "not-fixed", False, None),
+        ("High", "not-fixed", True, "written exception"),
+        ("Critical", "wont-fix", True, "written exception"),
+        ("Medium", "not-fixed", True, None),
+    ],
+)
+def test_only_the_nightly_scan_fails_without_a_written_exception(
+    severity: str, state: str, nightly: bool, word: str | None
+) -> None:
+    report = {"matches": [finding(severity, state)]}
+    problem = scan.image_problem(report, needs_exceptions=nightly)
+    assert (problem is None) if word is None else (word in str(problem))
+
+
+def test_the_option_of_the_nightly_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = []
+    monkeypatch.setattr(scan, "image", lambda platform, **options: seen.append(options))
+    assert scan.main(["image"]) == scan.main(["image", "--needs-exceptions"]) == 0
+    assert seen == [{"needs_exceptions": False}, {"needs_exceptions": True}]
+
+
+@pytest.mark.parametrize(
     ("severity", "blocked"),
     [
         ("ERROR", 1),

@@ -39,10 +39,17 @@ A dependency or image finding that cannot be fixed gets an entry in
 Never add one only to make a check green. pip-audit fails on every known vulnerability, and on a
 package it could not look up. Give the GHSA number for a Python package.
 
-Grype fails on high and critical findings that have a fix. Those without a fix do not fail the
-check, but each of them **needs such an exception too**. The `scan` session prints them with ID,
-severity, package and version, and CI keeps the full result as the artifact `grype-amd64` or
-`grype-arm64`. An exception ends by itself when a fix appears.
+Grype fails on high and critical findings that have a fix. Each of those without a fix **needs such
+an exception too**. Without one, the check of a pull request lists it and passes, so that nobody's
+work waits for a finding that is not theirs. The nightly scan fails. To run that one:
+`uv run nox -s scan -- --needs-exceptions`. CI keeps the full result as the artifact `grype-amd64`
+or `grype-arm64`.
+
+The `dast` session fails on findings of high risk, and on those of medium risk without an exception
+for the scanner `zap`.
+
+An exception for Grype ends by itself when a fix appears. All others count until they expire: delete
+them when they are no longer needed.
 
 ## Fixtures and redaction
 

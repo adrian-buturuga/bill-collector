@@ -107,6 +107,11 @@ def test_scripts_take_no_text_from_the_event() -> None:
     assert [where for where, step in steps() if "${{" in step.get("run", "")] == []
 
 
+def test_only_the_nightly_scan_needs_an_exception_for_every_finding() -> None:
+    using = [path.name for path in WORKFLOWS if "--needs-exceptions" in path.read_text("utf-8")]
+    assert using == ["nightly.yml"]
+
+
 def test_the_one_required_check_waits_for_every_job() -> None:
     found = jobs(ROOT / ".github" / "workflows" / "ci.yml")
     assert sorted(found["gate"]["needs"]) == sorted(set(found) - {"gate"})

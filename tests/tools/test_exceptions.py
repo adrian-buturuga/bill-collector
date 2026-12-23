@@ -66,6 +66,8 @@ def test_a_missing_field_is_refused(
         {"id": '"--help"'},
         {"id": '"CVE-2026-0001 --ignore-vuln CVE-2026-0002"'},
         {"severity": "high"},
+        {"id": "ZAP-10038"},
+        {"scanner": "zap"},
     ],
     ids=str,
 )
@@ -141,3 +143,11 @@ def test_one_bad_entry_gives_no_ignore_list_at_all(
     expired = entry(id="CVE-2026-0002", expires="2026-01-01")
     code, listed, _ = run(tmp_path, capsys, entry(), expired, args=("--list", "grype"))
     assert (code, listed) == (1, "")
+
+
+def test_a_finding_of_the_attack_scan_can_be_excused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    excused = entry(id="ZAP-10038", scanner="zap")
+    code, listed, _ = run(tmp_path, capsys, entry(), excused, args=("--list", "zap"))
+    assert (code, listed.split()) == (0, ["ZAP-10038"])

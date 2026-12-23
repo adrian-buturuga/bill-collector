@@ -3,13 +3,15 @@
 # An entry expires at most 180 days ahead. After that the checks fail until it is decided again.
 #
 #   - id: GHSA-xxxx-xxxx-xxxx       # for the image a CVE number, as Grype prints it
-#     scanner: pip-audit            # or grype
+#     scanner: pip-audit            # or grype, or zap with an id such as ZAP-10038
 #     reason: Why it is accepted, and why there is no other way for now.
 #     owner: who looks at it again  # a role or a handle, no email address
 #     expires: 2027-01-31
 #
 # For a Python package give the GHSA number, not the CVE or PYSEC number that pip-audit may print
 # first. pip-audit takes any of them, but the dependency review of a pull request only GHSA.
+#
+# "zap" is for findings of medium risk of "nox -s dast". High ones cannot be excused.
 #
 # An exception for the image counts only while there is no fix. Once Debian has one, the finding
 # blocks again. All of those below are in the Debian 13 base image; how far the application can
@@ -18,36 +20,36 @@ exceptions:
   - id: CVE-2026-151128
     scanner: grype
     reason: >-
-      No fix in Debian 13. In Perl's Module::Load. The application never starts Perl; it is
-      there because Debian's own tools need it.
+      No fix in Debian 13. In the Perl module Module::Load, which is not in the image. Grype goes by
+      the package perl-base, which Debian builds from the same source.
     owner: project owner
     expires: 2027-01-31
   - id: CVE-2026-151129
     scanner: grype
     reason: >-
-      No fix in Debian 13. In Perl's Module::Load. The application never starts Perl; it is
-      there because Debian's own tools need it.
+      No fix in Debian 13. In the Perl module Module::Load, which is not in the image. Grype goes by
+      the package perl-base, which Debian builds from the same source.
     owner: project owner
     expires: 2027-01-31
   - id: CVE-2026-148636
     scanner: grype
     reason: >-
-      No fix in Debian 13. In a Perl module for YAML, Pod or tar files. The application never
-      starts Perl.
+      No fix in Debian 13. In the Perl module CPAN::Meta::YAML, which is not in the image. Grype goes by
+      the package perl-base, which Debian builds from the same source.
     owner: project owner
     expires: 2027-02-28
   - id: CVE-2026-82560
     scanner: grype
     reason: >-
-      No fix in Debian 13. In a Perl module for YAML, Pod or tar files. The application never
-      starts Perl.
+      No fix in Debian 13. In the Perl module Pod::Text, which is not in the image. Grype goes by
+      the package perl-base, which Debian builds from the same source.
     owner: project owner
     expires: 2027-02-28
   - id: CVE-2026-9538
     scanner: grype
     reason: >-
-      No fix in Debian 13. In a Perl module for YAML, Pod or tar files. The application never
-      starts Perl.
+      No fix in Debian 13. In the Perl module Archive::Tar, which is not in the image. Grype goes by
+      the package perl-base, which Debian builds from the same source.
     owner: project owner
     expires: 2027-02-28
   - id: CVE-2026-119373

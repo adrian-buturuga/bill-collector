@@ -15,10 +15,12 @@ from typing import Any
 import yaml
 
 _FIELDS = ("id", "scanner", "reason", "owner", "expires")
-_SCANNERS = ("pip-audit", "grype")
+_SCANNERS = ("pip-audit", "grype", "zap")
 _LONGEST = timedelta(days=180)
 # Nothing else gets onto a command line or into a scanner's configuration.
 _ID = re.compile(r"CVE-\d{4}-\d{4,}|GHSA(-[0-9a-z]{4}){3}|PYSEC-\d{4}-\d+")
+# The number of a rule of ZAP, for a finding of medium risk.
+_ZAP_ID = re.compile(r"ZAP-\d+")
 
 
 class _Loader(yaml.SafeLoader):
@@ -72,8 +74,9 @@ def _problems(entry: object, today: date) -> list[str]:
     found = [f"{name} must be a text" for name in texts if not _is_text(entry[name])]
     if entry["scanner"] not in _SCANNERS:
         found.append(f"scanner must be one of {', '.join(_SCANNERS)}")
-    if _is_text(entry["id"]) and not _ID.fullmatch(entry["id"]):
-        found.append("id must be a CVE, GHSA or PYSEC number")
+    pattern = _ZAP_ID if entry["scanner"] == "zap" else _ID
+    if _is_text(entry["id"]) and not pattern.fullmatch(entry["id"]):
+        found.append("id must be a CVE, GHSA or PYSEC number, or for zap one such as ZAP-10038")
     if problem := _expiry(entry["expires"], today):
         found.append(problem)
     return found

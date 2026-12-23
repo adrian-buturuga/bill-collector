@@ -63,9 +63,53 @@ def test_what_does_not_count_as_reaching_a_page(entry: dict[str, Any]) -> None:
     assert judge.not_reached(har(entry, *GOOD[1:]), WANTED) == ["GET /accounts"]
 
 
+def test_a_page_that_was_not_found_was_not_reached() -> None:
+    wanted = [("POST", "/bills/{bill_id}/paid"), ("POST", "/accounts/{account_id}/delete")]
+    seen = har(
+        exchange("POST", "/bills/zzz/paid", 404, PAGE),
+        exchange("POST", "/accounts/zzz/delete", 404, PAGE),
+    )
+    assert len(judge.not_reached(seen, wanted)) == 2
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "moved", "done"),
+    [
+        ("/households", 303, "/accounts?notice=household_added", True),
+        ("/households", 303, "/accounts?notice=name_invalid", False),
+        ("/accounts", 303, "/accounts/abc/signin", True),
+        ("/accounts", 303, "/accounts?notice=name_invalid", False),
+        ("/accounts/abc/delete", 303, "/accounts?notice=account_deleted", True),
+        ("/accounts/abc/delete", 422, None, False),
+        ("/accounts/abc/check", 303, "/?notice=check_too_soon", False),
+        ("/accounts/abc/signin", 303, "/accounts/abc/signin", False),
+        ("/accounts/abc/signin", 303, "/?notice=signed_in", True),
+        ("/bills/abc/paid", 303, "/bills?notice=paid_changed", False),
+        ("/bills/abc/paid", 303, "/bills?month=2026-01&notice=paid_set", True),
+        ("/settings", 303, "/signin", True),
+        ("/settings", 422, None, False),
+    ],
+)
+def test_a_refusal_is_not_a_success(path: str, status: int, moved: str | None, done: bool) -> None:
+    pattern = path.replace("bills/abc", "bills/{bill_id}").replace("abc", "{account_id}")
+    seen = har(exchange("POST", path, status, PAGE, moved=moved))
+    assert judge.only_refused(seen, [("POST", pattern)]) == ([] if done else [f"POST {pattern}"])
+
+
+def test_the_main_changes_must_have_worked() -> None:
+    every = [list(change) for change in judge.MAIN_CHANGES]
+    assert judge.not_shown(har(), every) == []
+    assert judge.not_shown(har(), every[1:]) == [" ".join(every[0])]
+    added = exchange("POST", "/households", 303, moved="/accounts?notice=household_added")
+    without = [change for change in every if change != ["POST", "/households"]]
+    assert judge.not_shown(har(added), without) == []
+    assert ("POST", "/settings") in judge.MAIN_CHANGES
+
+
 def test_the_attacks_are_counted() -> None:
+    rules = [("Xss", 616), ("Sql", 40), ("Heartbleed", 0)]
     line = "INFO HostProcess - completed host/plugin http://target:8080 | {} in 1.2s with {} "
-    log = "\n".join(line.format(*rule) + "message(s) sent" for rule in [("Xss", 616), ("Sql", 40)])
+    log = "\n".join(line.format(*rule) + "message(s) sent" for rule in rules)
     assert judge.attacks(log) == (2, 656)
     assert judge.attacks("") == (0, 0)
 
@@ -78,9 +122,15 @@ def test_errors_of_the_application_are_found() -> None:
     assert len(judge.log_problems(log)) == 1
 
 
-@pytest.mark.parametrize(("code", "high"), [("3", 1), ("2", 0), ("0", 0)])
-def test_only_high_risks_fail(code: str, high: int) -> None:
+@pytest.mark.parametrize(
+    ("code", "excepted", "blocking"),
+    [("3", [], 1), ("2", [], 1), ("1", [], 0), ("0", [], 0)]
+    # A medium one may wait for a while, with a written reason. A high one may not.
+    + [("2", ["ZAP-40018"], 0), ("2", ["ZAP-4001"], 1), ("3", ["ZAP-40018"], 1)],
+)
+def test_high_and_medium_risks_fail(code: str, excepted: list[str], blocking: int) -> None:
     found = {
+        "pluginid": "40018",
         "riskcode": code,
         "confidence": "2",
         "riskdesc": "High (Medium)",
@@ -89,17 +139,18 @@ def test_only_high_risks_fail(code: str, high: int) -> None:
         "instances": [{"method": "GET", "uri": "http://target:8080/"}],
     }
     report = {"site": [{"@name": "http://target:8080", "alerts": [found]}]}
-    assert [len(part) for part in judge.alerts(report)] == [high, 1 - high]
+    assert [len(part) for part in judge.alerts(report, excepted)] == [blocking, 1 - blocking]
     assert judge.scanned_sites(report) == ["http://target:8080"]
 
 
 def test_only_an_alert_that_the_plan_calls_false_is_left_out() -> None:
     def alert(confidence: str) -> dict[str, Any]:
         named = {"riskcode": "3", "riskdesc": "High", "alert": f"confidence {confidence}"}
+        named["pluginid"] = "1"
         return named | {"confidence": confidence, "count": "0", "instances": []}
 
     report = {"site": [{"@name": "x", "alerts": [alert("0"), alert("1")]}]}
-    high, other = judge.alerts(report)
+    high, other = judge.alerts(report, [])
     assert len(high) == 1
     assert "confidence 1" in high[0]
     assert other == []
