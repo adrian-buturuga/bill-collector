@@ -128,9 +128,26 @@ def _by_due_group(bills: Sequence[BillFacts], today: date) -> dict[str, dict[str
     return {name: _sum(amounts) for name, amounts in grouped.items()}
 
 
-def _differs(bills: Sequence[BillFacts], balance: Money) -> bool:
-    owed = _sum(bill.remaining for bill in bills if bill.remaining is not None)
-    return owed.get(balance.currency, 0) != max(balance.minor, 0)
+def _owed(bills: Sequence[BillFacts], currency: str) -> int:
+    """Return the positive remaining amounts of these bills in one currency."""
+    return _sum(bill.remaining for bill in bills if bill.remaining is not None).get(currency, 0)
+
+
+def _disagrees(
+    balance: Money, open_bills: Sequence[BillFacts], paid: Sequence[BillFacts], unknown: bool
+) -> bool:
+    """Tell whether the bills and a balance that does not stand in for them conflict.
+
+    A manual payment may or may not have reached the provider yet, so any balance from the
+    open debt up to the open debt plus the manually paid amounts is expected.
+    """
+    floor = max(balance.minor, 0)
+    known = _owed(open_bills, balance.currency)
+    if floor < known:
+        return True
+    if unknown or any(bill.remaining is None for bill in paid):
+        return False
+    return floor > known + _owed(paid, balance.currency)
 
 
 def _covers(balance: Money, bill: BillFacts) -> bool:
@@ -144,18 +161,24 @@ def location_amounts(
 
     The bills are the source, unless one is unknown or there are none at all; then the
     balance, if there is one, replaces the bills in its currency and counts as outstanding.
+    It never replaces a larger known debt.
+
+    No bills and no balance give empty, unflagged totals: whether that means nothing is
+    owed or nothing was read is for the caller to decide from the snapshot's completeness.
     """
     open_bills = [bill for bill, manual in bills if not manual]
+    paid = [bill for bill, manual in bills if manual]
     unknown = [bill for bill in open_bills if derive_status(bill, today) is BillStatus.UNKNOWN]
     # The balance that stands in for the bills, if any.
     stand_in = balance if unknown or not bills else None
+    if stand_in is not None and max(stand_in.minor, 0) < _owed(open_bills, stand_in.currency):
+        stand_in = None
     counted = open_bills
     mismatch = False
     if stand_in is None:
         incomplete = bool(unknown)
-        # A manual payment is expected to make the provider's balance differ.
-        if balance is not None and not unknown and len(open_bills) == len(bills):
-            mismatch = _differs(open_bills, balance)
+        if balance is not None:
+            mismatch = _disagrees(balance, open_bills, paid, bool(unknown))
     else:
         counted = [
             bill
