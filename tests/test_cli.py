@@ -1,8 +1,10 @@
+import asyncio
 import io
 import os
 import pkgutil
 import re
 import signal
+import socket
 import sqlite3
 import stat
 import sys
@@ -16,7 +18,7 @@ import keyring
 import pytest
 from filelock import FileLock
 
-from bill_collector import cli
+from bill_collector import cli, serving
 from bill_collector.config import Settings
 from bill_collector.domain.bills import LocationFacts
 from bill_collector.storage.repo import AccountState, Repo, WebSession, open_database
@@ -31,6 +33,7 @@ from bill_collector.vault import (
 )
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+TIME_LIMIT = 10
 HIDDEN = "correct-horse-battery"
 ANYWHERE = ".".join("0000")
 OTHER_HOST = '["localhost", "192.168.1.5"]'
@@ -226,8 +229,25 @@ def test_a_path_the_console_cannot_show_is_no_error(
 # What needs the data for itself
 
 
+def bound_serving(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A serve that wrongly starts must fail the test, not run until someone stops it."""
+    real = serving.serve_together
+
+    async def bounded(*args: Any, **options: Any) -> None:
+        await asyncio.wait_for(real(*args, **options), TIME_LIMIT)
+
+    with closing(socket.socket()) as probe:
+        probe.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("BILL_COLLECTOR_PORT", str(probe.getsockname()[1]))
+    monkeypatch.setattr(cli, "serve_together", bounded)
+
+
 @pytest.mark.parametrize("command", ["serve", *CHANGING])
-def test_only_one_process_may_change_the_data(with_file: Home, lock: None, command: str) -> None:
+def test_only_one_process_may_change_the_data(
+    with_file: Home, lock: None, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    if command == "serve":
+        bound_serving(monkeypatch)
     before = with_file.key.read_bytes()
     extra = ["--new-key-file", str(with_file.new)] if command == "rotate-key" else []
     yes = [] if command == "serve" else ["--yes"]
@@ -917,3 +937,34 @@ def test_a_data_folder_of_someone_else_is_explained(home: Home) -> None:
         assert code == 2 and "folder" in text
     finally:
         home.folder.chmod(0o700)
+
+
+def test_a_key_folder_that_may_not_be_entered_is_explained(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.stat
+
+    def denied(path: Path, *args: Any, **options: Any) -> os.stat_result:
+        if path.name == with_file.new.name:
+            raise PermissionError
+        return real(path, *args, **options)
+
+    before = with_file.key.read_bytes()
+    monkeypatch.setattr(Path, "stat", denied)
+    code, text = with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")
+    assert code == 2
+    assert "Problem with the key" in text and "allowed to enter" in text
+    assert with_file.key.read_bytes() == before
+
+
+@POSIX_ONLY
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root enters anyway")
+def test_a_real_closed_key_folder_is_explained(with_file: Home) -> None:
+    closed = with_file.folder / "closed"
+    closed.mkdir(mode=0o000)
+    try:
+        code, text = with_file.run("rotate-key", "--new-key-file", closed / "new.key", "--yes")
+    finally:
+        closed.chmod(0o700)
+    assert code == 2
+    assert "Problem with the key" in text and "allowed to enter" in text

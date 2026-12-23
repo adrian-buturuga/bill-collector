@@ -19,15 +19,17 @@
 #
 #        mkdir -m 700 secrets
 #        docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/secrets:/keys" bill-collector:local create-key --out /keys/bill_collector.key
-#        cp -p secrets/bill_collector.key ~/bill_collector.key.copy
+#        cp -pn secrets/bill_collector.key ~/bill_collector.key.copy
 #        docker run --rm --user 0 -v "$PWD/secrets:/keys" --entrypoint chown bill-collector:local 10001 /keys/bill_collector.key
 #
 #      The third line makes the copy to put in a safe place; afterwards you cannot read the file
-#      yourself any more. The last line gives it to the user of the application (UID 10001),
+#      yourself any more. It never replaces a copy that is there already (-n). If one is there
+#      from an earlier key, move it elsewhere first, or the new key gets no copy. The last line gives it to the user of the application (UID 10001),
 #      because Docker on Linux keeps the owner of a file and nobody else may read this one.
 #      (Rootless Docker: use --user 0 in the second line.)
 #
-#      Windows users skip the last line. Copy secrets/bill_collector.key to a safe place too.
+#      Windows users skip the last line. Copy secrets/bill_collector.key to a safe place too,
+#      under a name that no other copy has.
 #
 #   3. Start it and read the setup token, which is printed only until you have chosen a password:
 #
@@ -69,7 +71,21 @@
 #      Change the file name at the end of this file to the new one, and "docker compose up -d".
 #      Keep the old key for as long as you keep older backups, but never use it again otherwise.
 #
-#   Lost key: create a new one as in step 2, then:
+#   Lost key (the file in secrets is missing, damaged or wrong):
+#
+#     First look for the copy of the key, for example ~/bill_collector.key.copy, or
+#     ~/bill_collector_new.key.copy after a rotation. With it nothing is lost. The file to put
+#     back is the one named at the end of this file. If a damaged or wrong file is there, rename
+#     it first; do not delete it. Then, on macOS and Linux:
+#
+#        docker compose down
+#        cp -pn ~/bill_collector.key.copy secrets/bill_collector.key
+#        docker run --rm --user 0 -v "$PWD/secrets:/keys" --entrypoint chown bill-collector:local 10001 /keys/bill_collector.key
+#        docker compose up -d
+#
+#     On Windows, copy the file back in Explorer, then run "docker compose up -d".
+#
+#     If there is no copy anywhere: create a new key as in step 2, then:
 #
 #        docker compose down
 #        docker compose run --rm bill-collector reset-credentials

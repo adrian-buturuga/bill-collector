@@ -164,14 +164,20 @@ def is_free(path: Path) -> bool:
 
     Raises :class:`VaultError` if something is there that is no key and has to go first.
     """
-    if path.is_dir():
-        raise VaultError(f"there is a folder where the new key file should be; {_FOLDER}")
-    if path.is_file() and path.stat().st_size == 0:
+    try:
+        if path.is_dir():
+            raise VaultError(f"there is a folder where the new key file should be; {_FOLDER}")
+        if path.is_file() and path.stat().st_size == 0:
+            raise VaultError(
+                "the file exists already but is empty, probably left by an interrupted command; "
+                "delete it and try again"
+            )
+        return not os.path.lexists(path)
+    except OSError:
         raise VaultError(
-            "the file exists already but is empty, probably left by an interrupted command; "
-            "delete it and try again"
-        )
-    return not os.path.lexists(path)
+            "cannot look for the new key file: its folder must exist, and this user must be "
+            "allowed to enter it"
+        ) from None
 
 
 def _write_new(path: Path, content: bytes) -> None:
