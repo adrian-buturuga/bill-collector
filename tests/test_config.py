@@ -130,6 +130,15 @@ def test_allowed_hosts_are_normalised() -> None:
     ]
 
 
+def test_an_allowed_host_drops_one_trailing_dot() -> None:
+    given = ["bills.lan.", "părinți.example.", "192.0.2.1."]
+    assert Settings(allowed_hosts=given).allowed_hosts == [
+        "bills.lan",
+        "xn--prini-rwa77q.example",
+        "192.0.2.1",
+    ]
+
+
 @pytest.mark.parametrize(
     "host",
     [
@@ -144,6 +153,8 @@ def test_allowed_hosts_are_normalised() -> None:
         "user@bills.lan",
         "bills lan",
         "a..b",
+        ".",
+        "bills.lan..",
         "ț" * 70,
     ],
 )

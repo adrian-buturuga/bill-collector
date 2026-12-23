@@ -209,8 +209,12 @@ class Scheduler:
         finally:
             await self._shut_down()
 
-    def check_now(self, account_id: str) -> bool:
-        """Start a check in the background if one may start now, and say whether it did."""
+    def check_now(self, account_id: str, *, after_sign_in: bool = False) -> bool:
+        """Start a check in the background if one may start now, and say whether it did.
+
+        ``after_sign_in`` lifts the cooldown: the owner has just signed in, and until the next
+        day nothing else would check an account whose last attempt ended in a refused sign-in.
+        """
         if self._stopping or len(self._tasks) >= _AT_ONCE or self._busy(account_id):
             return False
         try:
@@ -218,7 +222,7 @@ class Scheduler:
             now = self._clock()
             if account is None or account.state in PAUSED:
                 return False
-            if not can_check_now(self._runs(account_id, now), now):
+            if not after_sign_in and not can_check_now(self._runs(account_id, now), now):
                 return False
         except Exception as error:
             _log.error("could not start a check", exc_info=error)

@@ -66,7 +66,11 @@ class Settings(BaseSettings):
     @classmethod
     def _allowed_hosts_are_names(cls, value: list[str]) -> list[str]:
         try:
-            return [_host_name(item) for item in value]
+            # "bills.lan." is the same host as "bills.lan", which is what browsers send.
+            names = [_host_name(item.removesuffix(".")) for item in value]
+            if any(name.endswith(".") for name in names):
+                raise ValueError("more than one trailing dot")
+            return names
         except ValueError:
             raise ValueError(
                 "each of allowed_hosts must be a host name or address, "

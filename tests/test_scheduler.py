@@ -968,6 +968,24 @@ def test_check_now_honours_the_cooldown(world: World) -> None:
     assert world.scripted.fetched == ["first", "first"]
 
 
+def test_a_check_after_a_sign_in_does_not_wait_for_the_cooldown(world: World) -> None:
+    account_id = world.account("first")
+
+    async def script() -> None:
+        assert world.scheduler.check_now(account_id)
+        await settle()
+        assert not world.scheduler.check_now(account_id)
+        assert world.scheduler.check_now(account_id, after_sign_in=True)
+        # Only the cooldown is lifted.
+        assert not world.scheduler.check_now(account_id, after_sign_in=True)
+        await settle()
+        world.repo.set_state(account_id, AccountState.ACTION_REQUIRED)
+        assert not world.scheduler.check_now(account_id, after_sign_in=True)
+
+    play(world, script)
+    assert world.scripted.fetched == ["first", "first"]
+
+
 def test_check_now_refuses_what_it_cannot_start(world: World) -> None:
     ids = [world.account(name) for name in ("a", "b", "c", "d")]
     paused = world.account("paused")

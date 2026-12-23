@@ -185,8 +185,19 @@ class Vault:
 
     def store(self, account_id: str, kind: SecretKind, value: dict[str, Any]) -> None:
         """Encrypt and store a JSON object, replacing the previous one."""
-        sealed = _seal(self._cipher, _to_json(value), _binding(account_id, kind))
-        self._repo.put_secret(account_id, kind, sealed, self._clock())
+        self._repo.put_secret(
+            account_id, kind, self._sealed(account_id, kind, value), self._clock()
+        )
+
+    def store_sign_in(
+        self, account_id: str, credentials: dict[str, str], session: dict[str, Any]
+    ) -> None:
+        """Store what a sign-in gave and make the account ready for a check, all or nothing."""
+        sealed: dict[SecretKind, bytes] = {
+            "credentials": self._sealed(account_id, "credentials", credentials),
+            "session": self._sealed(account_id, "session", session),
+        }
+        self._repo.save_sign_in(account_id, sealed, self._clock())
 
     def load(self, account_id: str, kind: SecretKind) -> dict[str, Any] | None:
         """The stored object, or ``None`` if there is none."""
@@ -208,6 +219,9 @@ class Vault:
             records.append(replace(record, sealed=sealed))
         self._repo.replace_secrets(records, {VAULT_MARKER: _seal_marker(cipher)})
         self._cipher = cipher
+
+    def _sealed(self, account_id: str, kind: SecretKind, value: dict[str, Any]) -> bytes:
+        return _seal(self._cipher, _to_json(value), _binding(account_id, kind))
 
     def _open(self, account_id: str, kind: SecretKind, sealed: bytes) -> bytes:
         plain = _unseal(self._cipher, sealed, _binding(account_id, kind))

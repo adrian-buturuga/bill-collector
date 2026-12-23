@@ -844,3 +844,15 @@ def test_fresh_key_after_a_reset(
     assert vault.load(account_id, "credentials") is None
     vault.store(account_id, "credentials", VALUE)
     assert assert_recovers(settings, repo, account_id) == key
+
+
+def test_a_sign_in_is_stored_as_a_whole(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = repo.add_account(home.id, "simulated", "Main", {})
+    vault = Vault(repo, KEY, clock)
+    vault.store_sign_in(account.id, {"password": HIDDEN}, {"token": "t"})
+    assert vault.load(account.id, "credentials") == {"password": HIDDEN}
+    assert vault.load(account.id, "session") == {"token": "t"}
+    with pytest.raises(VaultError):
+        vault.store_sign_in(account.id, {"password": "other"}, {"token": object()})
+    assert vault.load(account.id, "credentials") == {"password": HIDDEN}

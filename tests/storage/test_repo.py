@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic import command
@@ -442,6 +443,24 @@ def test_failed_replace_secrets_changes_nothing(repo: Repo, account: Account) ->
 
     assert repo.get_secret(account.id, "session") == b"old"
     assert repo.get_meta("marker") == b"old-marker"
+
+
+def test_a_sign_in_is_saved_with_the_state_or_not_at_all(repo: Repo, account: Account) -> None:
+    repo.put_secret(account.id, "session", b"old", NOW)
+    repo.set_state(account.id, AccountState.ACTION_REQUIRED)
+
+    repo.save_sign_in(account.id, {"credentials": b"c", "session": b"s"}, LATER)
+
+    assert repo.get_secret(account.id, "credentials") == b"c"
+    assert repo.get_secret(account.id, "session") == b"s"
+    assert repo.secret_updated_at(account.id, "session") == LATER
+    assert repo.list_accounts()[0].state is AccountState.NEW
+    with pytest.raises(NotFoundError):
+        repo.save_sign_in("gone", {"credentials": b"c"}, NOW)
+    wrong: Any = {"session": b"x", "other": b"x"}
+    with pytest.raises(IntegrityError):
+        repo.save_sign_in(account.id, wrong, NOW)
+    assert repo.get_secret(account.id, "session") == b"s"
 
 
 def test_meta(repo: Repo) -> None:

@@ -670,6 +670,17 @@ class Repo:
         query = select(secret).order_by(secret.c.account_id, secret.c.kind)
         return [SecretRecord(**row) for row in self._rows(query)]
 
+    def save_sign_in(
+        self, account_id: str, sealed: Mapping[SecretKind, bytes], now: datetime
+    ) -> None:
+        """Store the secrets of a sign-in and set the account to ``new``, all or nothing."""
+        require_aware(now)
+        statement = update(account).where(account.c.id == account_id).values(state=AccountState.NEW)
+        with self._writer.begin() as connection:
+            _change_one(connection, statement, "account")
+            for kind, value in sealed.items():
+                _upsert_secret(connection, SecretRecord(account_id, kind, value, now))
+
     def replace_secrets(self, items: Sequence[SecretRecord], meta: Mapping[str, bytes]) -> None:
         """Write secrets and meta values in one transaction."""
         for record in items:
