@@ -221,7 +221,7 @@ None of these interfaces is an official public API. All can change without notic
 
 ### 4.1 PPC Energie
 
-- **Source**: the myPPC mobile app's SOAP service, `POST https://myppc.ppcenergy.ro/me/rfc`. **[unverified]**
+- **Source**: the myPPC mobile app's SOAP service, `POST https://myppc.ppcenergy.ro/me/rfc`. Confirmed with one account on 2026-12-23; see `docs/discovery/ppc.md`.
 - **Sign-in**: `GetToken` with email and password returns a token and its lifetime. When it expires, the connector signs in again.
 - **Data**: `ConsumptionLocationsAssociatedV2` for locations, `InvoicesListV4` per location for bills, `OnlinePaymentsListV2` for outstanding documents and balances.
 - **Status**: outstanding documents are matched to bills by document ID. The reference code treats a bill absent from that list as paid. We do so only when the outstanding call succeeded and discovery confirms the rule; this is the one connector-level exception to "absence does not mean paid", reported as an explicit remaining amount of 0.
@@ -230,10 +230,10 @@ None of these interfaces is an official public API. All can change without notic
 
 ### 4.2 Engie Romania
 
-- **Source**: the MyENGIE app's JSON API at `gwss.engie.ro/myservices`, with token refresh at `auth.engie.ro`. **[unverified]**
-- **Sign-in**: `POST /v1/login` with username and password returns access and refresh tokens, lasting about two hours by default. The connector tries refresh first, then a full login.
+- **Source**: the MyENGIE app's JSON API at `gwss.engie.ro/myservices`, with token refresh at `auth.engie.ro`. Reading confirmed with one account on 2026-12-23, but the refresh was refused; see `docs/discovery/engie.md`.
+- **Sign-in**: `POST /v1/login` with username and password returns access and refresh tokens, lasting about two hours by default. Discovery found the refresh refused, so the connector signs in again when the token has expired.
 - **Data**: `/v1/placesofconsumption` and its divisions for locations and contract accounts; `/v1/invoices/history-only/{poc}` for bills, falling back to `/v1/invoices/history/{poc}`; `/v1/invoices/ballance-details` (the provider's spelling) for balances.
-- **Status**: the reference code accepts many alternative field names, a sign that the response shape is not settled. Discovery must establish exactly how paid, unpaid and balance are represented. Until then status is `unknown` and the balance is shown.
+- **Status**: the reference code accepts many alternative field names, a sign that the response shape is not settled. Discovery found one remaining amount per bill, `unpaid`, which is 0 for paid bills; a bill without it stays `unknown`. The balance equalled the unpaid bills and is only a cross-check.
 - **Risks**: the website uses reCAPTCHA, though the app login in the reference code does not. Gas and electricity must not be counted twice when they share a balance.
 - **Person needed**: only if the password changes.
 
