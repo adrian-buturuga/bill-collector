@@ -8,7 +8,7 @@ no formatting or translated text.
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum, auto
 
@@ -31,6 +31,7 @@ from bill_collector.storage.repo import (
     NotFoundError,
     Records,
     Repo,
+    RunOutcome,
 )
 
 _STALE_AFTER = timedelta(hours=48)
@@ -63,7 +64,10 @@ class NextStep(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class BillRow:
-    """One bill as shown. ``counted`` is what it adds to the total named by ``group``."""
+    """One bill as shown. ``counted`` is what it adds to the total named by ``group``.
+
+    ``no_longer_listed`` means the latest report of its location did not include it.
+    """
 
     bill_id: str
     household_slug: str
@@ -72,7 +76,7 @@ class BillRow:
     account_label: str
     connector: str
     location_id: str
-    location_label: str
+    location_label: str = field(repr=False)
     status: BillStatus
     total: Money | None
     remaining: Money | None
@@ -80,6 +84,7 @@ class BillRow:
     due_date: date | None
     manually_paid: bool
     last_seen: datetime
+    no_longer_listed: bool
     counted: Money | None
     group: DueGroup | None
 
@@ -89,21 +94,27 @@ class LocationView:
     """A location and the lines its amounts are the sum of: its bills and its balance.
 
     ``balance`` is what the provider last reported. ``balance_counted`` is set when it
-    stands in for bills, and is then part of ``amounts.outstanding``.
+    stands in for bills, and is then part of ``amounts.outstanding``. ``stale`` means the
+    provider has not reported the location for too long.
     """
 
     id: str
-    label: str
+    label: str = field(repr=False)
     amounts: Amounts
     bills: tuple[BillRow, ...]
     balance: Money | None
-    balance_at: datetime | None
+    last_reported_at: datetime | None
+    stale: bool
     balance_counted: Money | None
 
 
 @dataclass(frozen=True, slots=True)
 class AccountView:
-    """An account as far as one household is concerned."""
+    """An account as far as one household is concerned.
+
+    ``stale`` is about the account's last success; ``completeness`` also covers its stale
+    locations and unknown amounts.
+    """
 
     id: str
     short_id: str
@@ -113,6 +124,7 @@ class AccountView:
     completeness: Completeness
     stale: bool
     last_success: datetime | None
+    last_outcome: RunOutcome | None
     next_step: NextStep
     last_error: str | None
     amounts: Amounts
@@ -133,6 +145,7 @@ class HouseholdOverview:
     completeness: Completeness | None
     stale_accounts: int
     never_succeeded_accounts: int
+    accounts_not_ok: int
     unknown_bills: int
     bills: tuple[BillRow, ...]
     accounts: tuple[AccountView, ...]
@@ -146,6 +159,7 @@ class Overview:
     completeness: Completeness | None
     stale_accounts: int
     never_succeeded_accounts: int
+    accounts_not_ok: int
     unknown_bills: int
     households: tuple[HouseholdOverview, ...]
 
@@ -157,8 +171,9 @@ def build_overview(repo: Repo, now: datetime, household_slug: str | None = None)
     """
     today = today_in_bucharest(now)
     records = repo.read_records()
+    grouped = _group_records(records)
     households = tuple(
-        _household(records, household, now, today)
+        _household(records, grouped, household, now, today)
         for household in _selected(records, household_slug)
     )
     accounts = {view.id: view for household in households for view in household.accounts}
@@ -168,6 +183,7 @@ def build_overview(repo: Repo, now: datetime, household_slug: str | None = None)
         completeness=_worst(household.completeness for household in households),
         stale_accounts=sum(view.stale for view in accounts.values()),
         never_succeeded_accounts=sum(view.last_success is None for view in accounts.values()),
+        accounts_not_ok=sum(view.state is not AccountState.OK for view in accounts.values()),
         unknown_bills=total.unknown_bills,
         households=households,
     )
@@ -187,11 +203,12 @@ def month_view(
     or failing that first seen. ``now`` decides the statuses and defaults to the present.
     """
     first = date(year, month, 1)
-    today = today_in_bucharest(now or datetime.now(UTC))
+    now = now or datetime.now(UTC)
+    today = today_in_bucharest(now)
     records = repo.read_records()
     wanted = {household.id: household for household in _selected(records, household_slug)}
     accounts = {account.id: account for account in records.accounts}
-    bills = _bills_by_location(records)
+    grouped = _group_records(records)
     of_month = {bill.id for bill in records.bills if _month_of(bill).replace(day=1) == first}
     rows = [
         row
@@ -201,7 +218,8 @@ def month_view(
             wanted[location.effective_household_id],
             accounts[location.account_id],
             location,
-            bills[location.id],
+            grouped.bills[location.id],
+            now,
             today,
         ).bills
         if row.bill_id in of_month
@@ -209,10 +227,20 @@ def month_view(
     return sorted(rows, key=_by_date)
 
 
-def _bills_by_location(records: Records) -> defaultdict[str, list[Bill]]:
-    grouped: defaultdict[str, list[Bill]] = defaultdict(list)
+@dataclass(frozen=True, slots=True)
+class _Grouped:
+    """Locations by account and bills by location."""
+
+    locations: defaultdict[str, list[Location]]
+    bills: defaultdict[str, list[Bill]]
+
+
+def _group_records(records: Records) -> _Grouped:
+    grouped = _Grouped(defaultdict(list), defaultdict(list))
+    for location in records.locations:
+        grouped.locations[location.account_id].append(location)
     for bill in records.bills:
-        grouped[bill.location_id].append(bill)
+        grouped.bills[bill.location_id].append(bill)
     return grouped
 
 
@@ -281,6 +309,7 @@ def _row(
         due_date=bill.due_date,
         manually_paid=manual,
         last_seen=bill.last_seen,
+        no_longer_listed=bill.last_seen != location.balance_at,
         counted=None if line is None else line.amount,
         group=None if line is None else line.group,
     )
@@ -291,6 +320,7 @@ def _location(
     account: Account,
     location: Location,
     bills: Sequence[Bill],
+    now: datetime,
     today: date,
 ) -> LocationView:
     """A location with all its bills, paid ones included."""
@@ -306,7 +336,8 @@ def _location(
             for bill, line in zip(bills, breakdown.bills, strict=True)
         ),
         balance=location.balance,
-        balance_at=location.balance_at,
+        last_reported_at=location.balance_at,
+        stale=location.balance_at is None or _is_stale(location.balance_at, now),
         balance_counted=None if breakdown.balance is None else breakdown.balance.amount,
     )
 
@@ -319,9 +350,11 @@ def _open_only(view: LocationView) -> LocationView:
     return replace(view, bills=tuple(still_open))
 
 
-def _next_step(account: Account, checked: bool) -> NextStep:
+def _next_step(account: Account, records: Records) -> NextStep:
     if account.state is AccountState.NEW:
-        return NextStep.NONE if checked else NextStep.FIRST_CHECK
+        # Only a check that got an answer, or one under way, leaves nothing to do.
+        busy = account.id in records.running or account.id in records.last_category
+        return NextStep.NONE if busy else NextStep.FIRST_CHECK
     return {
         AccountState.ACTION_REQUIRED: NextStep.SIGN_IN,
         AccountState.INVALID_CREDENTIALS: NextStep.CHECK_CREDENTIALS,
@@ -329,11 +362,19 @@ def _next_step(account: Account, checked: bool) -> NextStep:
     }.get(account.state, NextStep.NONE)
 
 
-def _is_stale(last_success: datetime | None, now: datetime) -> bool:
-    if last_success is None:
+def _is_stale(moment: datetime | None, now: datetime) -> bool:
+    """Tell whether something last heard of at ``moment`` is old. ``None``: never was."""
+    if moment is None:
         return False
-    age = now - last_success
+    age = now - moment
     return age > _STALE_AFTER or age < -_CLOCK_SLACK
+
+
+def _owes(amounts: Amounts) -> bool:
+    """Tell whether anything is, or may be, still to pay."""
+    return bool(
+        amounts.outstanding or amounts.this_month or amounts.upcoming or amounts.unknown_bills
+    )
 
 
 def _account(
@@ -345,10 +386,12 @@ def _account(
     last_success = records.last_success.get(account.id)
     stale = _is_stale(last_success, now)
     amounts = _add_up(location.amounts for location in locations)
+    # A location that owes nothing may be a cancelled contract, which must not warn forever.
+    old = stale or any(location.stale and _owes(location.amounts) for location in locations)
     if last_success is None or amounts.incomplete:
         completeness = Completeness.INCOMPLETE
     else:
-        completeness = Completeness.STALE if stale else Completeness.COMPLETE
+        completeness = Completeness.STALE if old else Completeness.COMPLETE
     return AccountView(
         id=account.id,
         short_id=account.short_id,
@@ -358,7 +401,8 @@ def _account(
         completeness=completeness,
         stale=stale,
         last_success=last_success,
-        next_step=_next_step(account, account.id in records.checked),
+        last_outcome=records.last_outcome.get(account.id),
+        next_step=_next_step(account, records),
         last_error=records.last_category.get(account.id),
         amounts=amounts,
         locations=locations,
@@ -366,21 +410,19 @@ def _account(
 
 
 def _household(
-    records: Records, household: Household, now: datetime, today: date
+    records: Records, grouped: _Grouped, household: Household, now: datetime, today: date
 ) -> HouseholdOverview:
-    bills = _bills_by_location(records)
-    locations: dict[str, list[Location]] = defaultdict(list)
-    for location in records.locations:
-        locations[location.account_id].append(location)
     views = []
     for account in records.accounts:
         here = tuple(
-            _open_only(_location(household, account, location, bills[location.id], today))
-            for location in locations[account.id]
+            _open_only(
+                _location(household, account, location, grouped.bills[location.id], now, today)
+            )
+            for location in grouped.locations[account.id]
             if location.effective_household_id == household.id
         )
         # An account with no location yet counts where the account itself belongs.
-        if here or (not locations[account.id] and account.household_id == household.id):
+        if here or (not grouped.locations[account.id] and account.household_id == household.id):
             views.append(_account(records, account, here, now))
     amounts = _add_up(view.amounts for view in views)
     rows = [row for view in views for location in view.locations for row in location.bills]
@@ -392,6 +434,7 @@ def _household(
         completeness=_worst(view.completeness for view in views),
         stale_accounts=sum(view.stale for view in views),
         never_succeeded_accounts=sum(view.last_success is None for view in views),
+        accounts_not_ok=sum(view.state is not AccountState.OK for view in views),
         unknown_bills=amounts.unknown_bills,
         bills=tuple(sorted(rows, key=_by_urgency)),
         accounts=tuple(views),

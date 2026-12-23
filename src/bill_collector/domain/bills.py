@@ -164,21 +164,16 @@ def _owed(bills: Sequence[BillFacts], currency: str) -> int:
     return _sum(bill.remaining for bill in bills if bill.remaining is not None).get(currency, 0)
 
 
-def _disagrees(
-    balance: Money, open_bills: Sequence[BillFacts], paid: Sequence[BillFacts], unknown: bool
-) -> bool:
+def _disagrees(balance: Money, open_bills: Sequence[BillFacts], paid: Sequence[BillFacts]) -> bool:
     """Tell whether the bills and a balance that does not stand in for them conflict.
 
     A manual payment may or may not have reached the provider yet, so any balance from the
-    open debt up to the open debt plus the manually paid amounts is expected.
+    open debt up to the open debt plus the manually paid amounts is expected. An amount that
+    was never known explains nothing, so it counts as zero.
     """
     floor = max(balance.minor, 0)
     known = _owed(open_bills, balance.currency)
-    if floor < known:
-        return True
-    if unknown or any(bill.remaining is None for bill in paid):
-        return False
-    return floor > known + _owed(paid, balance.currency)
+    return floor < known or floor > known + _owed(paid, balance.currency)
 
 
 def _covers(balance: Money, bill: BillFacts) -> bool:
@@ -215,7 +210,7 @@ def location_breakdown(
     if stand_in is None:
         incomplete = bool(unknown)
         if balance is not None:
-            mismatch = _disagrees(balance, open_bills, paid, bool(unknown))
+            mismatch = _disagrees(balance, open_bills, paid)
     else:
         incomplete = not all(_covers(stand_in, bill) for bill in unknown)
     lines = tuple(None if manual else _counted(bill, stand_in, today) for bill, manual in bills)

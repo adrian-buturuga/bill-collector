@@ -247,6 +247,117 @@ def test_mismatch_is_flagged_but_complete(repo: Repo) -> None:
     assert household.completeness is Completeness.COMPLETE
 
 
+def vanished_and_current(repo: Repo, vanished: LocationFacts) -> None:
+    """One account, checked just now, that last reported one of its places 60 days ago."""
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.save_locations(account.id, [vanished], NOW - timedelta(days=60))
+    repo.save_locations(account.id, [place("current", fact("2", ron(5)))], NOW)
+    run(repo, account)
+    repo.set_state(account.id, AccountState.OK)
+
+
+@pytest.mark.parametrize(
+    "vanished",
+    [
+        place("gone", balance=ron(40000)),
+        place("gone", fact("1", ron(10))),
+        place("gone", fact("1", ron(10), date(2027, 3, 1))),
+        place("gone", fact("1", None)),
+    ],
+    ids=["balance", "bill", "upcoming-bill", "unknown-bill"],
+)
+def test_a_vanished_location_that_owes_makes_totals_old(
+    repo: Repo, vanished: LocationFacts
+) -> None:
+    vanished_and_current(repo, vanished)
+
+    overview = build_overview(repo, NOW)
+    (household,) = overview.households
+    (account,) = household.accounts
+    current, gone = account.locations
+
+    assert (current.stale, gone.stale) == (False, True)
+    assert current.last_reported_at == NOW
+    assert gone.last_reported_at == NOW - timedelta(days=60)
+    # An unknown amount is worse than an old one.
+    expected = Completeness.INCOMPLETE if household.unknown_bills else Completeness.STALE
+    assert account.completeness is household.completeness is overview.completeness is expected
+    assert not account.stale and overview.stale_accounts == 0
+
+
+@pytest.mark.parametrize(
+    "vanished",
+    [place("gone"), place("gone", fact("1", ron(0))), place("gone", balance=ron(-3))],
+    ids=["empty", "paid-bill", "credit"],
+)
+def test_a_vanished_location_that_owes_nothing_is_only_flagged(
+    repo: Repo, vanished: LocationFacts
+) -> None:
+    vanished_and_current(repo, vanished)
+
+    overview = build_overview(repo, NOW)
+    current, gone = only(repo).accounts[0].locations
+
+    assert (current.stale, gone.stale) == (False, True)
+    assert overview.completeness is only(repo).completeness is Completeness.COMPLETE
+
+
+@pytest.mark.parametrize(
+    ("ago", "stale"),
+    [
+        (timedelta(hours=48), False),
+        (timedelta(hours=48, seconds=1), True),
+        (-timedelta(days=1), False),
+        (-timedelta(days=1, seconds=1), True),
+    ],
+)
+def test_location_age_limits(repo: Repo, ago: timedelta, stale: bool) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+    repo.save_locations(account.id, [place("a", fact("1", ron(1)))], NOW - ago)
+    run(repo, account)
+
+    assert only(repo).accounts[0].locations[0].stale is stale
+    assert only(repo).completeness is (Completeness.STALE if stale else Completeness.COMPLETE)
+
+
+def test_a_bill_missing_from_the_latest_report_is_marked_and_still_counted(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    both = place("a", fact("gone", ron(10)), fact("kept", ron(5)))
+    repo.save_locations(account.id, [both], NOW - timedelta(hours=1))
+    repo.save_locations(account.id, [place("a", fact("kept", ron(5)))], NOW)
+    run(repo, account)
+
+    household = only(repo)
+    listed = {row.total: row.no_longer_listed for row in household.bills}
+    in_month = month_view(repo, 2026, 12, None, now=NOW)
+
+    assert listed == {ron(10): True, ron(5): False}
+    assert {row.total: row.no_longer_listed for row in in_month} == listed
+    assert household.amounts.due_now == {"RON": 15}
+    assert household.completeness is Completeness.COMPLETE
+
+
+def test_a_partial_check_is_visible_while_the_total_is_still_fresh(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    account = connected(repo, home.id, place("a"), place("b"))
+    repo.assign_location(repo.list_locations()[1].id, parents.id)
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+    repo.set_state(account.id, AccountState.FAILING)
+    connected(repo, home.id, place("c"), label="PPC")
+    add_account(repo, parents.id, "Digi")
+
+    overview = build_overview(repo, NOW)
+    first, second = overview.households
+
+    assert [a.last_outcome for a in first.accounts] == [RunOutcome.PARTIAL, RunOutcome.OK]
+    assert [a.last_outcome for a in second.accounts] == [None, RunOutcome.PARTIAL]
+    assert (first.accounts_not_ok, second.accounts_not_ok) == (1, 2)
+    assert overview.accounts_not_ok == 2
+    assert first.completeness is Completeness.COMPLETE
+
+
 def test_no_accounts_is_neither_complete_nor_incomplete(repo: Repo) -> None:
     empty = build_overview(repo, NOW)
     assert empty.households == ()
@@ -288,9 +399,19 @@ def test_next_step(repo: Repo, state: AccountState, step: NextStep) -> None:
     assert only(repo).accounts[0].next_step is step
 
 
-def test_new_account_with_a_run_has_no_step(repo: Repo) -> None:
+def test_first_check_is_the_step_until_a_check_gets_somewhere(repo: Repo) -> None:
     account = add_account(repo, repo.add_household("Home").id)
-    repo.start_run(account.id, NOW)
+    run(repo, account, timedelta(hours=1), RunOutcome.INTERRUPTED)
+
+    assert only(repo).accounts[0].next_step is NextStep.FIRST_CHECK
+    assert only(repo).accounts[0].last_outcome is RunOutcome.INTERRUPTED
+
+    run_id = repo.start_run(account.id, NOW)
+
+    assert only(repo).accounts[0].next_step is NextStep.NONE
+    assert only(repo).accounts[0].last_outcome is RunOutcome.INTERRUPTED
+
+    repo.finish_run(run_id, RunOutcome.PARTIAL, None, 0, NOW)
 
     assert only(repo).accounts[0].next_step is NextStep.NONE
 
@@ -351,6 +472,7 @@ def test_bill_row_says_everything_about_the_bill(repo: Repo) -> None:
             due_date=date(2026, 12, 28),
             manually_paid=False,
             last_seen=NOW,
+            no_longer_listed=False,
             counted=ron(10),
             group=DueGroup.THIS_MONTH,
         ),
@@ -401,7 +523,7 @@ def test_visible_lines_add_up_to_the_total_of_every_location(repo: Repo) -> None
     assert by_label["balance-too-low"].balance_counted is None
     assert by_label["mismatch"].balance_counted is None
     assert by_label["mismatch"].balance == ron(90)
-    assert by_label["mismatch"].balance_at == NOW
+    assert by_label["mismatch"].last_reported_at == NOW
     assert by_label["credit"].balance == ron(-20)
 
 
@@ -512,6 +634,14 @@ def test_result_is_frozen_and_ready_for_json(repo: Repo) -> None:
     field = "completeness"
     with pytest.raises(FrozenInstanceError):
         setattr(overview, field, None)
+
+
+def test_location_names_stay_out_of_reprs(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    connected(repo, home.id, place("Strada Exemplu", fact("1", ron(1))))
+
+    assert "Strada Exemplu" not in repr(build_overview(repo, NOW))
+    assert "Strada Exemplu" not in repr(month_view(repo, 2026, 12, None, now=NOW))
 
 
 def statements(engine: Engine) -> list[str]:

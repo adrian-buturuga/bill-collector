@@ -121,7 +121,11 @@ class Account:
 
 @dataclass(frozen=True, slots=True)
 class Location:
-    """A service location. ``household_id`` is ``None`` when inherited from the account."""
+    """A service location. ``household_id`` is ``None`` when inherited from the account.
+
+    ``balance_at`` is when the provider last reported the location, with a balance or not.
+    Bills of that report have the same ``last_seen``.
+    """
 
     id: str
     account_id: str
@@ -203,10 +207,12 @@ class Records:
     bills: list[Bill]
     # Per account: when its last OK run finished.
     last_success: dict[str, datetime]
-    # Per account: the category of its last run that finished without being interrupted.
+    # Per account: the outcome of its last finished run.
+    last_outcome: dict[str, RunOutcome]
+    # Per account that has one: the category of its last finished, uninterrupted run.
     last_category: dict[str, str | None]
-    # Accounts with any run at all.
-    checked: frozenset[str]
+    # Accounts being checked right now.
+    running: frozenset[str]
 
 
 def _new_id() -> str:
@@ -413,7 +419,11 @@ class Repo:
             def rows(query: Select[Any]) -> Sequence[RowMapping]:
                 return connection.execute(query).mappings().all()
 
-            finished = _last_runs(connection, RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED)
+            answered = (RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED)
+            finished = _last_runs(connection, *answered, RunOutcome.INTERRUPTED)
+            running = select(check_run.c.account_id).where(
+                check_run.c.outcome == RunOutcome.RUNNING
+            )
             return Records(
                 households=[Household(**row) for row in rows(_household_query())],
                 accounts=[_account(row) for row in rows(_account_query())],
@@ -423,10 +433,11 @@ class Repo:
                     row["account_id"]: row["finished_at"]
                     for row in _last_runs(connection, RunOutcome.OK)
                 },
-                last_category={row["account_id"]: row["category"] for row in finished},
-                checked=frozenset(
-                    connection.execute(select(check_run.c.account_id).distinct()).scalars()
-                ),
+                last_outcome={row["account_id"]: RunOutcome(row["outcome"]) for row in finished},
+                last_category={
+                    row["account_id"]: row["category"] for row in _last_runs(connection, *answered)
+                },
+                running=frozenset(connection.execute(running).scalars()),
             )
 
     # Households

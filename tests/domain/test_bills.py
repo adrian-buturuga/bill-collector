@@ -362,10 +362,19 @@ def test_balance_range_with_a_manual_payment(balance: int, mismatch: bool) -> No
     assert location_amounts(bills, Money(balance, "RON"), T).mismatch is mismatch
 
 
-@pytest.mark.parametrize("balance,mismatch", [(199, True), (200, False), (500000, False)])
-def test_unknown_manual_amount_skips_only_the_upper_check(balance: int, mismatch: bool) -> None:
+@pytest.mark.parametrize(
+    "balance,mismatch", [(199, True), (200, False), (201, True), (500000, True)]
+)
+def test_unknown_manual_amount_counts_as_zero(balance: int, mismatch: bool) -> None:
     bills = [(bill(None, None), True), (bill(200, T), False)]
     assert location_amounts(bills, Money(balance, "RON"), T).mismatch is mismatch
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_balance_beside_a_bill_of_unknown_amount_called_paid_is_flagged(manual: bool) -> None:
+    paid = bill(None, None, explicitly_paid=True)
+    a = location_amounts([(paid, manual)], Money(50000, "RON"), T)
+    assert a.due_now == {} and a.mismatch
 
 
 @given(st.lists(bills_with_flags(), max_size=8), balances)
