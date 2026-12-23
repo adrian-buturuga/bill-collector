@@ -196,3 +196,21 @@ def test_values_cannot_forge_lines_or_fields(output: io.StringIO) -> None:
     assert r"a\r\nERROR forged" in lines[0]
     assert "x" * 64 in lines[0] and "x" * 65 not in lines[0]
     assert r'account="a\" outcome=ok"' in lines[1]
+
+
+class Unprintable:
+    def __str__(self) -> str:
+        raise RuntimeError("s3cret")
+
+
+@pytest.mark.parametrize(
+    "message, args", [("value %s", (Unprintable(),)), (Unprintable(), ())], ids=["arg", "msg"]
+)
+def test_a_failing_str_does_not_reach_logging_error_report(
+    capsys: pytest.CaptureFixture[str], message: object, args: tuple[object, ...]
+) -> None:
+    output = io.StringIO()
+    configure_logging(logging.DEBUG, output)
+    logging.getLogger("bill_collector.test").warning(message, *args)
+    assert "WARNING" in output.getvalue()
+    assert "s3cret" not in output.getvalue() + capsys.readouterr().err

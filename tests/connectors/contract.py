@@ -8,6 +8,7 @@ that look the same everywhere: 429, 5xx and an unexpected page.
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 import httpx
@@ -86,18 +87,33 @@ def unexpected_page(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, html="<html><body>Maintenance</body></html>")
 
 
+def empty_object(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={})
+
+
 FAILURES = [
     pytest.param(rate_limited, ErrorCategory.RATE_LIMITED, id="429"),
     pytest.param(server_error, ErrorCategory.PROVIDER_UNAVAILABLE, id="5xx"),
     pytest.param(unexpected_page, ErrorCategory.FORMAT_CHANGED, id="unexpected page"),
+    pytest.param(empty_object, ErrorCategory.FORMAT_CHANGED, id="empty object"),
 ]
 
 
-class ConnectorContract:
-    """Subclass as ``Test...`` and override the first five methods."""
+def _broken_request(harness: Harness, number: int, failing: Handler) -> Handler:
+    """The harness's responses, except to its ``number``-th request."""
+    working = harness.handler
+    return lambda request: (failing if len(harness.requests) == number else working)(request)
 
-    rotates_tokens = True
-    """Set to ``False`` if fetch and refresh never replace a token."""
+
+class ConnectorContract:
+    """Subclass as ``Test...`` and override the methods that raise ``NotImplementedError``."""
+
+    supports_refresh = True
+    """Set to ``False`` if ``refresh`` always raises :class:`SessionExpired`."""
+    fetch_rotates_tokens = True
+    """Set to ``False`` if no response to a fetch replaces a token."""
+    refresh_rotates_tokens = True
+    """Set to ``False`` if a refresh extends the session without replacing a token."""
 
     def connector(self) -> Connector:
         raise NotImplementedError
@@ -140,10 +156,18 @@ class ConnectorContract:
     def _fetch(self, harness: Harness, session: Session) -> Snapshot:
         return harness.run(lambda ctx: harness.connector.fetch(ctx, session))
 
+    def _refresh(self, harness: Harness, session: Session) -> Session:
+        return harness.run(lambda ctx: harness.connector.refresh(ctx, session))
+
+    def _require_refresh(self) -> None:
+        if not self.supports_refresh:
+            pytest.skip("the connector cannot refresh")
+
     def test_login_then_fetch(self) -> None:
         harness, session = self._signed_in()
         snapshot = self._fetch(harness, session)
-        assert snapshot.complete and snapshot.locations
+        assert snapshot.complete
+        assert any(location.bills for location in snapshot.locations)
 
     def test_wrong_password(self) -> None:
         harness = self._harness()
@@ -156,6 +180,17 @@ class ConnectorContract:
         harness.handler = lambda request: self.respond_expired(harness.connector, request)
         with pytest.raises(SessionExpired):
             self._fetch(harness, session)
+        with pytest.raises(SessionExpired):
+            self._refresh(harness, session)
+
+    def test_refresh_then_fetch(self) -> None:
+        harness, session = self._signed_in()
+        if not self.supports_refresh:
+            with pytest.raises(SessionExpired):
+                self._refresh(harness, session)
+            return
+        snapshot = self._fetch(harness, self._refresh(harness, session))
+        assert any(location.bills for location in snapshot.locations)
 
     @pytest.mark.parametrize("handler, category", FAILURES)
     def test_failure_while_signing_in(self, handler: Handler, category: ErrorCategory) -> None:
@@ -166,25 +201,80 @@ class ConnectorContract:
         assert caught.value.category is category
 
     @pytest.mark.parametrize("handler, category", FAILURES)
-    def test_failure_while_fetching(self, handler: Handler, category: ErrorCategory) -> None:
+    def test_failure_while_refreshing(self, handler: Handler, category: ErrorCategory) -> None:
+        self._require_refresh()
         harness, session = self._signed_in()
         harness.handler = handler
         with pytest.raises(ConnectorError) as caught:
-            self._fetch(harness, session)
+            self._refresh(harness, session)
         assert caught.value.category is category
 
-    def test_rotated_tokens_are_saved_before_the_next_request(self) -> None:
+    def _break_each_fetch_request(
+        self,
+        failing: Callable[[Connector, httpx.Request], httpx.Response],
+        expected: Callable[[Exception], bool],
+    ) -> None:
+        """Fail one request of a fetch at a time.
+
+        The fetch must raise the matching error or report an incomplete snapshot. Retrying
+        is the application's job, so a connector does not ask again by itself.
+        """
         harness, session = self._signed_in()
-        first = len(harness.requests)
+        before = len(harness.requests)
         self._fetch(harness, session)
-        issued = 0
+        count = len(harness.requests) - before
+        assert count
+        for position in range(1, count + 1):
+            harness, session = self._signed_in()
+            harness.handler = _broken_request(
+                harness,
+                len(harness.requests) + position,
+                partial(failing, harness.connector),
+            )
+            try:
+                snapshot = self._fetch(harness, session)
+            except (ConnectorError, SessionExpired) as error:
+                assert expected(error), f"request {position} of the fetch"
+            else:
+                assert not snapshot.complete, f"request {position} of the fetch"
+
+    @pytest.mark.parametrize("handler, category", FAILURES)
+    def test_failure_at_any_fetch_request(self, handler: Handler, category: ErrorCategory) -> None:
+        self._break_each_fetch_request(
+            lambda connector, request: handler(request),
+            lambda error: isinstance(error, ConnectorError) and error.category is category,
+        )
+
+    def test_expiry_at_any_fetch_request(self) -> None:
+        self._break_each_fetch_request(
+            self.respond_expired, lambda error: isinstance(error, SessionExpired)
+        )
+
+    def _assert_saved_in_time(self, harness: Harness, first: int, rotates: bool) -> list[str]:
+        """Every token handed out from request ``first`` on was saved before the next one."""
+        tokens = []
         for index in range(first, len(harness.responses)):
             token = self.issued_token(harness.responses[index])
             if token is None:
                 continue
-            issued += 1
+            tokens.append(token)
             # Saved after this request was made and before the one after it.
             assert any(
                 made == index + 1 and _contains(saved, token) for made, saved in harness.saved
             )
-        assert bool(issued) is self.rotates_tokens
+        assert bool(tokens) is rotates
+        return tokens
+
+    def test_fetched_tokens_are_saved_before_the_next_request(self) -> None:
+        harness, session = self._signed_in()
+        first = len(harness.requests)
+        self._fetch(harness, session)
+        self._assert_saved_in_time(harness, first, self.fetch_rotates_tokens)
+
+    def test_refreshed_tokens_are_saved_before_the_next_request(self) -> None:
+        self._require_refresh()
+        harness, session = self._signed_in()
+        first = len(harness.requests)
+        renewed = self._refresh(harness, session)
+        tokens = self._assert_saved_in_time(harness, first, self.refresh_rotates_tokens)
+        assert not tokens or _contains(renewed, tokens[-1])

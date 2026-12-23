@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+import ssl
 import traceback
 import zlib
 from collections.abc import AsyncIterator, Callable
@@ -11,6 +12,7 @@ import pytest
 from bill_collector.connectors.base import ConnectorError, ErrorCategory, SessionExpired
 from bill_collector.connectors.http import (
     BODY_LIMIT,
+    _Guard,
     client_for,
     parse_json,
     restricted_client,
@@ -291,3 +293,73 @@ def test_only_invalid_hosts_may_bring_their_own_transport() -> None:
 
     assert asyncio.run(run()) == 200
     asyncio.run(client_for(RealHostConnector()).aclose())
+
+
+def test_tls_is_verified() -> None:
+    guard = restricted_client(HOSTS)._transport
+    assert isinstance(guard, _Guard)
+    transport = guard._inner
+    assert isinstance(transport, httpx.AsyncHTTPTransport)
+    context = transport._pool._ssl_context
+    assert context is not None
+    assert context.verify_mode is ssl.CERT_REQUIRED
+    assert context.check_hostname
+
+
+def test_only_gzip_is_advertised() -> None:
+    recorder = Recorder()
+    get(recorder)
+    assert recorder.seen[0].headers["accept-encoding"] == "gzip"
+
+
+def test_header_that_cannot_be_encoded() -> None:
+    async def run() -> None:
+        async with restricted_client(HOSTS, transport=httpx.MockTransport(Recorder())) as client:
+            await send(client, "GET", URL, headers={"x-token": "s3cret\u0219"})
+
+    with pytest.raises(ConnectorError) as caught:
+        asyncio.run(run())
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED
+    assert "s3cret" not in "".join(map(str, caught.value.args))
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("status", [302, 307])
+def test_redirects_can_be_turned_off(status: int) -> None:
+    recorder = Recorder(lambda r: httpx.Response(status, headers={"location": "/next?code=1"}))
+
+    async def run() -> httpx.Response:
+        async with restricted_client(HOSTS, transport=httpx.MockTransport(recorder)) as client:
+            return await send(client, "GET", URL, follow_redirects=False)
+
+    assert asyncio.run(run()).headers["location"] == "/next?code=1"
+    assert len(recorder.seen) == 1
+
+
+@pytest.mark.parametrize("status, method, body", [(302, "GET", b""), (307, "POST", b"pw=s3cret")])
+def test_what_a_redirect_carries_to_another_allowed_host(
+    status: int, method: str, body: bytes
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "a.test":
+            headers = {"location": "https://b.test/", "set-cookie": "sid=s3cret; Secure"}
+            return httpx.Response(status, headers=headers)
+        return httpx.Response(200)
+
+    recorder = Recorder(handler)
+
+    async def run() -> None:
+        transport = httpx.MockTransport(recorder)
+        hosts = frozenset({"a.test", "b.test"})
+        async with restricted_client(hosts, transport=transport) as client:
+            headers = {"authorization": "Bearer s3cret", "x-token": "s3cret"}
+            await send(client, "POST", "https://a.test/", headers=headers, data={"pw": "s3cret"})
+
+    asyncio.run(run())
+    other = recorder.seen[1]
+    # Dropped by httpx: the Authorization header and the first host's cookie.
+    assert "authorization" not in other.headers
+    assert "cookie" not in other.headers
+    # Passed on: other headers, and with a 307 the body.
+    assert other.headers["x-token"] == "s3cret"
+    assert (other.method, other.content) == (method, body)

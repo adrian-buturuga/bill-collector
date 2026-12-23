@@ -67,7 +67,7 @@ class _Guard(httpx.AsyncBaseTransport):
         # Neither may name a server other than the one that was just checked.
         request.headers["host"] = url.netloc.decode("ascii")
         request.extensions.pop("sni_hostname", None)
-        request.headers["accept-encoding"] = "gzip, deflate"
+        request.headers["accept-encoding"] = "gzip"
         response = await self._inner.handle_async_request(request)
         try:
             body = await _read_limited(response)
@@ -147,19 +147,36 @@ async def send(
     headers: dict[str, str] | None = None,
     data: dict[str, str] | None = None,
     json: Any = None,
+    follow_redirects: bool = True,
 ) -> httpx.Response:
     """Make a request, turning failures into :class:`ConnectorError`.
 
     The response is a success, a 401 or a 403; the connector decides what the last two mean.
+    With ``follow_redirects=False`` it may also be a redirect, for reading ``Location``.
+
+    Every host in a manifest must be trusted with the credentials. A redirect from one to
+    another drops ``Authorization``, and cookies stay with their domain, but other headers
+    are passed on, and after a 307 or 308 so is the body.
     """
     try:
         response = await client.request(
-            method, url, params=params, headers=headers, data=data, json=json
+            method,
+            url,
+            params=params,
+            headers=headers,
+            data=data,
+            json=json,
+            follow_redirects=follow_redirects,
         )
+    except UnicodeError:
+        # The error quotes the value that could not be encoded, which may be a token.
+        raise _unreadable("bad_request") from None
     except httpx.TransportError:
         raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error") from None
     except (httpx.HTTPError, httpx.InvalidURL):
         raise _unreadable("bad_response") from None
+    if not follow_redirects and response.has_redirect_location:
+        return response
     category = _status_category(response.status_code)
     if category is not None:
         raise ConnectorError(category, "http_status")

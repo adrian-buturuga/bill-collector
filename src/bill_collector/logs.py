@@ -95,10 +95,11 @@ def _own_message(record: logging.LogRecord) -> str:
     elif args:
         args = tuple(map(_without_exception, args))
     try:
-        return str(message) % args if args else str(message)
-    except (TypeError, ValueError, KeyError):
-        # logging's own error report would print the arguments.
-        return str(message)
+        text = str(message)
+        return text % args if args else text
+    except Exception:
+        # Anything may fail here, and logging's own error report would print the arguments.
+        return message if isinstance(message, str) else type(message).__name__
 
 
 def _foreign_message(record: logging.LogRecord) -> str:
