@@ -1,0 +1,154 @@
+# Install on Windows or Linux
+
+This page runs Bill Collector directly on a computer. For Docker, see [Docker](docker.md).
+
+There is no installer and no release yet. You run the program from its source folder. You need
+an internet connection for the first steps. Python is downloaded for you if it is missing.
+
+## 1. Get the files
+
+On the project's page on GitHub choose **Code**, then **Download ZIP**. Unzip it. Then open a
+terminal **in that folder**. It is the folder that holds `pyproject.toml`.
+
+- Windows: open the folder in Explorer, right-click, choose **Open in Terminal**.
+- Linux: `cd` into the folder.
+
+## 2. Install uv
+
+uv is the tool that installs the program.
+
+Windows:
+
+```powershell
+winget install --id=astral-sh.uv -e
+```
+
+Linux:
+
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+If `curl` is not found, install it with your system's package manager first.
+
+Close the terminal and open it again in the folder. Then check:
+
+```sh
+uv --version
+```
+
+You see `uv` and a version number. If you installed uv with `pip` and `uv` is not found, write
+`python -m uv` wherever this page says `uv`.
+
+## 3. Install Bill Collector
+
+Windows and Linux:
+
+```sh
+uv sync --locked --no-dev
+```
+
+You see a list of installed packages. The exact versions are fixed, and each download is checked.
+
+### The encryption key
+
+Bill Collector encrypts your saved provider passwords with a key.
+
+**Windows:** do nothing. The key is kept in the Windows Credential Manager.
+
+**Linux without a desktop** (a server or a Raspberry Pi): keep the key in a file.
+
+```sh
+mkdir -p -m 700 ~/.config/bill-collector
+uv run --locked --no-dev bill-collector create-key --out ~/.config/bill-collector/key
+echo 'export BILL_COLLECTOR_KEY_FILE="$HOME/.config/bill-collector/key"' >> ~/.profile
+. ~/.profile
+```
+
+You see `The new key is in ...`. **Copy that file to a safe place**, apart from your backups.
+Without the key, the saved passwords cannot be read.
+
+**Linux with a desktop:** you may use the key file as above, or skip it. Then the key goes into
+the desktop's keyring. If there is none, the program says so and you use the key file.
+
+## 4. Turn on the invented provider
+
+Real providers are not ready. To try the program, turn on the invented one.
+
+Windows:
+
+```powershell
+$env:BILL_COLLECTOR_ENABLE_SIMULATED = "true"
+```
+
+Linux:
+
+```sh
+export BILL_COLLECTOR_ENABLE_SIMULATED=true
+```
+
+This lasts until you close the terminal.
+
+## 5. Start it
+
+Windows and Linux:
+
+```sh
+uv run --locked --no-dev bill-collector serve
+```
+
+After a few seconds you see:
+
+```text
+Bill Collector is running. Its data is in ...
+Open http://localhost:8080/setup and enter this setup token:
+
+    (32 letters and digits)
+```
+
+Leave this window open. The program runs only while it is open.
+
+## 6. Set it up in the browser
+
+1. Open <http://localhost:8080/setup> **on the same computer**.
+2. Type the setup token, then a new password of at least 12 characters, twice.
+3. Choose **Create administrator**. You see the sign-in page.
+4. Type your new password and choose **Sign in**. You see the overview.
+5. Choose **Add a household**. Type a name, for example `Home`, and choose **Add a household**.
+6. Under **Add an account**, choose **Simulated provider**, your household and a name. Choose
+   **Add and sign in**.
+7. Type any user name and password. Leave **Scenario** empty. Choose **Sign in**.
+
+You see that the sign-in worked and a check was started. The **Overview** then shows invented
+bills.
+
+## 7. Stop it
+
+Press **Ctrl+C** in the terminal. You see `Stopping.` and then `Stopped.`
+
+Start it again with step 5. Your data is still there.
+
+## Where your data is
+
+| System | Data folder |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\bill-collector` |
+| Linux | `~/.local/share/bill-collector` |
+
+`BILL_COLLECTOR_DATA_DIR` chooses another folder. See [Backup and keys](backup.md) before you
+rely on it.
+
+## Settings
+
+Set these as environment variables before you start the program.
+
+| Name | Meaning | Default |
+| --- | --- | --- |
+| `BILL_COLLECTOR_PORT` | Port of the web page | `8080` |
+| `BILL_COLLECTOR_HOST` | Address it listens on | `127.0.0.1` (this computer only) |
+| `BILL_COLLECTOR_DATA_DIR` | Data folder | see above |
+| `BILL_COLLECTOR_KEY_FILE` | Path of the key file | none: system keychain |
+| `BILL_COLLECTOR_WINDOW_START`, `_END` | Time of the daily check | `06:00`, `09:00` |
+| `BILL_COLLECTOR_ENABLE_SIMULATED` | Offer the invented providers | `false` |
+
+Do not change `BILL_COLLECTOR_HOST` before you have read [Security](security.md#other-devices).

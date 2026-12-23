@@ -47,10 +47,11 @@
 #
 # LATER ("docker compose down" stops it and keeps the data):
 #
-#   Backup, also while it runs. The key is not in it.
+#   Backup, also while it runs. The key is not in it. The second line replaces a file of the same
+#   name on this computer without asking, so use a new name each time. Restoring: docs/backup.md.
 #
 #        docker compose exec bill-collector bill-collector backup --out /data/backup.db
-#        docker compose cp bill-collector:/data/backup.db .
+#        docker compose cp bill-collector:/data/backup.db ./backup-2026-01-31.db
 #        docker compose exec bill-collector python -c "import os; os.remove('/data/backup.db')"
 #
 #   Forgotten password:

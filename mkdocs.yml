@@ -5,4 +5,19 @@ exclude_docs: |
   superpowers/
 nav:
   - Home: index.md
-  - Provider discovery: discovery/README.md
+  - Install: install.md
+  - Docker: docker.md
+  - Backup and keys: backup.md
+  - Security: security.md
+  - Providers: connectors.md
+  - Provider discovery:
+      - Overview: discovery/README.md
+      - PPC: discovery/ppc.md
+      - Engie: discovery/engie.md
+markdown_extensions:
+  - admonition
+# A link to a heading that does not exist fails the build, like a link to a missing page.
+validation:
+  anchors: warn
+  unrecognized_links: warn
+  absolute_links: warn
