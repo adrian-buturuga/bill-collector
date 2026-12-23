@@ -109,7 +109,7 @@ The core derives status; connectors only report facts. "Today" is evaluated in E
 
 A month view also lists every bill by due month, paid or not, so past months stay comparable.
 
-**Bills or balance.** Each location uses one source for totals, never both. If every bill's status is known, the bills count. If any is `unknown` and the provider gives a balance, the balance counts instead, as Outstanding. If known bills and balance disagree, the bills count and a warning shows both.
+**Bills or balance.** Each location uses one source for totals, never both. If every bill's status is known, the bills count. If any is `unknown` and the provider gives a balance, the balance counts instead, as Outstanding. The balance may never replace a larger known debt: if it is lower than the known unpaid bills, the bills still count and the total is flagged as disagreeing and incomplete. If known bills and balance disagree, the bills count and a warning shows both.
 
 **Failed and stale checks.** The last good data stays visible with its age **and stays in the totals**. After 48 hours without success it is marked stale. Every total carries a completeness state: `complete`, `stale` (includes old data) or `incomplete` (an account has never succeeded, or an amount is unknown). One broken account therefore flags a household total but does not blank it.
 
