@@ -55,7 +55,7 @@ def test_every_image_is_pinned_by_digest(path: Path) -> None:
 def test_every_scanner_image_is_pinned_by_digest() -> None:
     lines = (ROOT / "tools" / "scanners" / "Dockerfile").read_text("utf-8").splitlines()
     images = [line for line in lines if line.startswith("FROM ")]
-    assert len(images) == 6
+    assert len(images) == 8
     assert all(re.search(r"@sha256:[0-9a-f]{64} AS \w+$", image) for image in images)
 
 

@@ -24,6 +24,7 @@ uv run nox
 | `semgrep` | Semgrep; high severity fails, the rest is listed | Docker, network |
 | `hadolint`, `actionlint` | the Dockerfile and the workflows | Docker |
 | `scan` | image: package list (SBOM), Grype, start test | Docker, network |
+| `dast` | attacks on a running throwaway instance, signed in: OWASP ZAP and Schemathesis | Docker, minutes |
 | `image` | the image and `compose.yaml` in containers | Docker |
 
 The first five run with `uv run nox`. Run the others by name, for example

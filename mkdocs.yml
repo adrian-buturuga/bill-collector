@@ -8,7 +8,10 @@ nav:
   - Install: install.md
   - Docker: docker.md
   - Backup and keys: backup.md
-  - Security: security.md
+  - Security:
+      - Overview: security.md
+      - Threat model: threat-model.md
+      - Review of M1: security/2026-m1-review.md
   - Providers: connectors.md
   - Provider discovery:
       - Overview: discovery/README.md

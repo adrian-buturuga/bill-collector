@@ -5,6 +5,7 @@ so they can also be run one by one or in parallel.
 
 CI runs these same sessions. Those not in the default gate need Docker or take long:
 ``python -m uv run nox -s secrets semgrep hadolint actionlint scan image wheel``.
+``dast`` attacks a throwaway instance; it is part of the security review of each milestone.
 """
 
 import sys
@@ -114,3 +115,9 @@ def scan(session: nox.Session) -> None:
 def wheel(session: nox.Session) -> None:
     """Build the wheel, install it into an empty environment and start it."""
     session.run(sys.executable, "tools/smoke.py")
+
+
+@nox.session
+def dast(session: nox.Session) -> None:
+    """Attack a throwaway instance with ZAP and Schemathesis, signed in (Docker)."""
+    session.run(sys.executable, "tools/dast/run.py", env={"PYTHONPATH": "tools"})

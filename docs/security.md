@@ -59,6 +59,11 @@ Nobody has tried these yet: macOS and its Keychain, a Linux keyring, rootless Do
 SELinux. The image for arm64 was only started in an emulator, not on a real arm64 computer. The
 Windows Credential Manager was tried by hand; the automated tests use a stand-in for it.
 
+## Reviews
+
+Each milestone ends with a security review. See the [threat model](threat-model.md) and the
+[review of M1](security/2026-m1-review.md).
+
 ## Report a problem
 
 See `SECURITY.md` in the project. Do not put a security problem in a public issue.

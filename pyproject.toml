@@ -62,7 +62,7 @@ include = ["/src", "/tests", "/tools", "/alembic.ini"]
 [tool.ruff]
 target-version = "py313"
 line-length = 100
-src = ["src", "tests", "tools", "tools/discovery"]
+src = ["src", "tests", "tools", "tools/dast", "tools/discovery"]
 # Markdown code blocks are illustrations, not code to lint or reformat.
 extend-exclude = ["*.md"]
 
@@ -79,6 +79,7 @@ max-complexity = 10
 # These start git, gh, docker and uv with commands written in the script; nothing from outside
 # becomes a command.
 "tools/{audit,release_check,scan,smoke}.py" = ["S603"]
+"tools/dast/run.py" = ["S603"]
 "src/bill_collector/storage/migrations/**" = ["D1"]
 
 [tool.mypy]
@@ -90,7 +91,7 @@ plugins = ["pydantic.mypy"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # The discovery scripts are run as files, not installed.
-pythonpath = ["tools", "tools/discovery"]
+pythonpath = ["tools", "tools/dast", "tools/discovery"]
 # The image tests build and start containers, which takes minutes: python -m uv run nox -s image
 addopts = ["--strict-markers", "--strict-config", "-m", "not image"]
 markers = ["image: builds the Docker image and starts containers"]

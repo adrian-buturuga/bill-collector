@@ -34,7 +34,8 @@ class Failed(Exception):
     """A check did not pass; the text says why."""
 
 
-def _tool(name: str) -> str:
+def tool_image(name: str) -> str:
+    """The image of a tool, with its digest."""
     text = (ROOT / "tools" / "scanners" / "Dockerfile").read_text("utf-8")
     found = re.search(rf"^FROM (\S+@sha256:[0-9a-f]{{64}}) AS {name}$", text, re.MULTILINE)
     if found is None:
@@ -82,7 +83,7 @@ def _container(
     for variable in env:
         args += ["--env", variable]
     done = subprocess.run(
-        [shutil.which("docker") or "docker", *args, _tool(tool), *command],
+        [shutil.which("docker") or "docker", *args, tool_image(tool), *command],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
