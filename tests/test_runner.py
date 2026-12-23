@@ -123,9 +123,13 @@ class World:
         self.scripted = Scripted()
         self.household = self.repo.add_household("Home").id
 
-    def runner(self, limit: timedelta = timedelta(minutes=5)) -> Runner:
+    def runner(
+        self,
+        limit: timedelta = timedelta(minutes=5),
+        grace: timedelta = timedelta(seconds=10),
+    ) -> Runner:
         registry = Connectors(self.simulated, self.sms, self.scripted)
-        return Runner(self.repo, self.vault, registry, clock, limit=limit)
+        return Runner(self.repo, self.vault, registry, clock, limit=limit, grace=grace)
 
     def account(
         self,
@@ -629,3 +633,289 @@ def test_keep_alive_without_a_session_does_nothing(world: World) -> None:
     account_id = world.account()
     world.keep_alive(account_id)
     assert world.scripted.calls == []
+
+
+# A password is never sent again after an attempt whose result is unclear or unrecorded
+
+
+class Killed(BaseException):
+    """Stands for the process stopping: nothing gets to handle it."""
+
+
+def broken(*args: object, **kwargs: object) -> None:
+    raise OSError("disk full")
+
+
+async def hang_login(ctx: Context, session: Session) -> Session:
+    await asyncio.Event().wait()
+    raise AssertionError("unreachable")
+
+
+def test_a_password_is_not_resent_when_the_result_could_not_be_written(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = world.account("simulated", scenario="wrong_password")
+    with monkeypatch.context() as patch:
+        patch.setattr(world.repo, "finish_run", broken)
+        with pytest.raises(OSError):
+            world.check(account_id)
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+    assert world.simulated.provider.logins == 1
+
+
+def test_no_login_if_the_attempt_cannot_be_written_first(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = world.account("simulated")
+    monkeypatch.setattr(world.repo, "set_state", broken)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.simulated.provider.logins == 0
+
+
+def test_a_kill_during_login_leaves_the_account_paused(world: World) -> None:
+    account_id = world.account()
+
+    async def kill(ctx: Context, session: Session) -> Session:
+        raise Killed
+
+    world.scripted.logins = [kill]
+    with pytest.raises(Killed):
+        world.check(account_id)
+    assert world.runner().recover() == 1
+    assert world.state(account_id) is AccountState.ACTION_REQUIRED
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+
+
+def test_cancelling_during_login_restores_the_state(world: World) -> None:
+    account_id = world.account()
+    world.repo.set_state(account_id, AccountState.FAILING)
+    during: list[AccountState] = []
+
+    async def run() -> None:
+        started = asyncio.Event()
+
+        async def hang(ctx: Context, session: Session) -> Session:
+            during.append(world.state(account_id))
+            started.set()
+            return await hang_login(ctx, session)
+
+        world.scripted.logins = [hang]
+        task = asyncio.create_task(world.runner().check(account_id))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert during == [AccountState.ACTION_REQUIRED]
+    assert world.state(account_id) is AccountState.FAILING
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectorError(ErrorCategory.FORMAT_CHANGED, "missing_fields"),
+        RuntimeError("secret words"),
+        SessionExpired(),
+    ],
+)
+def test_an_unclear_login_waits_for_the_owner(world: World, error: Exception) -> None:
+    account_id = world.account()
+
+    async def fail(ctx: Context, session: Session) -> Session:
+        raise error
+
+    world.scripted.logins = [fail]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.FORMAT_CHANGED, AccountState.ACTION_REQUIRED)
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+    assert world.scripted.calls == ["login"]
+
+
+def test_a_vault_error_inside_login_also_waits_for_the_owner(world: World) -> None:
+    account_id = world.account()
+
+    async def save_nonsense(ctx: Context, session: Session) -> Session:
+        ctx.save_session({"token": object()})
+        raise AssertionError("unreachable")
+
+    world.scripted.logins = [save_nonsense]
+    world.check(account_id)
+    assert_failed(world, account_id, None, AccountState.ACTION_REQUIRED)
+
+
+@pytest.mark.parametrize(
+    "category",
+    [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED, ErrorCategory.PROVIDER_UNAVAILABLE],
+)
+def test_a_login_the_provider_did_not_take_can_be_tried_again(
+    world: World, category: ErrorCategory
+) -> None:
+    account_id = world.account()
+
+    async def fail(ctx: Context, session: Session) -> Session:
+        raise ConnectorError(category, "http_status")
+
+    world.scripted.logins = [fail]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, category, AccountState.FAILING)
+
+
+def test_a_login_that_takes_too_long_can_be_tried_again(world: World) -> None:
+    account_id = world.account()
+    world.scripted.logins = [hang_login]
+    asyncio.run(world.runner(limit=timedelta(milliseconds=50)).check(account_id))
+    assert_failed(world, account_id, ErrorCategory.PROVIDER_UNAVAILABLE, AccountState.FAILING)
+
+
+# Closing the run
+
+
+def test_the_state_is_applied_even_if_the_run_is_already_closed(world: World) -> None:
+    account_id = world.account(session=STORED)
+
+    async def close_first(ctx: Context, session: Session) -> Snapshot:
+        world.repo.interrupt_open_runs(NOW)
+        return HOME
+
+    world.scripted.fetches = [close_first]
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.state(account_id) is AccountState.OK
+
+
+def test_a_failing_write_does_not_replace_a_cancellation(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    account_id = world.account(session=STORED)
+
+    async def cancel(ctx: Context, session: Session) -> Snapshot:
+        raise asyncio.CancelledError
+
+    world.scripted.fetches = [cancel]
+    monkeypatch.setattr(world.repo, "finish_run", broken)
+    with pytest.raises(asyncio.CancelledError):
+        world.check(account_id)
+    (record,) = [item for item in caplog.records if item.levelno == logging.ERROR]
+    assert record.getMessage() == "could not record an interrupted check"
+
+
+def test_cancelling_while_waiting_for_the_lock_leaves_no_trace(world: World) -> None:
+    account_id = world.account(session=STORED)
+
+    async def run() -> None:
+        runner = world.runner()
+        async with runner.lock(account_id):
+            task = asyncio.create_task(runner.check(account_id))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert world.repo.list_runs(account_id, 10) == []
+        assert await runner.check(account_id) is RunOutcome.OK
+
+    asyncio.run(run())
+
+
+# A refresh that has started is given time to finish
+
+
+@pytest.mark.parametrize("operation", ["check", "keep_alive"])
+@pytest.mark.parametrize("cancellations", [1, 2])
+def test_a_refresh_finishing_after_cancellation_is_saved(
+    world: World, operation: str, cancellations: int
+) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [raises(SessionExpired())]
+
+    async def run() -> None:
+        started, answer = asyncio.Event(), asyncio.Event()
+
+        async def slow(ctx: Context, session: Session) -> Session:
+            started.set()
+            await answer.wait()
+            assert not ctx.http.is_closed
+            return {"token": "rotated"}
+
+        world.scripted.refreshes = [slow]
+        runner = world.runner()
+        task = asyncio.create_task(getattr(runner, operation)(account_id))
+        await started.wait()
+        for _ in range(cancellations):
+            task.cancel()
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            assert runner.lock(account_id).locked()
+        answer.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not runner.lock(account_id).locked()
+
+    asyncio.run(run())
+    assert world.session(account_id) == {"token": "rotated"}
+
+
+def test_a_refresh_is_not_waited_for_beyond_the_grace_period(world: World) -> None:
+    account_id = world.account(session=STORED)
+    stopped: list[bool] = []
+
+    async def run() -> None:
+        started = asyncio.Event()
+
+        async def hang(ctx: Context, session: Session) -> Session:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.append(True)
+            raise AssertionError("unreachable")
+
+        world.scripted.refreshes = [hang]
+        runner = world.runner(grace=timedelta(milliseconds=50))
+        task = asyncio.create_task(runner.keep_alive(account_id))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 5)
+        assert stopped == [True]
+
+    asyncio.run(run())
+    assert world.session(account_id) == STORED
+
+
+# Keep-alive, continued
+
+
+def test_keep_alive_has_a_time_limit(world: World, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    account_id = world.account(session=STORED)
+
+    async def hang(ctx: Context, session: Session) -> Session:
+        return await hang_login(ctx, session)
+
+    world.scripted.refreshes = [hang]
+    runner = world.runner(limit=timedelta(milliseconds=50), grace=timedelta(milliseconds=50))
+    asyncio.run(runner.keep_alive(account_id))
+    assert "category=provider_unavailable" in caplog.text
+    assert not [item for item in caplog.records if item.exc_info]
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_keep_alive_of_an_account_deleted_meanwhile(
+    world: World, expired: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    world.scripted = Scripted(interactive=True)
+    account_id = world.account(session=STORED)
+
+    async def delete(ctx: Context, session: Session) -> Session:
+        world.repo.delete_account(account_id)
+        if expired:
+            raise SessionExpired
+        return {"token": "too-late"}
+
+    world.scripted.refreshes = [delete]
+    world.keep_alive(account_id)
+    assert "keep_alive" not in caplog.text
