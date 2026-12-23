@@ -12,8 +12,10 @@ license-files = ["LICENSE"]
 authors = [{ name = "Bill Collector contributors" }]
 requires-python = ">=3.13"
 dependencies = [
+    "alembic>=1.14",
     "platformdirs>=4",
     "pydantic-settings>=2",
+    "sqlalchemy>=2.0.30",
     "tzdata>=2024.1",
 ]
 
@@ -34,7 +36,7 @@ dev = [
 packages = ["src/bill_collector"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests"]
+include = ["/src", "/tests", "/alembic.ini"]
 
 [tool.ruff]
 target-version = "py313"

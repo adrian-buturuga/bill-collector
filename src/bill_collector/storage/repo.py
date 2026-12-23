@@ -1,0 +1,608 @@
+"""All database access.
+
+Calls are synchronous and short. Writes take SQLite's write lock up front, so what a
+method reads inside its transaction cannot change before it writes.
+"""
+
+import re
+import secrets
+import sqlite3
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from enum import StrEnum, auto
+from pathlib import Path
+from typing import Any, Literal
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import (
+    URL,
+    ColumnElement,
+    Connection,
+    Engine,
+    RowMapping,
+    Table,
+    and_,
+    case,
+    create_engine,
+    delete,
+    event,
+    func,
+    literal_column,
+    select,
+    update,
+)
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.sql.dml import Delete, Update
+
+from bill_collector.domain.bills import BillFacts, LocationFacts
+from bill_collector.domain.money import Money
+from bill_collector.storage.tables import (
+    account,
+    bill,
+    check_run,
+    household,
+    location,
+    require_aware,
+    secret,
+)
+from bill_collector.storage.tables import meta as meta_table
+
+_DATABASE = "bill-collector.db"
+_IMMEDIATE = "sqlite_immediate"
+
+SecretKind = Literal["credentials", "session"]
+
+
+class AccountState(StrEnum):
+    """Whether an account can be checked."""
+
+    NEW = auto()
+    OK = auto()
+    FAILING = auto()
+    ACTION_REQUIRED = auto()
+    INVALID_CREDENTIALS = auto()
+
+
+class RunOutcome(StrEnum):
+    """How one check of one account ended."""
+
+    RUNNING = auto()
+    OK = auto()
+    PARTIAL = auto()
+    FAILED = auto()
+    INTERRUPTED = auto()
+
+
+class NotFoundError(LookupError):
+    """The row to read or change does not exist."""
+
+
+class HouseholdInUseError(ValueError):
+    """A household cannot be deleted while something belongs to it."""
+
+
+@dataclass(frozen=True, slots=True)
+class Household:
+    """A group of accounts and locations whose bills are totalled together."""
+
+    id: str
+    name: str
+    slug: str
+
+
+@dataclass(frozen=True, slots=True)
+class Account:
+    """One login at one provider."""
+
+    id: str
+    short_id: str
+    household_id: str
+    connector: str
+    label: str
+    settings: dict[str, str] = field(repr=False)
+    state: AccountState
+
+
+@dataclass(frozen=True, slots=True)
+class Location:
+    """A service location. ``household_id`` is ``None`` when inherited from the account."""
+
+    id: str
+    account_id: str
+    provider_location_id: str
+    household_id: str | None
+    effective_household_id: str
+    label: str = field(repr=False)
+    balance: Money | None
+    balance_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class Bill:
+    """A stored bill: what the provider last said about it, and what we know ourselves."""
+
+    id: str
+    location_id: str
+    provider_bill_id: str
+    number: str | None = field(repr=False)
+    issue_date: date | None
+    due_date: date | None
+    total: Money | None
+    remaining: Money | None
+    explicitly_paid: bool
+    provider_status: str | None
+    first_seen: datetime
+    last_seen: datetime
+    manual_paid_at: datetime | None
+
+    @property
+    def facts(self) -> BillFacts:
+        """The provider's part, as it was saved."""
+        return BillFacts(
+            provider_bill_id=self.provider_bill_id,
+            number=self.number,
+            issue_date=self.issue_date,
+            due_date=self.due_date,
+            total=self.total,
+            remaining=self.remaining,
+            explicitly_paid=self.explicitly_paid,
+            provider_status=self.provider_status,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRun:
+    """One check of one account."""
+
+    id: str
+    account_id: str
+    started_at: datetime
+    finished_at: datetime | None
+    outcome: RunOutcome
+    category: str | None
+    bills: int
+
+
+@dataclass(frozen=True, slots=True)
+class SecretRecord:
+    """An encrypted secret as stored; this layer never sees what is inside."""
+
+    account_id: str
+    kind: SecretKind
+    sealed: bytes = field(repr=False)
+    updated_at: datetime
+
+
+def _new_id() -> str:
+    return secrets.token_urlsafe(16)
+
+
+def _slug(name: str) -> str:
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return re.sub("[^a-z0-9]+", "-", plain.lower()).strip("-") or "household"
+
+
+def _require_unique(ids: Iterable[str], what: str) -> None:
+    # Merging the two would silently drop one of them, and with it possibly a debt.
+    seen = list(ids)
+    if len(seen) != len(set(seen)):
+        raise ValueError(f"the same {what} was given twice")
+
+
+def _money_columns(prefix: str, amount: Money | None) -> dict[str, Any]:
+    return {
+        f"{prefix}_minor": None if amount is None else amount.minor,
+        f"{prefix}_currency": None if amount is None else amount.currency,
+    }
+
+
+def _money(row: dict[str, Any], prefix: str) -> Money | None:
+    """Take the two columns of an amount out of the row and combine them."""
+    minor, currency = row.pop(f"{prefix}_minor"), row.pop(f"{prefix}_currency")
+    return None if minor is None else Money(minor, currency)
+
+
+def _account(row: RowMapping) -> Account:
+    return Account(**{**row, "state": AccountState(row["state"])})
+
+
+def _location(row: RowMapping) -> Location:
+    values = dict(row)
+    return Location(balance=_money(values, "balance"), **values)
+
+
+def _bill(row: RowMapping) -> Bill:
+    values = dict(row)
+    return Bill(total=_money(values, "total"), remaining=_money(values, "remaining"), **values)
+
+
+def _require(connection: Connection, table: Table, row_id: str) -> None:
+    query = select(table.c.id).where(table.c.id == row_id)
+    if connection.execute(query).first() is None:
+        raise NotFoundError(f"no such {table.name}")
+
+
+def _change_one(connection: Connection, statement: Update | Delete, what: str) -> None:
+    if connection.execute(statement).rowcount == 0:
+        raise NotFoundError(f"no such {what}")
+
+
+def _upsert_location(
+    connection: Connection, account_id: str, item: LocationFacts, now: datetime
+) -> str:
+    """Store a location, leaving a chosen household alone, and return its ID."""
+    reported = {"label": item.label, "balance_at": now, **_money_columns("balance", item.balance)}
+    statement = (
+        insert(location)
+        .values(
+            id=_new_id(),
+            account_id=account_id,
+            provider_location_id=item.provider_location_id,
+            **reported,
+        )
+        .on_conflict_do_update(
+            index_elements=[location.c.account_id, location.c.provider_location_id],
+            set_=reported,
+        )
+        .returning(location.c.id)
+    )
+    return str(connection.execute(statement).scalar_one())
+
+
+def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now: datetime) -> None:
+    reported: dict[str, Any] = {
+        "number": facts.number,
+        "issue_date": facts.issue_date,
+        "due_date": facts.due_date,
+        **_money_columns("total", facts.total),
+        **_money_columns("remaining", facts.remaining),
+        "explicitly_paid": facts.explicitly_paid,
+        "provider_status": facts.provider_status,
+        "last_seen": now,
+    }
+    statement = insert(bill).values(
+        id=_new_id(),
+        location_id=location_id,
+        provider_bill_id=facts.provider_bill_id,
+        first_seen=now,
+        **reported,
+    )
+    # A manual-paid mark only holds for the remaining amount it was made against.
+    same_remaining = and_(
+        bill.c.remaining_minor.is_not_distinct_from(statement.excluded.remaining_minor),
+        bill.c.remaining_currency.is_not_distinct_from(statement.excluded.remaining_currency),
+    )
+    connection.execute(
+        statement.on_conflict_do_update(
+            index_elements=[bill.c.location_id, bill.c.provider_bill_id],
+            set_={**reported, "manual_paid_at": case((same_remaining, bill.c.manual_paid_at))},
+        )
+    )
+
+
+def _upsert_secret(connection: Connection, record: SecretRecord) -> None:
+    _require(connection, account, record.account_id)
+    changed = {"sealed": record.sealed, "updated_at": record.updated_at}
+    connection.execute(
+        insert(secret)
+        .values(account_id=record.account_id, kind=record.kind, **changed)
+        .on_conflict_do_update(index_elements=[secret.c.account_id, secret.c.kind], set_=changed)
+    )
+
+
+def _upsert_meta(connection: Connection, key: str, value: bytes) -> None:
+    connection.execute(
+        insert(meta_table)
+        .values(key=key, value=value)
+        .on_conflict_do_update(index_elements=[meta_table.c.key], set_={"value": value})
+    )
+
+
+def _secret_is(account_id: str, kind: SecretKind) -> ColumnElement[bool]:
+    return and_(secret.c.account_id == account_id, secret.c.kind == kind)
+
+
+class Repo:
+    """Reads and writes of everything the application stores."""
+
+    def __init__(self, engine: Engine) -> None:
+        """Use an engine made by :func:`open_database`."""
+        self._engine = engine
+        self._writer = engine.execution_options(**{_IMMEDIATE: True})
+
+    def _rows(self, query: Any) -> Sequence[RowMapping]:
+        with self._engine.connect() as connection:
+            return connection.execute(query).mappings().all()
+
+    def _scalar(self, query: Any) -> Any:
+        with self._engine.connect() as connection:
+            return connection.execute(query).scalar_one_or_none()
+
+    # Households
+
+    def add_household(self, name: str) -> Household:
+        """Create a household with a slug no other household has."""
+        with self._writer.begin() as connection:
+            taken = set(connection.execute(select(household.c.slug)).scalars())
+            base = slug = _slug(name)
+            number = 1
+            while slug in taken:
+                number += 1
+                slug = f"{base}-{number}"
+            created = Household(_new_id(), name, slug)
+            connection.execute(
+                insert(household).values(id=created.id, name=created.name, slug=created.slug)
+            )
+        return created
+
+    def list_households(self) -> list[Household]:
+        """All households, by slug."""
+        query = select(household).order_by(household.c.slug)
+        return [Household(**row) for row in self._rows(query)]
+
+    def delete_household(self, household_id: str) -> None:
+        """Delete an unused household; raise :class:`HouseholdInUseError` otherwise."""
+        try:
+            with self._writer.begin() as connection:
+                connection.execute(delete(household).where(household.c.id == household_id))
+        except IntegrityError:
+            raise HouseholdInUseError("household is in use by an account or location") from None
+
+    # Accounts
+
+    def add_account(
+        self, household_id: str, connector: str, label: str, settings: dict[str, str]
+    ) -> Account:
+        """Create an account in state ``new``."""
+        created = Account(
+            id=_new_id(),
+            short_id=secrets.token_urlsafe(6),
+            household_id=household_id,
+            connector=connector,
+            label=label,
+            settings=dict(settings),
+            state=AccountState.NEW,
+        )
+        with self._writer.begin() as connection:
+            _require(connection, household, household_id)
+            connection.execute(
+                insert(account).values(
+                    id=created.id,
+                    short_id=created.short_id,
+                    household_id=created.household_id,
+                    connector=created.connector,
+                    label=created.label,
+                    settings=created.settings,
+                    state=created.state,
+                )
+            )
+        return created
+
+    def list_accounts(self) -> list[Account]:
+        """All accounts, by label."""
+        query = select(account).order_by(account.c.label, account.c.id)
+        return [_account(row) for row in self._rows(query)]
+
+    def delete_account(self, account_id: str) -> None:
+        """Delete an account with its secrets, locations, bills and runs."""
+        with self._writer.begin() as connection:
+            connection.execute(delete(account).where(account.c.id == account_id))
+
+    def set_state(self, account_id: str, state: AccountState) -> None:
+        """Change the state of an account."""
+        statement = update(account).where(account.c.id == account_id).values(state=state)
+        with self._writer.begin() as connection:
+            _change_one(connection, statement, "account")
+
+    # Locations and bills
+
+    def assign_location(self, location_id: str, household_id: str | None) -> None:
+        """Put a location in a household; ``None`` makes it follow its account again."""
+        statement = (
+            update(location).where(location.c.id == location_id).values(household_id=household_id)
+        )
+        with self._writer.begin() as connection:
+            if household_id is not None:
+                _require(connection, household, household_id)
+            _change_one(connection, statement, "location")
+
+    def save_locations(
+        self, account_id: str, items: Sequence[LocationFacts], now: datetime
+    ) -> None:
+        """Store what a provider reported, all or nothing.
+
+        Locations and bills that are not reported keep their last state.
+        """
+        require_aware(now)
+        _require_unique((item.provider_location_id for item in items), "location")
+        for item in items:
+            _require_unique((facts.provider_bill_id for facts in item.bills), "bill")
+        with self._writer.begin() as connection:
+            _require(connection, account, account_id)
+            for item in items:
+                location_id = _upsert_location(connection, account_id, item, now)
+                for facts in item.bills:
+                    _upsert_bill(connection, location_id, facts, now)
+
+    def set_manual_paid(self, bill_id: str, paid: bool, now: datetime) -> None:
+        """Set or remove the owner's own "paid" mark on a bill."""
+        require_aware(now)
+        statement = (
+            update(bill).where(bill.c.id == bill_id).values(manual_paid_at=now if paid else None)
+        )
+        with self._writer.begin() as connection:
+            _change_one(connection, statement, "bill")
+
+    def list_locations(self, account_id: str | None = None) -> list[Location]:
+        """Locations of one account or of all, with the household each counts towards."""
+        effective = func.coalesce(location.c.household_id, account.c.household_id)
+        query = (
+            select(location, effective.label("effective_household_id"))
+            .join(account)
+            .order_by(location.c.label, location.c.id)
+        )
+        if account_id is not None:
+            query = query.where(location.c.account_id == account_id)
+        return [_location(row) for row in self._rows(query)]
+
+    def list_bills(self, account_id: str | None = None) -> list[Bill]:
+        """Bills of one account or of all, by due date."""
+        query = select(bill).order_by(bill.c.due_date, bill.c.provider_bill_id, bill.c.id)
+        if account_id is not None:
+            query = query.join(location).where(location.c.account_id == account_id)
+        return [_bill(row) for row in self._rows(query)]
+
+    # Check runs
+
+    def start_run(self, account_id: str, now: datetime) -> str:
+        """Record that a check began and return its ID."""
+        require_aware(now)
+        run_id = _new_id()
+        with self._writer.begin() as connection:
+            _require(connection, account, account_id)
+            connection.execute(
+                insert(check_run).values(
+                    id=run_id,
+                    account_id=account_id,
+                    started_at=now,
+                    outcome=RunOutcome.RUNNING,
+                    bills=0,
+                )
+            )
+        return run_id
+
+    def finish_run(
+        self, run_id: str, outcome: RunOutcome, category: str | None, bills: int, now: datetime
+    ) -> None:
+        """Close an open run."""
+        require_aware(now)
+        if outcome is RunOutcome.RUNNING:
+            raise ValueError("a finished run cannot be running")
+        statement = (
+            update(check_run)
+            .where(check_run.c.id == run_id, check_run.c.finished_at.is_(None))
+            .values(finished_at=now, outcome=outcome, category=category, bills=bills)
+        )
+        with self._writer.begin() as connection:
+            _change_one(connection, statement, "open run")
+
+    def interrupt_open_runs(self, now: datetime) -> int:
+        """Close runs left open by a stopped process and return how many there were."""
+        require_aware(now)
+        statement = (
+            update(check_run)
+            .where(check_run.c.finished_at.is_(None))
+            .values(finished_at=now, outcome=RunOutcome.INTERRUPTED)
+        )
+        with self._writer.begin() as connection:
+            return connection.execute(statement).rowcount
+
+    def list_runs(self, account_id: str, limit: int) -> list[CheckRun]:
+        """The latest runs of an account, newest first."""
+        query = (
+            select(check_run)
+            .where(check_run.c.account_id == account_id)
+            .order_by(check_run.c.started_at.desc(), literal_column("check_run.rowid").desc())
+            .limit(limit)
+        )
+        return [
+            CheckRun(**{**row, "outcome": RunOutcome(row["outcome"])}) for row in self._rows(query)
+        ]
+
+    # Secrets and meta
+
+    def put_secret(self, account_id: str, kind: SecretKind, sealed: bytes, now: datetime) -> None:
+        """Store or replace one encrypted secret."""
+        require_aware(now)
+        with self._writer.begin() as connection:
+            _upsert_secret(connection, SecretRecord(account_id, kind, sealed, now))
+
+    def get_secret(self, account_id: str, kind: SecretKind) -> bytes | None:
+        """The encrypted secret, if there is one."""
+        query = select(secret.c.sealed).where(_secret_is(account_id, kind))
+        sealed: bytes | None = self._scalar(query)
+        return sealed
+
+    def secret_updated_at(self, account_id: str, kind: SecretKind) -> datetime | None:
+        """When the secret was last stored."""
+        query = select(secret.c.updated_at).where(_secret_is(account_id, kind))
+        updated_at: datetime | None = self._scalar(query)
+        return updated_at
+
+    def list_secrets(self) -> list[SecretRecord]:
+        """Every encrypted secret, for key rotation."""
+        query = select(secret).order_by(secret.c.account_id, secret.c.kind)
+        return [SecretRecord(**row) for row in self._rows(query)]
+
+    def replace_secrets(self, items: Sequence[SecretRecord], meta: Mapping[str, bytes]) -> None:
+        """Write secrets and meta values in one transaction."""
+        for record in items:
+            require_aware(record.updated_at)
+        with self._writer.begin() as connection:
+            for record in items:
+                _upsert_secret(connection, record)
+            for key, value in meta.items():
+                _upsert_meta(connection, key, value)
+
+    def get_meta(self, key: str) -> bytes | None:
+        """A stored application value."""
+        value: bytes | None = self._scalar(
+            select(meta_table.c.value).where(meta_table.c.key == key)
+        )
+        return value
+
+    def set_meta(self, key: str, value: bytes) -> None:
+        """Store or replace an application value."""
+        with self._writer.begin() as connection:
+            _upsert_meta(connection, key, value)
+
+
+def _configure_connection(
+    dbapi_connection: sqlite3.Connection, record: ConnectionPoolEntry
+) -> None:
+    # sqlite3 would otherwise start transactions late and on its own; see _begin.
+    dbapi_connection.isolation_level = None
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.close()
+
+
+def _begin(connection: Connection) -> None:
+    immediate = connection.get_execution_options().get(_IMMEDIATE)
+    connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
+
+
+def _private_database_file(data_dir: Path) -> Path:
+    """Create the folder and file readable by their owner only (Windows ignores modes).
+
+    An existing folder is left as it is; it may be a mounted volume we do not own.
+    SQLite gives its WAL files the mode of the database file.
+    """
+    folder = data_dir.resolve()
+    if not folder.exists():
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder.chmod(0o700)  # the umask may have removed owner bits
+    path = folder / _DATABASE
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    return path
+
+
+def open_database(data_dir: Path) -> Engine:
+    """Open the database in ``data_dir``, creating and migrating it as needed."""
+    url = URL.create("sqlite", database=str(_private_database_file(data_dir)))
+    engine = create_engine(url, hide_parameters=True)
+    event.listen(engine, "connect", _configure_connection)
+    event.listen(engine, "begin", _begin)
+    config = Config()
+    config.set_main_option("script_location", "bill_collector.storage:migrations")
+    with engine.execution_options(**{_IMMEDIATE: True}).begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    return engine
