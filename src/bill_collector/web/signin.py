@@ -38,7 +38,7 @@ from bill_collector.runner import PAUSED, Runner, category_of
 from bill_collector.scheduler import REFUSALS, Scheduler
 from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault, VaultError
-from bill_collector.attempts import Attempts, Limit
+from bill_collector.attempts import Limit
 from bill_collector.web.auth import Admin
 from bill_collector.web.present import (
     CATEGORIES,
@@ -171,15 +171,14 @@ class SignIns:
         runner: Runner,
         scheduler: Scheduler,
         clock: Callable[[], datetime],
-        attempts: Attempts,
     ) -> None:
-        """Start with none. ``attempts`` is shared with the checks."""
+        """Start with none. Attempts are counted together with those of the checks."""
         self._repo = repo
         self._vault = vault
         self._runner = runner
         self._scheduler = scheduler
         self._clock = clock
-        self._history = attempts
+        self._history = runner.attempts
         # By account: a second sign-in for the same one replaces the first.
         self._pending: dict[str, Pending] = {}
         # By web session and account.

@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
 
 from bill_collector.attempts import Attempts
 from bill_collector.connectors.base import (
@@ -1108,3 +1109,42 @@ def test_a_keep_alive_reports_no_login_limit_either(world: World) -> None:
     account_id = world.account(session=STORED)
     world.scripted.refreshes = [raises(ConnectorError(ErrorCategory.LOGIN_LIMIT, "network_error"))]
     assert asyncio.run(world.runner().keep_alive(account_id)) is ErrorCategory.FORMAT_CHANGED
+
+
+# A session that cannot be kept
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (VaultError("no key"), None),
+        (OperationalError("insert", {}, Exception("disk full")), ErrorCategory.FORMAT_CHANGED),
+    ],
+)
+def test_a_session_that_cannot_be_saved_after_a_login_waits_for_the_owner(
+    world: World, monkeypatch: pytest.MonkeyPatch, error: Exception, category: ErrorCategory | None
+) -> None:
+    account_id = world.account()
+    store = world.vault.store
+
+    def refuse_sessions(owner: str, kind: str, value: dict[str, object]) -> None:
+        if kind == "session":
+            raise error
+        store(owner, "credentials", value)
+
+    monkeypatch.setattr(world.vault, "store", refuse_sessions)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, category, AccountState.ACTION_REQUIRED)
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+    assert world.scripted.calls == ["login"]
+
+
+def test_cancelling_after_the_session_is_saved_does_not_pause(world: World) -> None:
+    account_id = world.account()
+    world.repo.set_state(account_id, AccountState.FAILING)
+    world.scripted.fetches = [raises(asyncio.CancelledError())]
+    with pytest.raises(asyncio.CancelledError):
+        world.check(account_id)
+    assert world.state(account_id) is AccountState.FAILING
+    assert world.session(account_id) == {"token": "from-login"}

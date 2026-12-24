@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -16,7 +16,6 @@ from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import today_in_bucharest
 from bill_collector.overview import AccountView, Overview, build_overview, month_view
 from bill_collector.runner import PAUSED
-from bill_collector.scheduler import can_check_now
 from bill_collector.storage.repo import (
     Account,
     AccountState,
@@ -41,7 +40,6 @@ from bill_collector.web.present import (
     groups,
     hold_mark,
     is_busy,
-    limit_text,
     live_page,
     mismatches,
     nothing_text,
@@ -51,14 +49,13 @@ from bill_collector.web.present import (
     provider_name,
     reasons,
     renderer_of,
+    whole_minute,
 )
 from bill_collector.web.rendering import PASSING
 
 _LONGEST_NAME = 60
 _FIRST_YEAR, _LAST_YEAR = 2000, 2100
 _MONTH = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])")
-# As many as the scheduler looks at, to come to the same answer.
-_RUNS = 32
 
 router = APIRouter(default_response_class=HTMLResponse)
 
@@ -107,20 +104,66 @@ def _switched_off(request: Request) -> set[str]:
     return {account.id for account in accounts if not registry.offers(account.connector)}
 
 
+def _held(request: Request, accounts: list[AccountView]) -> dict[str, datetime]:
+    """Until when each account whose provider is offered is left alone after a refusal."""
+    scheduler, off = request.app.state.services.scheduler, _switched_off(request)
+    holds = {a.id: scheduler.held_until(a.id) for a in accounts if a.id not in off}
+    return {account_id: hold for account_id, hold in holds.items() if hold}
+
+
 def _limited(request: Request, accounts: list[AccountView]) -> dict[str, str]:
     """For each account whose last check the login limit stopped, why, while it still holds."""
     t = renderer_of(request).translator(request)
-    attempts, off = request.app.state.services.attempts, _switched_off(request)
-    stopped = [a for a in accounts if a.last_error == ErrorCategory.LOGIN_LIMIT and a.id not in off]
-    limits = {account.id: attempts.limit(account.id) for account in stopped}
-    return {account_id: limit_text(t, limit) for account_id, limit in limits.items() if limit}
+    services, off = request.app.state.services, _switched_off(request)
+    found = {}
+    for account in accounts:
+        stopped = account.last_error == ErrorCategory.LOGIN_LIMIT and account.id not in off
+        limit = services.runner.attempts.limit(account.id) if stopped else None
+        if limit is None:
+            continue
+        # The owner can check again only once nothing else stands in the way either.
+        scheduler = services.scheduler
+        others = (scheduler.cooling_until(account.id), scheduler.held_until(account.id))
+        from_then = max([limit.until, *(other for other in others if other)])
+        found[account.id] = t(limit.text, moment=t.moment(whole_minute(from_then)))
+    return found
+
+
+def _waits(request: Request, accounts: list[AccountView]) -> dict[str, list[str]]:
+    """What each account is waiting for, in words."""
+    t = renderer_of(request).translator(request)
+    found: dict[str, list[str]] = {account.id: [] for account in accounts}
+    for account_id, hold in _held(request, accounts).items():
+        found[account_id].append(t("connect.held", moment=t.moment(whole_minute(hold))))
+    for account_id, text in _limited(request, accounts).items():
+        found[account_id].append(text)
+    return found
+
+
+def _problems(request: Request, accounts: list[AccountView]) -> dict[str, str]:
+    """What the health page says about each account."""
+    t, waits = renderer_of(request).translator(request), _waits(request, accounts)
+    found = {}
+    for account in accounts:
+        key, texts = problem_text(account), waits[account.id]
+        if not texts or key not in ("health.none", "health.limit_over"):
+            texts = [t(key), *texts]
+        found[account.id] = " ".join(texts)
+    return found
 
 
 def _reasons(request: Request, view: Overview) -> list[str]:
     t = renderer_of(request).translator(request)
-    services = request.app.state.services
-    off, limited = _switched_off(request), _limited(request, _once(view))
-    return reasons(t, view, services.scheduler.next_check, services.clock, off, limited)
+    services, accounts = request.app.state.services, _once(view)
+    return reasons(
+        t,
+        view,
+        services.scheduler.next_check,
+        services.clock,
+        _switched_off(request),
+        _limited(request, accounts),
+        set(_held(request, accounts)),
+    )
 
 
 # What is shown
@@ -217,7 +260,7 @@ async def accounts_page(request: Request) -> Response:
         "accounts.html",
         bool(busy),
         accounts=_once(view),
-        limited=_limited(request, _once(view)),
+        waits=_waits(request, _once(view)),
         records={account.id: account for account in repo.list_accounts()},
         locations={a.id: repo.list_locations(a.id) for a in repo.list_accounts()},
         runs={a.id: _last_run(request, a.id) for a in repo.list_accounts()},
@@ -235,8 +278,6 @@ async def accounts_page(request: Request) -> Response:
 async def health_page(request: Request) -> Response:
     """How the checks went, without addresses or anything about bills."""
     accounts = _once(_overview(request, ""))
-    t = renderer_of(request).translator(request)
-    limited = _limited(request, accounts)
     return page(
         request,
         "health.html",
@@ -244,7 +285,7 @@ async def health_page(request: Request) -> Response:
         runs={account.id: _last_run(request, account.id) for account in accounts},
         providers=_provider_names(request),
         switched_off=_switched_off(request),
-        problems={a.id: limited.get(a.id) or t(problem_text(a)) for a in accounts},
+        problems=_problems(request, accounts),
     )
 
 
@@ -384,8 +425,7 @@ def _start_check(request: Request, account: Account, *, anyway: bool) -> str:
         return "account_busy"
     if not anyway and services.scheduler.held_until(account.id):
         return "check_held"
-    runs = services.repo.list_runs(account.id, _RUNS)
-    if not can_check_now(runs, services.clock(), account.last_sign_in_at):
+    if services.scheduler.cooling_until(account.id):
         return "check_too_soon"
     return "check_not_now"
 

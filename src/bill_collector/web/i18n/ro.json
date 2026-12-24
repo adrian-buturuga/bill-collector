@@ -152,6 +152,7 @@
   "health.failed": "A apărut o eroare chiar în Bill Collector. Detalii găsiți în jurnal.",
   "health.interrupted": "Verificarea a fost întreruptă.",
   "health.last_check": "Ultima verificare",
+  "health.limit_over": "La ultima verificare parola nu a fost trimisă, deoarece autentificarea fusese încercată prea des.",
   "health.never": "Niciodată",
   "health.next_step": "Pasul următor",
   "health.no_addresses": "Nu s-a găsit nicio adresă.",

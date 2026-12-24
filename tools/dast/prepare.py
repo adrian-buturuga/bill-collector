@@ -249,12 +249,11 @@ def _description(ids: dict[str, list[str]], tokens: dict[str, str]) -> dict[str,
     folder = Path(tempfile.mkdtemp())
     repo, registry = Repo(open_database(folder)), Registry(enable_simulated=True, providers=())
     vault = Vault(repo, generate_key(), _now)
-    attempts = Attempts(_now)
-    runner = Runner(repo, vault, registry, _now, attempts)
+    runner = Runner(repo, vault, registry, _now, Attempts(_now))
     settings = Settings()
     window = (settings.window_start, settings.window_end)
     scheduler = Scheduler(runner, repo, registry, _now, window=window)
-    services = Services(repo, vault, registry, runner, scheduler, _now, attempts)
+    services = Services(repo, vault, registry, runner, scheduler, _now)
     found = create_app(settings, services, describe=True).openapi()
     # It would end the session of the scan.
     del found["paths"]["/signout"]

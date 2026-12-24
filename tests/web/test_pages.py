@@ -1196,7 +1196,7 @@ def test_a_check_stopped_by_the_login_limit_says_from_when(
     # Past the cooldown of the check that made the account.
     site.wait(minutes=16)
     for _ in range(3):
-        site.services.attempts.add(account)
+        site.services.runner.attempts.add(account)
     submit(browser, "/", f"/accounts/{account}/check")
     site.settle()
     assert logins(site) == 0
@@ -1230,3 +1230,96 @@ def test_a_switched_off_account_that_failed_still_counts_as_a_problem(
     home.account(home.household(), "Old", place("Main", OVERDUE), state=state, connector="gone")
     found = part(browser.get("/"), "reasons")
     assert "switched off" in found and "last check had problems: Old" in found
+
+
+COMBINED = {
+    "en": ("refused", "was not checked", "Signing in was tried too often", "at most 3 times"),
+    "ro": ("refuzat", "nu a fost verificat", "a fost încercată prea des", "cel mult 3 ori"),
+}
+
+
+@pytest.mark.parametrize("language", sorted(COMBINED))
+def test_a_refusal_and_the_limit_are_both_told_with_the_later_time(
+    site: Site, home: Home, browser: Browser, language: str
+) -> None:
+    refusal, unchecked, waiting, limit = COMBINED[language]
+    account = signed_out(site, home, AccountState.FAILING)
+    refused(site, home, account)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    held = browser.follow(submit(browser, "/", f"/accounts/{account}/check"))
+    anyway(browser, account, offered(held))
+    site.settle()
+    assert site.repo.list_runs(account, 1)[0].category == ErrorCategory.LOGIN_LIMIT
+
+    def told(path: str) -> str:
+        page = browser.get(f"{path}?lang={language}")
+        return part(page, "reasons") if path == "/" else words(page)
+
+    for path in ("/", "/accounts", "/health"):
+        found = told(path)
+        assert refusal in found and limit in found, path
+        # The limit ends at 10:35, the refusal holds until 16:00.
+        assert "16:00" in found and "10:35" not in found, path
+    assert unchecked in told("/")
+    # The limit is over, the refusal holds on.
+    site.wait(minutes=16)
+    for path in ("/", "/accounts", "/health"):
+        found = told(path)
+        # The overview names the next automatic check, which is not before the end.
+        moment = "24 " if path == "/" else "16:00"
+        assert refusal in found and moment in found, path
+        assert limit not in found and waiting not in found, path
+
+
+def test_check_now_works_at_the_promised_minute(site: Site, home: Home, browser: Browser) -> None:
+    account = signed_out(site, home)
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    site.wait(minutes=10)
+    submit(browser, "/", f"/accounts/{account}/check")
+    site.settle()
+    assert "from 23 Dec 2026, 10:31" in part(browser.get("/"), "reasons")
+    site.wait(minutes=5)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == "/?notice=check_started"
+    site.settle()
+    assert logins(site) == 1
+
+
+def test_the_promised_time_includes_the_wait_after_a_sign_in(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    site.wait(minutes=10)
+    home.repo.begin_sign_in(account, site.now)
+    home.check(account, site.now, outcome=RunOutcome.FAILED, category=ErrorCategory.LOGIN_LIMIT)
+    # The limit ends at 10:31, the cooldown of that sign-in at 10:41.
+    assert "10:41" in part(browser.get("/"), "reasons")
+
+
+def test_health_no_longer_says_to_wait_once_the_limit_is_over(home: Home, browser: Browser) -> None:
+    account = home.account(home.household(), "Digi", checked=None)
+    home.check(account, NOW, outcome=RunOutcome.FAILED, category=ErrorCategory.LOGIN_LIMIT)
+    problem = row(browser.get("/health"), "Problem")
+    assert problem.startswith("The last check sent no password")
+    assert "Wait" not in problem
+
+
+def test_checking_anyway_with_success_ends_the_refusal(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    held = browser.follow(submit(browser, "/", f"/accounts/{account}/check"))
+    anyway(browser, account, offered(held))
+    site.settle()
+    assert site.services.scheduler.held_until(account) is None
+    site.wait(minutes=16)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == "/?notice=check_started"
+    site.settle()

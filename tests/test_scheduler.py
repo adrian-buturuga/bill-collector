@@ -220,11 +220,12 @@ def test_a_retry_waits_out_a_refused_refresh() -> None:
     assert decide(runs, end, answer=answer) == "check"
 
 
-def test_a_later_check_does_not_lift_the_distance_from_a_refused_one() -> None:
+def test_only_a_later_success_lifts_the_distance_from_a_refused_check() -> None:
     refused = run(SLOT - 2 * HOUR, RunOutcome.FAILED, ErrorCategory.BLOCKED)
-    end = SLOT + 4 * HOUR
-    assert decide([run(SLOT - HOUR), refused], SLOT) is None
-    assert decide([run(SLOT - HOUR), refused], end) == "check"
+    soon = SLOT - 30 * MINUTE
+    assert decide([refused], soon, keep_alive=HOUR, saved=SLOT - DAY) is None
+    lifted = [run(SLOT - HOUR), refused]
+    assert decide(lifted, soon, keep_alive=HOUR, saved=SLOT - DAY) == "keep_alive"
     down = ErrorCategory.PROVIDER_UNAVAILABLE
     failed = run(SLOT - HOUR, RunOutcome.FAILED, down)
     # Nor may a retry of that later check come sooner.
@@ -243,8 +244,8 @@ def test_a_later_check_does_not_lift_the_distance_from_a_refused_one() -> None:
 @pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
 def test_no_keep_alive_for_six_hours_after_a_refused_check(category: ErrorCategory) -> None:
     refused = run(SLOT, RunOutcome.FAILED, category, took=MINUTE)
-    # Also when the owner has checked successfully since.
-    runs = [run(SLOT + HOUR), refused]
+    # Also when the owner has tried since without success.
+    runs = [run(SLOT + HOUR, RunOutcome.FAILED, ErrorCategory.ACTION_REQUIRED), refused]
     end = SLOT + MINUTE + 6 * HOUR
     assert decide(runs, end - MINUTE, keep_alive=HOUR, saved=SLOT) is None
     assert decide(runs, end, keep_alive=HOUR, saved=SLOT) == "keep_alive"
@@ -718,8 +719,6 @@ def test_a_refused_refresh_is_not_repeated_for_six_hours(
         await world.time.advance(20 * 60)
         assert world.keeping.refreshed == ["kept"]
         world.keeping.failing.clear()
-        assert world.scheduler.check_now(account_id, anyway=True)
-        await settle()
         await world.time.advance(6 * 3600 - 30)
         assert world.keeping.refreshed == ["kept"]
         await world.time.advance(30)
@@ -792,7 +791,8 @@ def test_a_refusal_is_not_crowded_out_by_later_checks(world: World) -> None:
 
     record(NOW - 5 * HOUR, ErrorCategory.BLOCKED)
     for number in range(19):
-        record(NOW - 5 * HOUR + (number + 1) * 15 * MINUTE, None)
+        down = ErrorCategory.PROVIDER_UNAVAILABLE
+        record(NOW - 5 * HOUR + (number + 1) * 15 * MINUTE, down)
     world.vault.store(account_id, "session", {"token": "kept"})
 
     async def script() -> None:
@@ -1343,31 +1343,190 @@ def test_pressing_check_now_through_an_outage_signs_in_eight_times_a_day(world: 
             await world.time.advance(30)
         await world.finish(task)
 
-    start = world.time.clock()
+    sent: list[datetime] = []
+    count = world.attempts.add
+
+    def counted(account_id: str) -> None:
+        sent.append(world.time.clock())
+        count(account_id)
+
+    world.attempts.add = counted  # type: ignore[method-assign]
     play(world, script)
-    assert world.time.clock() - start >= DAY
-    assert len(world.scripted.logins) == 8
+    assert world.time.clock() - NOW >= DAY
+    # One more may follow at the very moment the first is a day old.
+    assert sum(at < NOW + DAY for at in sent) == 8
     assert ErrorCategory.LOGIN_LIMIT in {item.category for item in world.runs(account_id)}
 
 
-def test_a_limited_check_is_not_retried_and_holds_nothing(world: World) -> None:
+def limited_run(started: datetime) -> CheckRun:
+    return run(started, RunOutcome.FAILED, ErrorCategory.LOGIN_LIMIT)
+
+
+def decide_limited(
+    runs: list[CheckRun],
+    now: datetime,
+    until: datetime | None,
+    state: AccountState = AccountState.OK,
+) -> str | None:
+    return next_action(
+        account(state),
+        runs,
+        now,
+        window=WINDOW,
+        keep_alive=None,
+        last_session_save=None,
+        limited_until=until,
+    )
+
+
+def test_a_limited_check_is_due_when_the_limit_ends() -> None:
+    runs = [limited_run(NOW)]
+    end = NOW + 3 * HOUR
+    assert decide_limited(runs, end - MINUTE, end) is None
+    assert decide_limited(runs, end, end) == "check"
+    # After a restart the count is gone.
+    assert decide_limited(runs, NOW, None) == "check"
+    assert decide_limited(runs, end, end, AccountState.ACTION_REQUIRED) is None
+
+
+def test_nothing_is_held_back_before_a_check_is_stopped() -> None:
+    assert decide_limited([], NOW, NOW + HOUR) == "check"
+
+
+def test_a_limited_check_after_a_success_is_not_followed_up() -> None:
+    runs = [limited_run(NOW), run(NOW - HOUR)]
+    assert decide_limited(runs, NOW + HOUR, None) is None
+
+
+def test_a_refusal_wins_over_the_end_of_the_limit() -> None:
+    runs = [limited_run(NOW), run(NOW - HOUR, RunOutcome.FAILED, ErrorCategory.BLOCKED)]
+    assert decide_limited(runs, NOW + 4 * HOUR, NOW + HOUR) is None
+    assert decide_limited(runs, NOW + 5 * HOUR, NOW + HOUR) == "check"
+
+
+def test_limited_runs_use_up_no_retry() -> None:
+    down = ErrorCategory.PROVIDER_UNAVAILABLE
+    failed = [run(NOW - n * HOUR, RunOutcome.FAILED, down) for n in (3, 2, 1)]
+    stopped = [limited_run(NOW - n * MINUTE) for n in (50, 40, 30, 20)]
+    # Three sent: one retry is left, 45 minutes after the last of them.
+    last = run(NOW, RunOutcome.FAILED, down)
+    assert decide_limited([*failed[1:], *stopped, last], NOW + 45 * MINUTE, None) == "check"
+    assert decide_limited([*failed, *stopped, last], NOW + DAY / 3, None) is None
+
+
+def test_a_limited_check_is_made_as_soon_as_the_limit_allows(world: World) -> None:
     account_id = world.signed_out("first")
 
     async def script() -> None:
         for _ in range(3):
             world.attempts.add(account_id)
         task = await world.start()
+        assert [item.category for item in world.runs(account_id)] == [ErrorCategory.LOGIN_LIMIT]
         assert world.scheduler.held_until(account_id) is None
-        for _ in range(3 * 120):
-            await world.time.advance(30)
-        assert len(world.runs(account_id)) == 1 and world.scripted.logins == []
-        # The daily check of the next day is made as usual.
-        await world.time.advance(DAY.total_seconds())
+        assert world.scheduler.next_check(account_id) == NOW + 15 * MINUTE
+        # A sign-in meanwhile moves it.
+        await world.time.advance(10 * 60)
+        for _ in range(3):
+            world.attempts.add(account_id)
+        assert world.scheduler.next_check(account_id) == NOW + 25 * MINUTE
+        await world.time.advance(15 * 60 - 30)
+        assert len(world.runs(account_id)) == 1
+        await world.time.advance(30)
         assert world.scripted.logins == ["first"]
         await world.finish(task)
 
     play(world, script)
-    assert [item.category for item in world.runs(account_id)] == [None, ErrorCategory.LOGIN_LIMIT]
+
+
+def test_a_limited_check_starts_no_cooldown(world: World) -> None:
+    account_id = world.signed_out("first")
+
+    async def script() -> None:
+        for _ in range(3):
+            world.attempts.add(account_id)
+        await world.time.advance(14 * 60)
+        assert world.scheduler.check_now(account_id)
+        await settle()
+        assert world.scheduler.cooling_until(account_id) is None
+        await world.time.advance(60)
+        assert world.scheduler.check_now(account_id)
+        await settle()
+        assert world.scripted.logins == ["first"]
+        assert world.scheduler.cooling_until(account_id) == world.time.clock() + 15 * MINUTE
+
+    play(world, script)
+
+
+def test_many_limited_runs_do_not_hide_a_refusal(world: World) -> None:
+    account_id = world.signed_out("first")
+    record(world, account_id, NOW - HOUR, ErrorCategory.BLOCKED)
+    for n in range(40):
+        record(world, account_id, NOW - timedelta(seconds=40 - n), ErrorCategory.LOGIN_LIMIT)
+    assert world.scheduler.held_until(account_id) == NOW + 5 * HOUR
+
+
+def test_a_later_success_ends_the_stand_off(world: World) -> None:
+    account_id = world.account("kept", "keeping")
+    record(world, account_id, NOW - HOUR, ErrorCategory.BLOCKED)
+    world.scheduler._answers[account_id] = (NOW - HOUR, ErrorCategory.RATE_LIMITED)
+    record(world, account_id, NOW - 30 * MINUTE, outcome=RunOutcome.PARTIAL)
+    assert world.scheduler.held_until(account_id) == NOW + 5 * HOUR
+    record(world, account_id, NOW - 20 * MINUTE)
+    assert world.scheduler.held_until(account_id) is None
+    # A refusal after it counts again.
+    record(world, account_id, NOW - 10 * MINUTE, ErrorCategory.BLOCKED)
+    assert world.scheduler.held_until(account_id) == NOW + 6 * HOUR - 10 * MINUTE
+
+
+def test_automatic_checks_and_check_now_together_stay_within_the_limit(world: World) -> None:
+    account_id = world.signed_out("first")
+    world.scripted.failing.add("first")
+    sent: list[datetime] = []
+    count = world.attempts.add
+
+    def counted(account_id: str) -> None:
+        sent.append(world.time.clock())
+        count(account_id)
+
+    world.attempts.add = counted  # type: ignore[method-assign]
+
+    async def script() -> None:
+        task = await world.start()
+        for step in range(3 * 24 * 4):
+            # The owner keeps pressing on the first day only.
+            if step < 24 * 4:
+                world.scheduler.check_now(account_id)
+            await settle()
+            await world.time.advance(15 * 60)
+        await world.finish(task)
+
+    play(world, script)
+    assert all(sum(start <= at < start + DAY for at in sent) <= 8 for start in sent)
+    assert sum(at < NOW + DAY for at in sent) == 8
+    # The checks of the later days still happen.
+    assert sum(at >= NOW + DAY for at in sent) >= 4
+
+
+def test_a_day_that_starts_limited_still_gets_its_check(world: World) -> None:
+    account_id = world.signed_out("first")
+    today = slot_for(account_id, date(2026, 12, 24), *WINDOW)
+
+    async def script() -> None:
+        # Eight sign-ins an hour before the slot of the 24th.
+        world.time.now = today - HOUR
+        record(world, account_id, world.time.now)
+        for _ in range(8):
+            world.attempts.add(account_id)
+        task = await world.start()
+        await world.time.advance(HOUR.total_seconds())
+        assert world.runs(account_id)[0].category == ErrorCategory.LOGIN_LIMIT
+        await world.time.advance((23 * HOUR).total_seconds() - 30)
+        assert world.scripted.logins == []
+        await world.time.advance(30)
+        assert world.scripted.logins == ["first"]
+        await world.finish(task)
+
+    play(world, script)
 
 
 @pytest.mark.parametrize("category", REFUSALS)

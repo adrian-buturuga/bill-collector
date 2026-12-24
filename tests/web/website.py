@@ -121,8 +121,7 @@ class Site:
 
         registry = Registry(enable_simulated=True, providers=())
         vault = Vault(self.repo, KEY, clock)
-        attempts = Attempts(clock)
-        runner = Runner(self.repo, vault, registry, clock, attempts)
+        runner = Runner(self.repo, vault, registry, clock, Attempts(clock))
         window = (self.settings.window_start, self.settings.window_end)
         scheduler = Scheduler(runner, self.repo, registry, clock, window=window)
         services = Services(
@@ -132,7 +131,6 @@ class Site:
             runner=runner,
             scheduler=scheduler,
             clock=clock,
-            attempts=attempts,
             setup_token=SETUP_CODE,
         )
         self.services = services

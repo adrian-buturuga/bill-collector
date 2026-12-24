@@ -152,6 +152,7 @@
   "health.failed": "Something went wrong in Bill Collector itself. The log has more details.",
   "health.interrupted": "The check was interrupted.",
   "health.last_check": "Last check",
+  "health.limit_over": "The last check sent no password, because signing in had been tried too often.",
   "health.never": "Never",
   "health.next_step": "Next step",
   "health.no_addresses": "No addresses were found.",

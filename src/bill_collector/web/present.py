@@ -8,7 +8,6 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
-from bill_collector.attempts import Limit
 from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import Amounts, BillStatus, DueGroup
 from bill_collector.overview import (
@@ -225,11 +224,6 @@ def _refusal_reasons(
     return reasons
 
 
-def limit_text(t: Translator, limit: Limit) -> str:
-    """Why no password is sent at the moment, and from when one may be again."""
-    return t(limit.text, moment=t.moment(whole_minute(limit.until)))
-
-
 def _limit_reasons(
     t: Translator, accounts: Iterable[AccountView], limited: Mapping[str, str]
 ) -> list[str]:
@@ -247,17 +241,20 @@ def reasons(
     clock: Callable[[], datetime],
     switched_off: Set[str],
     limited: Mapping[str, str],
+    held: Set[str],
 ) -> list[str]:
     """Why the totals may not be the whole truth, in words.
 
     ``next_check`` tells when an account is checked next, or ``None`` if it waits for its owner.
-    ``switched_off`` holds the accounts whose provider is not offered, and ``limited`` says why
-    for each account that was not checked because of the login limit.
+    ``switched_off`` holds the accounts whose provider is not offered, and ``held`` those whose
+    provider is being left alone. ``limited`` says why for each account that was not checked
+    because of the login limit.
     """
     accounts = _accounts(view)
     off = [account for account in accounts if account.id in switched_off]
     on = [account for account in accounts if account.id not in switched_off]
-    refused = [account for account in on if account.last_error in REFUSALS]
+    # A later run, such as one the login limit stopped, does not end the refusal.
+    refused = [a for a in on if a.id in held or a.last_error in REFUSALS]
     found = _account_reasons(t, accounts) + _location_reasons(t, accounts)
     if off:
         found.append(t("reason.switched_off", accounts=_names(off)))
@@ -310,6 +307,9 @@ def due_text(amounts: Amounts, completeness: Completeness | None) -> str:
 
 def problem_text(account: AccountView) -> str:
     """What went wrong at the last check."""
+    if account.last_error == ErrorCategory.LOGIN_LIMIT:
+        # While the limit holds, the page says so with the time instead.
+        return "health.limit_over"
     if account.last_error in CATEGORIES:
         return CATEGORIES[ErrorCategory(account.last_error)]
     if account.last_outcome is None:

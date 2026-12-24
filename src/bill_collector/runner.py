@@ -175,6 +175,11 @@ class Runner:
         self._events = SafeLogger()
         self._locks: dict[str, asyncio.Lock] = {}
 
+    @property
+    def attempts(self) -> Attempts:
+        """The count of passwords sent, for everybody else who sends one or waits for it."""
+        return self._attempts
+
     def lock(self, account_id: str) -> asyncio.Lock:
         """The lock that every operation on this account holds."""
         return self._locks.setdefault(account_id, asyncio.Lock())
@@ -359,7 +364,11 @@ class Runner:
             raise _UnclearLoginError(error) from None
         if isinstance(session, Challenge):
             raise _needs_owner()
-        ctx.save_session(session)
+        try:
+            ctx.save_session(session)
+        except Exception as error:
+            # Signing in again at the next try would send the password by itself.
+            raise _UnclearLoginError(error) from None
         # The sign-in is on record now, so a kill from here on must not pause the account.
         self._repo.set_state(account.id, account.state)
         return session

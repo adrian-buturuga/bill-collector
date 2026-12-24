@@ -21,9 +21,9 @@
       <div><dt>{{ t("account.state") }}</dt> <dd>{{ t("state.switched_off" if account.id in switched_off else states[account.state]) }}</dd></div>
       <div><dt>{{ t("account.last_success") }}</dt> <dd>{{ t.moment(account.last_success) if account.last_success else t("account.never") }}</dd></div>
     </dl>
-    {% if account.id in limited %}
-    <p class="notice warn">{{ limited[account.id] }}</p>
-    {% endif %}
+    {% for text in waits[account.id] %}
+    <p class="notice warn">{{ text }}</p>
+    {% endfor %}
     {% for location in locations[account.id] %}
     <form method="post" class="inline" action="/accounts/{{ account.id }}/locations/{{ location.id }}">
       {{ csrf() }}
