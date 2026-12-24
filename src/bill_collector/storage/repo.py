@@ -272,6 +272,8 @@ class Records:
     last_category: dict[str, str | None]
     # Accounts being checked right now.
     running: frozenset[str]
+    # Accounts for which a check did not read everything, and no later one has succeeded.
+    partial: frozenset[str]
     # Per account: when its last OK run started, unless the clock was set back since then.
     full_reports: dict[str, datetime]
 
@@ -397,6 +399,8 @@ def _read_records(connection: Connection) -> Records:
     finished = _last_runs(connection, *answered, RunOutcome.INTERRUPTED)
     running = select(check_run.c.account_id).where(check_run.c.outcome == RunOutcome.RUNNING)
     succeeded = _last_runs(connection, RunOutcome.OK)
+    # A failed or interrupted check says nothing about what the one before it missed.
+    read = _last_runs(connection, RunOutcome.OK, RunOutcome.PARTIAL)
     return Records(
         households=[Household(**row) for row in rows(_household_query())],
         accounts=[_account(row) for row in rows(_account_query())],
@@ -408,6 +412,9 @@ def _read_records(connection: Connection) -> Records:
             row["account_id"]: row["category"] for row in _last_runs(connection, *answered)
         },
         running=frozenset(connection.execute(running).scalars()),
+        partial=frozenset(
+            row["account_id"] for row in read if row["outcome"] == RunOutcome.PARTIAL
+        ),
         full_reports=_full_reports(connection, succeeded),
     )
 

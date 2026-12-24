@@ -209,8 +209,11 @@ def test_partial_runs_do_not_refresh_the_age_however_many(repo: Repo) -> None:
     for hour in range(30, 0, -1):
         run(repo, account, timedelta(hours=hour), RunOutcome.PARTIAL)
 
-    assert only(repo).completeness is Completeness.STALE
-    assert only(repo).accounts[0].last_success == NOW - timedelta(hours=60)
+    # Old, and something may be missing on top of that: the worse of the two is said.
+    assert only(repo).completeness is Completeness.INCOMPLETE
+    (view,) = only(repo).accounts
+    assert view.stale and view.partial
+    assert view.last_success == NOW - timedelta(hours=60)
 
 
 def test_account_that_never_succeeded_makes_household_incomplete(repo: Repo) -> None:
@@ -486,7 +489,7 @@ def test_a_partial_check_is_visible_while_the_total_is_still_fresh(repo: Repo) -
     assert [a.last_outcome for a in second.accounts] == [None, RunOutcome.PARTIAL]
     assert (first.accounts_not_ok, second.accounts_not_ok) == (1, 2)
     assert overview.accounts_not_ok == 2
-    assert first.completeness is Completeness.COMPLETE
+    assert first.completeness is Completeness.INCOMPLETE
 
 
 def test_no_accounts_is_neither_complete_nor_incomplete(repo: Repo) -> None:
@@ -1121,3 +1124,134 @@ def test_the_rest_of_a_balance_is_not_forgotten_when_a_bill_comes_back(repo: Rep
     back = report(place("a", first), place("b"), ago=1)
     assert back.due_now == {"RON": 100}
     assert back.mismatch
+
+
+# A check that did not read everything
+
+
+def settled(repo: Repo, label: str = "Engie", name: str = "a") -> Account:
+    return connected(repo, repo.list_households()[0].id, place(name, balance=ron(0)), label=label)
+
+
+def completeness(repo: Repo, now: datetime = NOW) -> tuple[Completeness | None, ...]:
+    """Of the overview, the household and its first account."""
+    overview = build_overview(repo, now)
+    (household,) = overview.households
+    return overview.completeness, household.completeness, household.accounts[0].completeness
+
+
+INCOMPLETE = (Completeness.INCOMPLETE,) * 3
+COMPLETE = (Completeness.COMPLETE,) * 3
+
+
+def test_a_partial_check_makes_the_totals_incomplete(repo: Repo) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    assert completeness(repo) == COMPLETE
+
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+
+    assert completeness(repo) == INCOMPLETE
+    assert only(repo).accounts[0].partial
+
+
+@pytest.mark.parametrize("later", [RunOutcome.FAILED, RunOutcome.INTERRUPTED, None])
+def test_only_a_successful_check_ends_it(repo: Repo, later: RunOutcome | None) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+
+    if later is None:
+        repo.start_run(account.id, NOW)  # still running
+    else:
+        run(repo, account, outcome=later)
+
+    assert completeness(repo) == INCOMPLETE
+
+    run(repo, account)
+
+    assert completeness(repo) == COMPLETE
+    assert not only(repo).accounts[0].partial
+
+
+@pytest.mark.parametrize("later", [RunOutcome.FAILED, RunOutcome.INTERRUPTED])
+def test_other_checks_do_not_start_it(repo: Repo, later: RunOutcome) -> None:
+    repo.add_household("Home")
+    run(repo, settled(repo), outcome=later)
+
+    assert completeness(repo) == COMPLETE
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "expected"),
+    [
+        # A clock that was ahead: the order of the runs counts, not their times.
+        ((-timedelta(days=400), RunOutcome.PARTIAL), (timedelta(), RunOutcome.OK), COMPLETE),
+        ((-timedelta(days=400), RunOutcome.OK), (timedelta(), RunOutcome.PARTIAL), INCOMPLETE),
+        # A clock set back between the two.
+        ((timedelta(), RunOutcome.OK), (timedelta(hours=3), RunOutcome.PARTIAL), INCOMPLETE),
+    ],
+)
+def test_the_order_of_the_runs_decides(
+    repo: Repo,
+    first: tuple[timedelta, RunOutcome],
+    then: tuple[timedelta, RunOutcome],
+    expected: tuple[Completeness, ...],
+) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    for ago, outcome in (first, then):
+        run(repo, account, ago, outcome)
+
+    assert completeness(repo) == expected
+
+
+def test_it_stays_incomplete_when_it_also_gets_old(repo: Repo) -> None:
+    repo.add_household("Home")
+    run(repo, settled(repo), outcome=RunOutcome.PARTIAL)
+
+    later = NOW + timedelta(hours=49)
+
+    assert completeness(repo, later) == INCOMPLETE
+    assert only(repo, later).accounts[0].stale
+
+
+@pytest.mark.parametrize("state", [AccountState.ACTION_REQUIRED, AccountState.INVALID_CREDENTIALS])
+def test_a_paused_account_stays_incomplete(repo: Repo, state: AccountState) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+    repo.set_state(account.id, state)
+
+    assert completeness(repo) == INCOMPLETE
+
+
+@pytest.mark.parametrize("what", ["balance", "location"])
+def test_a_dismissal_does_not_make_up_for_what_was_not_read(repo: Repo, what: Dismissed) -> None:
+    repo.add_household("Home")
+    account = connected(
+        repo,
+        repo.list_households()[0].id,
+        place("a", balance=ron(0)),
+        place("b", fact("1", ron(10)), balance=ron(10)),
+    )
+    # The next check reads not everything, and leaves out the second address.
+    repo.save_locations(account.id, [place("a", balance=ron(0))], NOW)
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+    second = next(item for item in repo.list_locations() if item.label == "b")
+    repo.set_dismissed(second.id, what)
+
+    assert completeness(repo) == INCOMPLETE
+
+
+def test_another_account_is_not_affected(repo: Repo) -> None:
+    repo.add_household("Home")
+    run(repo, settled(repo), outcome=RunOutcome.PARTIAL)
+    settled(repo, "PPC", "b")
+
+    first, second = only(repo).accounts
+
+    assert (first.completeness, second.completeness) == (
+        Completeness.INCOMPLETE,
+        Completeness.COMPLETE,
+    )

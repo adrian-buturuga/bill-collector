@@ -238,6 +238,7 @@
   "reason.not_checked_yet": "Not checked yet since the last sign-in: {accounts}.",
   "reason.nothing_given": "The provider gave neither bills nor a balance for {location} ({account}), so it is not known whether anything has to be paid.",
   "reason.old_amount": "The provider has stopped saying how much is owed for {location} ({account}). The last amount is from {moment}.",
+  "reason.partial": "The last check of {account} that got an answer could not read everything, so something may be missing.",
   "reason.problems": "The last check had problems: {accounts}.",
   "reason.refused": "The provider refused a recent request for {account}.",
   "reason.refused_until": "The provider refused a recent request for {account}. Automatic checks are paused until {moment}.",

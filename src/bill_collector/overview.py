@@ -1,9 +1,10 @@
 """What every output shows, worked out from the stored data.
 
 A total always says how far it can be trusted: ``complete``, ``stale`` (includes old data)
-or ``incomplete`` (an account has never been read in full, or something is unknown or
-unexplained). Status and totals rules live in :mod:`bill_collector.domain.bills`. Results
-are plain values with no formatting or translated text.
+or ``incomplete`` (an account has never been read in full, a check since its last success did
+not read everything, or something is unknown or unexplained). Status and totals rules live in
+:mod:`bill_collector.domain.bills`. Results are plain values with no formatting or translated
+text.
 """
 
 from collections import Counter, defaultdict
@@ -146,7 +147,8 @@ class AccountView:
     """An account as far as one household is concerned.
 
     ``stale`` is about the account's last success; ``completeness`` also covers its stale
-    locations, old and unknown amounts. No ``locations`` means that none were ever found.
+    locations, old and unknown amounts. ``partial`` means that a check did not read
+    everything and none has succeeded since. No ``locations`` means that none were ever found.
     """
 
     id: str
@@ -156,6 +158,7 @@ class AccountView:
     state: AccountState
     completeness: Completeness
     stale: bool
+    partial: bool
     last_success: datetime | None
     last_outcome: RunOutcome | None
     next_step: NextStep
@@ -607,7 +610,8 @@ def _account(
     unknown = not locations or any(
         location.nothing_known or location.balance_unexplained for location in locations
     )
-    if last_success is None or amounts.incomplete or unknown:
+    partial = account.id in records.partial
+    if last_success is None or partial or amounts.incomplete or unknown:
         completeness = Completeness.INCOMPLETE
     else:
         completeness = Completeness.STALE if old else Completeness.COMPLETE
@@ -619,6 +623,7 @@ def _account(
         state=account.state,
         completeness=completeness,
         stale=stale,
+        partial=partial,
         last_success=last_success,
         last_outcome=records.last_outcome.get(account.id),
         next_step=_next_step(account, records),

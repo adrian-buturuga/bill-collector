@@ -58,7 +58,7 @@
       <li>{{ account.label }}, <bdi>{{ location.label|clean }}</bdi>:
         <span class="note">{{ t("mismatch.balance") }} <span class="amount">{{ t.amount(location.balance.minor, location.balance.currency) }}</span>
           {%- if location.balance_from %} ({{ t("mismatch.balance_from", moment=t.moment(location.balance_from)) }}){% endif %}</span>
-        <span class="note">{{ t("mismatch.bills_now") }} {{ money(location.amounts.due_now, t("data.none")) }}</span>
+        <span class="note">{{ t("mismatch.bills_now") }} {{ money(location.amounts.due_now, t("data.none_known" if account.partial else "data.none")) }}</span>
         {% if location.amounts.upcoming %}
         <span class="note">{{ t("mismatch.bills_later") }} {{ money(location.amounts.upcoming, "") }}</span>
         {% endif %}

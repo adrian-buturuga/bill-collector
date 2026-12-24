@@ -1650,3 +1650,81 @@ def test_the_reason_about_a_dropped_address_leads_to_the_action(
     [line] = [item for item in reasons.split("<li>") if "no longer reported" in item]
     assert 'href="/accounts"' in line
     assert reasons.count("href=") == 1
+
+
+# A check that did not read everything
+
+
+SHORT_EN = "could not read everything, so something may be missing"
+SHORT_RO = "nu a putut citi totul, așa că poate lipsi ceva"
+
+
+def part_read(home: Home, *facts: LocationFacts, connector: str = "simulated") -> str:
+    """An account that owes nothing as far as is known, after a check that missed something."""
+    account = home.account(home.household(), "Engie", *facts, connector=connector)
+    home.check(account, NOW, *facts, outcome=RunOutcome.PARTIAL)
+    return account
+
+
+@pytest.mark.parametrize(
+    ("language", "reason", "forbidden", "badge"),
+    [
+        ("en", SHORT_EN, ("Nothing to pay", "None", "Data complete"), "Data incomplete"),
+        ("ro", SHORT_RO, ("Nimic de plată", "Date complete"), "Date incomplete"),
+    ],
+)
+def test_after_a_partial_check_nothing_is_said_to_be_nothing(
+    home: Home,
+    browser: Browser,
+    language: str,
+    reason: str,
+    forbidden: tuple[str, ...],
+    badge: str,
+) -> None:
+    part_read(home, place("Main", PAID, balance=ron(0)))
+    page = browser.get(f"/?lang={language}")
+    totals = part(page, "totals")
+    assert badge in totals
+    for text in forbidden:
+        assert text not in totals
+    assert reason in part(page, "reasons")
+
+
+@pytest.mark.parametrize("outcome", [RunOutcome.FAILED, RunOutcome.INTERRUPTED])
+def test_the_reason_stays_until_a_check_succeeds(
+    home: Home, browser: Browser, outcome: RunOutcome
+) -> None:
+    facts = place("Main", balance=ron(0))
+    account = part_read(home, facts)
+    home.check(account, NOW, outcome=outcome)
+    assert SHORT_EN in part(browser.get("/"), "reasons")
+    home.check(account, NOW, facts)
+    page = browser.get("/")
+    assert SHORT_EN not in words(page)
+    assert "Nothing to pay" in part(page, "totals")
+
+
+def test_partial_checks_for_two_days_show_both_the_age_and_what_is_missing(
+    home: Home, browser: Browser
+) -> None:
+    facts = place("Main", balance=ron(0))
+    account = home.account(home.household(), "Engie", facts, checked=NOW - timedelta(hours=49))
+    home.check(account, NOW, facts, outcome=RunOutcome.PARTIAL)
+    page = browser.get("/")
+    assert "Data incomplete" in part(page, "totals")
+    found = part(page, "reasons")
+    assert "Engie has old data" in found and SHORT_EN in found
+
+
+def test_a_partial_account_that_is_switched_off_says_both(home: Home, browser: Browser) -> None:
+    part_read(home, place("Main", balance=ron(0)), connector="gone")
+    page = browser.get("/")
+    found = part(page, "reasons")
+    assert "switched off" in found and SHORT_EN in found
+    assert "Nothing to pay" not in part(page, "totals")
+
+
+def test_a_mismatch_beside_a_partial_check_names_no_nothing(home: Home, browser: Browser) -> None:
+    part_read(home, place("Main", balance=ron(500)), place("Other", PAID, balance=ron(700)))
+    warning = part(browser.get("/"), "mismatch")
+    assert "None known" in warning and "None" not in warning.replace("None known", "")

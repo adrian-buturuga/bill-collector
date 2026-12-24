@@ -188,6 +188,9 @@ def _account_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str
         elif account.stale:
             moment = t.moment(account.last_success)
             reasons.append(t("reason.stale_account", account=label, moment=moment))
+        # Besides its age; the reason for no address says as much already.
+        if account.partial and not _found_no_address(account):
+            reasons.append(t("reason.partial", account=label))
     return reasons
 
 

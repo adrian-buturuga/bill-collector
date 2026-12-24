@@ -238,6 +238,7 @@
   "reason.not_checked_yet": "Neverificate încă de la ultima conectare: {accounts}.",
   "reason.nothing_given": "Furnizorul nu a comunicat nici facturi, nici un sold pentru {location} ({account}), așa că nu se știe dacă este ceva de plată.",
   "reason.old_amount": "Furnizorul nu mai comunică cât este de plată pentru {location} ({account}). Ultima sumă este din {moment}.",
+  "reason.partial": "Ultima verificare a contului {account} care a primit răspuns nu a putut citi totul, așa că poate lipsi ceva.",
   "reason.problems": "Ultima verificare a avut probleme: {accounts}.",
   "reason.refused": "Furnizorul a refuzat o cerere recentă pentru {account}.",
   "reason.refused_until": "Furnizorul a refuzat o cerere recentă pentru {account}. Verificările automate sunt oprite până la {moment}.",

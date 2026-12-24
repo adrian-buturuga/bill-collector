@@ -49,7 +49,7 @@ from bill_collector.overview import (
 from bill_collector.runner import Runner
 from bill_collector.storage.repo import Dismissed, Repo, open_database
 from bill_collector.vault import Vault
-from bill_collector.web.present import due_text
+from bill_collector.web.present import due_text, nothing_text
 
 START = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 LIMIT = timedelta(hours=48)
@@ -768,6 +768,15 @@ def assert_certainty(
         again(remaining=None),
     ]
 )
+# Nothing is owed as far as is known, but the last check did not read everything.
+@example(
+    [
+        first(balance=ron(0)),
+        Check(DAY, (LocationFacts("one", "one", (), ron(0)),), complete=False),
+        Check(DAY, None, complete=True),
+        first(balance=ron(0)),
+    ]
+)
 @given(sequence=st.lists(steps, min_size=4, max_size=10))
 def test_a_reported_debt_is_never_lost(world: World, sequence: list[Step]) -> None:
     play(world, sequence)
@@ -976,9 +985,37 @@ def mark_one(world: World, known: dict[str, LocationHistory], step: Mark) -> Non
         history.marked_after = len(history.reports) if step.paid else None
 
 
-def assert_shown(
-    world: World, known: dict[str, LocationHistory], last_success: datetime | None
-) -> None:
+def assert_missing_is_told(short: bool, account: AccountView, overview: Overview) -> None:
+    """After a check that did not read everything, nothing is called complete or nothing."""
+    assert account.partial == short
+    if not short:
+        return
+    [household] = overview.households
+    for part in (account, household):
+        assert part.completeness is Completeness.INCOMPLETE
+    assert overview.completeness is Completeness.INCOMPLETE
+    assert due_text(overview.total, overview.completeness) != "data.nothing_to_pay"
+    assert nothing_text(overview.total, overview.completeness) == "data.unknown"
+
+
+@dataclass(frozen=True)
+class Checks:
+    """What the checks so far amount to."""
+
+    last_success: datetime | None = None
+    # The last check that got an answer did not read everything.
+    short: bool = False
+
+    def after(self, check: Check, now: datetime) -> "Checks":
+        """One that fails says nothing either way."""
+        if check.locations is None:
+            return self
+        if check.locations and check.complete:
+            return Checks(now)
+        return Checks(self.last_success, short=True)
+
+
+def assert_shown(world: World, known: dict[str, LocationHistory], checks: Checks) -> None:
     """Compare the overview with what is known."""
     overview = build_overview(world.repo, world.now)
     [account] = overview.households[0].accounts
@@ -996,7 +1033,8 @@ def assert_shown(
             counted[name] = place.as_counted
             assert_debts_are_told(counted[name], view, account)
     assert_totals_add_up(views.values(), overview)
-    assert_certainty(counted, bool(known), overview, last_success, world.now)
+    assert_certainty(counted, bool(known), overview, checks.last_success, world.now)
+    assert_missing_is_told(checks.short, account, overview)
 
 
 def play(world: World, sequence: list[Step], *, unique: bool = False) -> None:
@@ -1006,7 +1044,7 @@ def play(world: World, sequence: list[Step], *, unique: bool = False) -> None:
     """
     world.provider.manifest = replace(Provider.manifest, unique_bill_ids=unique)
     known: dict[str, LocationHistory] = {}
-    last_success: datetime | None = None
+    checks = Checks()
     last = Check(timedelta(), (), complete=True)
     with world.account() as account_id:
         for step in sequence:
@@ -1025,9 +1063,9 @@ def play(world: World, sequence: list[Step], *, unique: bool = False) -> None:
                 for report in check.locations or ():
                     place = known.setdefault(report.provider_location_id, LocationHistory())
                     place.hear(report, world.now)
+                checks = checks.after(check, world.now)
                 if check.locations and check.complete:
-                    last_success = world.now
                     given = {report.provider_location_id for report in check.locations}
                     for name in known.keys() - given:
                         known[name].missed = True
-            assert_shown(world, known, last_success)
+            assert_shown(world, known, checks)
