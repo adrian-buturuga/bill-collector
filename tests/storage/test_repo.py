@@ -1,8 +1,11 @@
 import logging
+import mmap
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -17,10 +20,11 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Engine, create_engine, func, insert, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
+from bill_collector.storage import repo as repo_module
 from bill_collector.storage.repo import (
     Account,
     AccountState,
@@ -882,3 +886,39 @@ def test_old_sessions_are_deleted(repo: Repo) -> None:
     repo.delete_old_sessions(NOW - hour, NOW)
     left = [name for name in ("created long ago", "unused", "current") if repo.get_session(name)]
     assert left == ["current"]
+
+
+CRASH = """
+import os, sys
+from pathlib import Path
+from bill_collector.storage.repo import Repo, open_database
+Repo(open_database(Path(sys.argv[1]))).add_household("Home")
+os._exit(1)
+"""
+
+
+@pytest.fixture
+def mapped(tmp_path: Path) -> Iterator[mmap.mmap]:
+    """What a crashed process leaves, with its shared memory still in use for a moment."""
+    subprocess.run([sys.executable, "-c", CRASH, str(tmp_path / "data")], check=False, timeout=60)
+    with (tmp_path / "data" / "bill-collector.db-shm").open("r+b") as file:
+        memory = mmap.mmap(file.fileno(), 0)
+    yield memory
+    memory.close()
+
+
+def test_opening_waits_for_a_crashed_process_to_let_go(tmp_path: Path, mapped: mmap.mmap) -> None:
+    release = threading.Timer(0.5, mapped.close)
+    release.start()
+    engine = open_database(tmp_path / "data")
+    release.join()
+    assert [household.name for household in Repo(engine).list_households()] == ["Home"]
+    engine.dispose()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to shrink a mapped file")
+@pytest.mark.usefixtures("mapped")
+def test_opening_does_not_wait_forever(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(repo_module, "_LET_GO_SECONDS", 0.3)
+    with pytest.raises(OperationalError, match="disk I/O error"):
+        open_database(tmp_path / "data")

@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sys
+import time
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
@@ -39,7 +40,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.sql.dml import Delete, Update
 
 from bill_collector.domain.bills import BillFacts, LocationFacts
@@ -59,6 +60,7 @@ from bill_collector.storage.tables import (
 from bill_collector.storage.tables import meta as meta_table
 
 _DATABASE = "bill-collector.db"
+_LET_GO_SECONDS = 5.0
 _log = logging.getLogger(__name__)
 
 # Names in the meta table.
@@ -945,12 +947,32 @@ def migration_config() -> Config:
     return config
 
 
+def _connect_first(engine: Engine) -> None:
+    """Connect, giving a process that just crashed a moment to let go of the database.
+
+    Windows refuses to shrink SQLite's shared memory while a dying process still maps it.
+    Nothing has been changed at that point, so trying again is safe.
+    """
+    deadline = time.monotonic() + _LET_GO_SECONDS
+    while True:
+        try:
+            engine.connect().close()
+        except OperationalError as error:
+            name = getattr(error.orig, "sqlite_errorname", None)
+            if name != "SQLITE_IOERR_TRUNCATE" or time.monotonic() >= deadline:
+                raise
+        else:
+            return
+        time.sleep(0.05)
+
+
 def open_database(data_dir: Path) -> Engine:
     """Open the database in ``data_dir``, creating and migrating it as needed."""
     url = URL.create("sqlite", database=str(_private_database_file(data_dir)))
     engine = sqlite_engine(url)
     config = migration_config()
     try:
+        _connect_first(engine)
         with engine.execution_options(**{IMMEDIATE: True}).connect() as connection:
             config.attributes["connection"] = connection
             command.upgrade(config, "head")
