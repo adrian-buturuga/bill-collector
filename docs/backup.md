@@ -82,7 +82,8 @@ docker compose up -d
 
 - It refuses, and changes nothing, while the program runs or another program has the database
   open, if there is not enough free space, and if the file is damaged, is not a database of Bill
-  Collector, is from a newer version, or holds saved passwords that the key in use does not
+  Collector or holds something that Bill Collector does not create, such as a trigger or another
+  table, is from a newer version, or holds saved passwords that the key in use does not
   open. The message says which.
 - If it fails later, for example because the disk fills up, it says what it left in the data
   folder. Then free some space and run it again.
@@ -102,6 +103,11 @@ or the restored one, never neither. Run the same command again.
 **The password for the page is the one from the backup.** A newer one no longer works. Every
 browser is signed out, also the ones that were signed in when the backup was made. Sign in with
 the password from the backup. If somebody else may know that one, change it under **Settings**.
+
+**An older backup also brings back the older password of a provider**, if you changed it since.
+The next check sends it once. If the provider refuses it, the account pauses until you sign in
+with the current one. Sign in to it right after the restore if you know that the password
+changed.
 
 Do you not know the old password? Use `reset-admin`, see
 [Sign-in is locked](security.md#sign-in-is-locked).

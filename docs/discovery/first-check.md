@@ -71,6 +71,9 @@ nothing more to that provider until you sign in again, and **Health** says **Sig
 not do that yet: report the message and wait for an answer. You can go on with the other
 provider.
 
+A message that the sign-in worked but **no check could start yet** is not a failure. Use **Check
+now** a few minutes later.
+
 ## Compare
 
 For each provider, put the **Overview** and **Bills** pages beside the provider's app: how many
@@ -98,11 +101,15 @@ amounts. If **Health** does not say **Working**, copy what stands there after **
 ## The next day
 
 Leave the program running, or start it again with the last command above (no token this time).
-In a new window, first repeat what you did for the window before: remove a listed setting again,
+A new window must be opened in the program's folder, as under [Start](#start). In it, first
+repeat what you did for the window before: remove a listed setting again,
 and set `BILL_COLLECTOR_PORT` again if you used 8090.
 The check runs between 06:00 and 09:00 Romanian time, or right after the start if the program
 was not running then. **Health** shows for each account a **Last check** of today. Do not press
 **Check now** first, or you will not know.
+
+If **Health** does not say **Working** then, or on a later day, copy what stands there after
+**State** and **Problem**, and do not sign in again until you have an answer.
 
 ## After paying a PPC bill
 

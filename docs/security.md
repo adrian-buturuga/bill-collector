@@ -62,7 +62,7 @@ Windows Credential Manager was tried by hand; the automated tests use a stand-in
 ## Reviews
 
 Each milestone ends with a security review. See the [threat model](threat-model.md) and the
-[review of M1](security/2026-m1-review.md).
+reviews of [M1](security/2026-m1-review.md) and [M2](security/2026-m2-review.md).
 
 ## Report a problem
 
