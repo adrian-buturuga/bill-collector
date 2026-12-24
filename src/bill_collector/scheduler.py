@@ -1,7 +1,8 @@
 """When each account is checked.
 
 Too often may get the owner blocked and never means missed bills, so: one check a day at a
-time of the account's own, a few retries after a temporary failure, distance from a provider
+time of the account's own, a few retries after a temporary failure, only one after an answer
+that was not understood, distance from a provider
 that has refused us, and nothing for an account that waits for its owner or whose provider is
 switched off. A check that the login limit stopped is made once the limit allows it, or once a
 session has been saved; until then asking for one does not start it either.
@@ -114,6 +115,16 @@ def _temporary(run: CheckRun) -> bool:
     return run.outcome is not RunOutcome.OK
 
 
+def _not_understood(run: CheckRun) -> bool:
+    """Whether an answer came that was not understood, or not in full.
+
+    That is rarely gone within the hour, and each repeat may send the password again.
+    """
+    if run.outcome is RunOutcome.PARTIAL:
+        return True
+    return run.outcome is RunOutcome.FAILED and run.category == ErrorCategory.FORMAT_CHANGED
+
+
 def _over(run: CheckRun) -> datetime:
     """When a run ended, or its start if the recorded end cannot be right."""
     finished = run.finished_at
@@ -153,7 +164,10 @@ def _retry_due(attempts: Sequence[CheckRun], now: datetime) -> bool:
     last = max(attempts, key=_started)
     if len(attempts) > len(_RETRIES) or not _temporary(last):
         return False
-    return now >= _over(last) + _RETRIES[len(attempts) - 1]
+    if not _not_understood(last):
+        return now >= _over(last) + _RETRIES[len(attempts) - 1]
+    # Only the first such answer of a slot is followed by another attempt.
+    return sum(map(_not_understood, attempts)) == 1 and now >= _over(last) + _RETRIES[0]
 
 
 def _check_due(

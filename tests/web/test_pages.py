@@ -1668,22 +1668,27 @@ def test_a_refusal_to_stop_counting_says_when_it_is_possible(
     assert all(item in text for item in said), text
 
 
-@pytest.mark.parametrize("outcome", [RunOutcome.INTERRUPTED, RunOutcome.RUNNING])
+@pytest.mark.parametrize(
+    "outcomes",
+    [(RunOutcome.INTERRUPTED,), (RunOutcome.RUNNING,), (RunOutcome.INTERRUPTED, RunOutcome.FAILED)],
+    ids=["interrupted", "running", "interrupted, then failed"],
+)
 @pytest.mark.parametrize(
     ("language", "said"),
     [
-        ("en", "interrupted or is still running, so this address cannot be left out yet"),
-        ("ro", "a fost întreruptă sau este încă în curs, așa că adresa nu poate fi încă"),
+        ("en", "A recent check was interrupted or is still running, so this address cannot be"),
+        ("ro", "O verificare recentă a fost întreruptă sau este încă în curs, așa că adresa"),
     ],
 )
 def test_the_accounts_page_says_why_an_address_cannot_be_left_out_yet(
-    home: Home, browser: Browser, outcome: RunOutcome, language: str, said: str
+    home: Home, browser: Browser, outcomes: tuple[RunOutcome, ...], language: str, said: str
 ) -> None:
     account, location = gone(home)
     assert said not in words(browser.get(f"/accounts?lang={language}"))
-    run = home.repo.start_run(account, NOW)
-    if outcome is not RunOutcome.RUNNING:
-        home.repo.finish_run(run, outcome, None, 0, NOW)
+    for outcome in outcomes:
+        run = home.repo.start_run(account, NOW)
+        if outcome is not RunOutcome.RUNNING:
+            home.repo.finish_run(run, outcome, None, 0, NOW)
     page = browser.get(f"/accounts?lang={language}")
     assert words(page).count(said) == 1  # for the address that was not found only
     assert stop_page(account, location) not in page.text

@@ -255,11 +255,11 @@ def test_no_keep_alive_for_six_hours_after_a_refused_check(category: ErrorCatego
 
 TEMPORARY = [
     (RunOutcome.FAILED, ErrorCategory.PROVIDER_UNAVAILABLE),
-    (RunOutcome.FAILED, ErrorCategory.FORMAT_CHANGED),
     (RunOutcome.FAILED, None),
-    (RunOutcome.PARTIAL, None),
     (RunOutcome.INTERRUPTED, None),
 ]
+# An answer that was not understood, or not in full.
+NOT_UNDERSTOOD = [(RunOutcome.FAILED, ErrorCategory.FORMAT_CHANGED), (RunOutcome.PARTIAL, None)]
 
 
 @pytest.mark.parametrize(("outcome", "category"), TEMPORARY)
@@ -274,6 +274,50 @@ def test_temporary_failures_retry_three_times(
         runs.insert(0, run(due, outcome, category, took=MINUTE))
     assert decide(runs, runs[0].started_at + 10 * HOUR) is None
     assert decide(runs, SLOT + DAY) == "check"
+
+
+@pytest.mark.parametrize(("outcome", "category"), NOT_UNDERSTOOD)
+def test_an_answer_that_was_not_understood_is_repeated_once(
+    outcome: RunOutcome, category: ErrorCategory | None
+) -> None:
+    runs = [run(SLOT, outcome, category, took=MINUTE)]
+    due = SLOT + 6 * MINUTE
+    assert decide(runs, due - timedelta(seconds=1)) is None
+    assert decide(runs, due) == "check"
+    runs.insert(0, run(due, outcome, category, took=MINUTE))
+    assert decide(runs, due + 10 * HOUR) is None
+    assert decide(runs, SLOT + DAY) == "check"
+
+
+DOWN = (RunOutcome.FAILED, ErrorCategory.PROVIDER_UNAVAILABLE)
+UNREADABLE = (RunOutcome.FAILED, ErrorCategory.FORMAT_CHANGED)
+PARTLY = (RunOutcome.PARTIAL, None)
+
+
+@pytest.mark.parametrize(
+    ("results", "minutes"),
+    [
+        # The minutes after the last of the results at which it is repeated, if it is.
+        ([DOWN, PARTLY], 5),
+        ([DOWN, DOWN, UNREADABLE], 5),
+        ([PARTLY, DOWN], 15),
+        ([UNREADABLE, DOWN, DOWN], 45),
+        ([PARTLY, DOWN, UNREADABLE], None),
+        ([UNREADABLE, PARTLY], None),
+        ([DOWN, DOWN, DOWN, PARTLY], None),
+    ],
+)
+def test_results_of_both_kinds_in_one_slot(
+    results: list[tuple[RunOutcome, ErrorCategory | None]], minutes: int | None
+) -> None:
+    runs = [run(SLOT + n * HOUR, *result) for n, result in enumerate(results)]
+    runs.reverse()
+    last = runs[0].started_at
+    if minutes is None:
+        assert decide(runs, last + 10 * HOUR) is None
+    else:
+        assert decide(runs, last + minutes * MINUTE - timedelta(seconds=1)) is None
+        assert decide(runs, last + minutes * MINUTE) == "check"
 
 
 @pytest.mark.parametrize(
@@ -625,6 +669,18 @@ def test_the_loop_stops_retrying_after_four_attempts(world: World) -> None:
         await world.finish(task)
 
     play(world, script)
+
+
+def test_the_next_check_is_announced_as_it_is_repeated(world: World) -> None:
+    account_id = world.account("first")
+    today = slot_for(account_id, date(2026, 12, 24), *WINDOW)
+    tomorrow = slot_for(account_id, date(2026, 12, 25), *WINDOW)
+    world.time.now = today
+    record(world, account_id, today, outcome=RunOutcome.PARTIAL)
+    assert world.scheduler.next_check(account_id) == today + 5 * MINUTE
+    record(world, account_id, today + 5 * MINUTE, outcome=RunOutcome.PARTIAL)
+    world.time.now = today + 6 * MINUTE
+    assert world.scheduler.next_check(account_id) == tomorrow
 
 
 def test_it_looks_every_thirty_seconds(world: World) -> None:

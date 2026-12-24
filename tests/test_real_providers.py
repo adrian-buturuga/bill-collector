@@ -1,7 +1,7 @@
 """PPC and Engie together through the whole application, as an owner uses it.
 
-The real pages, scheduler, runner, database and HTTP client with its host restrictions. Only
-what would leave the machine is answered here, with invented replies, and the clock is ours.
+The real pages, scheduler, runner, database and HTTP client. Only what would leave the machine
+is answered here, with invented replies, and the clock is ours.
 """
 
 import asyncio
@@ -17,6 +17,8 @@ import pytest
 import test_engie as engie
 import test_ppc as ppc
 from website import Browser, Site, csrf_in, open_site, part, words
+
+from bill_collector.connectors import engie as engie_connector
 
 PASSWORDS = {"ppc": ppc.PASSWORD, "engie": engie.PASSWORD}
 ROMANIA = ZoneInfo("Europe/Bucharest")
@@ -218,6 +220,43 @@ def test_two_providers_over_several_days(app: App) -> None:
     assert app.day(27) == ONCE
     assert_totals(app, home="50.50", parents="200.00", both="250.50")
     assert app.providers.passwords == Counter(ppc=5, engie=5)
+
+
+@pytest.mark.parametrize(
+    "unpaid",
+    [
+        # A document of no address that is known: the check does not read everything.
+        ppc.rows([{"documentList": {"Row": [ppc.document(7, paymentCode="555")]}}]),
+        # An error beside the empty list: the answer is not understood.
+        {"Rows": "", "message": "try later"},
+    ],
+    ids=["partial", "format changed"],
+)
+def test_an_answer_that_is_not_understood_is_asked_for_twice(app: App, unpaid: ppc.Row) -> None:
+    set_up(app)
+    app.providers.ppc.unpaid = unpaid
+    app.providers.ppc.calls.clear()
+    # The session of the first of the two is still good for the second.
+    assert app.day(24) == ONCE
+    assert app.providers.ppc.calls.count(ppc.UNPAID) == 2
+
+
+def test_no_request_leaves_for_a_host_outside_the_manifest(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_up(app)
+    reached: list[str] = []
+    answer = app.providers.handle
+
+    async def handle(transport: object, request: httpx.Request) -> httpx.Response:
+        reached.append(request.url.host)
+        return await answer(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    # A connector that asks somewhere else than it says, here with the password in hand.
+    monkeypatch.setattr(engie_connector, "_URL", "https://elsewhere.invalid/myservices/v1")
+    assert app.day(24) == Counter(ppc=1)
+    assert set(reached) == {"myppc.ppcenergy.ro"}
 
 
 def test_a_provider_that_is_down_altogether(app: App) -> None:
