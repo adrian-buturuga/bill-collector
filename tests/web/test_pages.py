@@ -1652,11 +1652,67 @@ def test_the_reason_about_a_dropped_address_leads_to_the_action(
     assert reasons.count("href=") == 1
 
 
+@pytest.mark.parametrize(
+    ("language", "said"),
+    [
+        ("en", ("complete check that no longer found it", "try again after the next one")),
+        ("ro", ("verificare completă care nu a mai găsit-o", "după următoarea")),
+    ],
+)
+def test_a_refusal_to_stop_counting_says_when_it_is_possible(
+    home: Home, browser: Browser, language: str, said: tuple[str, str]
+) -> None:
+    account, _ = gone(home)
+    refused = browser.get(stop_page(account, home.location(account, "Flat")))
+    text = part(browser.get(f"{refused.headers['location']}&lang={language}"), "notice")
+    assert all(item in text for item in said), text
+
+
+@pytest.mark.parametrize("outcome", [RunOutcome.INTERRUPTED, RunOutcome.RUNNING])
+@pytest.mark.parametrize(
+    ("language", "said"),
+    [
+        ("en", "interrupted or is still running, so this address cannot be left out yet"),
+        ("ro", "a fost întreruptă sau este încă în curs, așa că adresa nu poate fi încă"),
+    ],
+)
+def test_the_accounts_page_says_why_an_address_cannot_be_left_out_yet(
+    home: Home, browser: Browser, outcome: RunOutcome, language: str, said: str
+) -> None:
+    account, location = gone(home)
+    assert said not in words(browser.get(f"/accounts?lang={language}"))
+    run = home.repo.start_run(account, NOW)
+    if outcome is not RunOutcome.RUNNING:
+        home.repo.finish_run(run, outcome, None, 0, NOW)
+    page = browser.get(f"/accounts?lang={language}")
+    assert words(page).count(said) == 1  # for the address that was not found only
+    assert stop_page(account, location) not in page.text
+    home.check(account, NOW, NEW_ID)
+    page = browser.get(f"/accounts?lang={language}")
+    assert said not in words(page) and stop_page(account, location) in page.text
+
+
+def test_the_romanian_confirmation_says_the_address_will_be_unknown(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Main", balance=ron(500)), checked=NOW - 2 * HOUR
+    )
+    home.check(account, NOW - HOUR, place("Main"))
+    path = stop_page(account, home.location(account, "Main"), "balance")
+    asked = words(browser.get(f"{path}?lang=ro"))
+    assert "Situația ei va apărea apoi ca necunoscută, nu ca plătită." in asked
+
+
 # A check that did not read everything
 
 
 SHORT_EN = "could not read everything, so something may be missing"
 SHORT_RO = "nu a putut citi totul, așa că poate lipsi ceva"
+IF_IT_LASTS = {
+    "en": "If this lasts, compare with the provider's own site or app.",
+    "ro": "Dacă situația persistă, comparați cu site-ul sau aplicația furnizorului.",
+}
 
 
 def part_read(home: Home, *facts: LocationFacts, connector: str = "simulated") -> str:
@@ -1687,7 +1743,8 @@ def test_after_a_partial_check_nothing_is_said_to_be_nothing(
     assert badge in totals
     for text in forbidden:
         assert text not in totals
-    assert reason in part(page, "reasons")
+    found = part(page, "reasons")
+    assert reason in found and IF_IT_LASTS[language] in found
 
 
 @pytest.mark.parametrize("outcome", [RunOutcome.FAILED, RunOutcome.INTERRUPTED])

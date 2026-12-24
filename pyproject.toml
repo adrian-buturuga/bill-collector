@@ -90,8 +90,9 @@ plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# The discovery scripts are run as files, not installed.
-pythonpath = ["tools", "tools/dast", "tools/discovery"]
+# The discovery scripts are run as files, not installed. A test in tests/ itself also uses the
+# helpers of the web and connector tests.
+pythonpath = ["tools", "tools/dast", "tools/discovery", "tests/web", "tests/connectors"]
 # The image tests build and start containers, which takes minutes: python -m uv run nox -s image
 addopts = ["--strict-markers", "--strict-config", "-m", "not image"]
 markers = ["image: builds the Docker image and starts containers"]

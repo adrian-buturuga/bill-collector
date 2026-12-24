@@ -46,6 +46,8 @@
     {{ count_again(account.id, shown) }}
     {% elif shown.vanished %}
     <span class="note warn">{{ t("dismiss.vanished") }}</span>
+    {% elif shown.held_back %}
+    <span class="note warn">{{ t("dismiss.held_back") }}</span>
     {% endif %}
     {% if dismissible(shown, "location") or dismissible(shown, "balance") %}
     <p class="links">

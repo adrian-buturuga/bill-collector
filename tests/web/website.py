@@ -6,7 +6,7 @@ during later requests, as on a real server.
 
 import asyncio
 import re
-from collections.abc import Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from html import unescape
@@ -106,8 +106,18 @@ class Browser:
 class Site:
     """One installation. ``now`` is its clock."""
 
-    def __init__(self, repo: Repo, settings: Settings, loop: asyncio.Runner) -> None:
+    def __init__(
+        self,
+        repo: Repo,
+        settings: Settings,
+        loop: asyncio.Runner,
+        providers: Collection[str] = (),
+    ) -> None:
+        """``providers`` names the real ones to offer beside the simulated ones."""
         self.now = NOW
+        self.providers = providers
+        # How the scheduler waits between two looks.
+        self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
         self.loop = loop
         self.repo = repo
         self.settings = settings
@@ -119,11 +129,18 @@ class Site:
         def clock() -> datetime:
             return self.now
 
-        registry = Registry(enable_simulated=True, providers=())
+        registry = Registry(enable_simulated=True, providers=self.providers)
         vault = Vault(self.repo, KEY, clock)
         runner = Runner(self.repo, vault, registry, clock, Attempts(clock))
         window = (self.settings.window_start, self.settings.window_end)
-        scheduler = Scheduler(runner, self.repo, registry, clock, window=window)
+        scheduler = Scheduler(
+            runner,
+            self.repo,
+            registry,
+            clock,
+            window=window,
+            sleep=lambda seconds: self.sleep(seconds),
+        )
         services = Services(
             repo=self.repo,
             vault=vault,
@@ -159,13 +176,15 @@ KEY = generate_key()
 
 
 @contextmanager
-def open_site(tmp_path: Path, *, admin: bool = True, **settings: Any) -> Iterator[Site]:
+def open_site(
+    tmp_path: Path, *, admin: bool = True, providers: Collection[str] = (), **settings: Any
+) -> Iterator[Site]:
     engine = open_database(tmp_path)
     try:
         repo = Repo(engine)
         if admin:
             repo.create_admin(RIGHT_HASH, NOW)
         with asyncio.Runner() as loop:
-            yield Site(repo, Settings(data_dir=tmp_path, **settings), loop)
+            yield Site(repo, Settings(data_dir=tmp_path, **settings), loop, providers)
     finally:
         engine.dispose()

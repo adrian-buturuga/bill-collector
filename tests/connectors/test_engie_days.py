@@ -306,6 +306,16 @@ def test_a_listed_credit_note_is_no_missing_debt(world: World) -> None:
     assert world.places()["2"].balance == Money(0, "RON")
 
 
+def test_a_credit_does_not_count_among_the_amounts_the_bills_name(world: World) -> None:
+    note = bill(3, total="-50.00", unpaid="-50.00")
+    world.provider.history = {1: [unpaid(1), note]}
+    world.provider.owe((8001, unpaid(1)), (8001, note))
+    # Below what the bill names, above what it and the credit make together.
+    world.provider.total = "75.00"
+    for days_later in (1, 3):
+        step(world, OWED, days=days_later)
+
+
 def test_a_fee_that_no_bill_names_stays_incomplete(world: World) -> None:
     two_addresses_settled(world)
     world.provider.total = "12.00"

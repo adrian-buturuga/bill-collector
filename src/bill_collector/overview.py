@@ -117,7 +117,8 @@ class LocationView:
     on, last given then. ``nothing_known`` means it never gave a bill or a balance, and
     ``balance_unexplained`` that the balance is higher than the known bills account for.
 
-    ``vanished`` means that a later check which read everything did not report the location.
+    ``vanished`` means that a later check which read everything did not report the location,
+    and ``held_back`` that it would, were no check after that one running or interrupted.
     If the owner ``dismissed`` it, it adds nothing to any total and nothing about it needs
     attention; a dismissed balance is left out as if the provider had never given one.
     ``left_out`` is then what a dismissed location would add, and ``left_out_unsure`` says that
@@ -140,6 +141,7 @@ class LocationView:
     dismissed: Dismissed | None
     left_out: dict[str, int] | None = None
     left_out_unsure: bool = False
+    held_back: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,7 +259,7 @@ def month_view(
             grouped.bills[location.id],
             now,
             today,
-            vanished=_vanished(records, grouped, location, now),
+            vanished=_vanished(records.full_reports, grouped, location, now),
         ).bills
         if row.bill_id in of_month
     ]
@@ -279,7 +281,7 @@ def location_view(records: Records, location_id: str, now: datetime) -> Location
         grouped.bills[location.id],
         now,
         today_in_bucharest(now),
-        vanished=_vanished(records, grouped, location, now),
+        vanished=_vanished(records.full_reports, grouped, location, now),
     )
 
 
@@ -367,13 +369,15 @@ def stop_counting(
     return result
 
 
-def _vanished(records: Records, grouped: "_Grouped", location: Location, now: datetime) -> bool:
+def _vanished(
+    reports: dict[str, datetime], grouped: "_Grouped", location: Location, now: datetime
+) -> bool:
     """Whether the last check that read everything came later and did not report the location.
 
     Such a check reports at least one address, so another one must be dated at or after its
     start. Otherwise the clock was set back while it ran, and its times prove nothing.
     """
-    checked = records.full_reports.get(location.account_id)
+    checked = reports.get(location.account_id)
     if checked is None or checked > now or location.balance_at is None:
         return False
     return location.balance_at < checked and any(
@@ -633,6 +637,13 @@ def _account(
     )
 
 
+def _held_back(records: Records, grouped: _Grouped, location: Location, now: datetime) -> bool:
+    """Whether only a check that did not come to an end keeps a location from having vanished."""
+    if _vanished(records.full_reports, grouped, location, now):
+        return False
+    return _vanished(records.held_reports, grouped, location, now)
+
+
 def _household(
     records: Records, grouped: _Grouped, household: Household, now: datetime, today: date
 ) -> HouseholdOverview:
@@ -640,14 +651,17 @@ def _household(
     for account in records.accounts:
         here = tuple(
             _open_only(
-                _location(
-                    household,
-                    account,
-                    location,
-                    grouped.bills[location.id],
-                    now,
-                    today,
-                    vanished=_vanished(records, grouped, location, now),
+                replace(
+                    _location(
+                        household,
+                        account,
+                        location,
+                        grouped.bills[location.id],
+                        now,
+                        today,
+                        vanished=_vanished(records.full_reports, grouped, location, now),
+                    ),
+                    held_back=_held_back(records, grouped, location, now),
                 )
             )
             for location in grouped.locations[account.id]

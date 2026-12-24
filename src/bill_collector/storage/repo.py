@@ -276,6 +276,8 @@ class Records:
     partial: frozenset[str]
     # Per account: when its last OK run started, unless the clock was set back since then.
     full_reports: dict[str, datetime]
+    # The same if a later run that is open or was interrupted did not count against it.
+    held_reports: dict[str, datetime]
 
 
 def _new_id() -> str:
@@ -359,26 +361,31 @@ def _last_runs(connection: Connection, *outcomes: RunOutcome) -> Sequence[RowMap
     return connection.execute(select(check_run).where(rowid.in_(newest))).mappings().all()
 
 
-def _full_reports(connection: Connection, runs: Sequence[RowMapping]) -> dict[str, datetime]:
+def _full_reports(
+    connection: Connection, runs: Sequence[RowMapping], *, unfinished_count: bool = True
+) -> dict[str, datetime]:
     """When these OK runs started, except where the clock was, or may have been, set back.
 
     Set back during the run, or during or before a later one, which would date what that one
-    saved too early. A later run that is still open or was interrupted has no end that tells.
+    saved too early. A later run that is still open or was interrupted has no end that tells,
+    so it counts against the run unless ``unfinished_count`` is false.
     """
     later = check_run.alias("later")
     rowid: ColumnClause[int] = literal_column("check_run.rowid")
     later_rowid: ColumnClause[int] = literal_column("later.rowid")
+    reasons = [
+        later.c.started_at < check_run.c.started_at,
+        later.c.finished_at < later.c.started_at,
+        later.c.finished_at < check_run.c.started_at,
+    ]
+    if unfinished_count:
+        reasons.append(later.c.outcome.in_((RunOutcome.RUNNING, RunOutcome.INTERRUPTED)))
     doubtful = (
         select(later.c.id)
         .where(
             later.c.account_id == check_run.c.account_id,
             later_rowid > rowid,
-            or_(
-                later.c.started_at < check_run.c.started_at,
-                later.c.finished_at < later.c.started_at,
-                later.c.finished_at < check_run.c.started_at,
-                later.c.outcome.in_((RunOutcome.RUNNING, RunOutcome.INTERRUPTED)),
-            ),
+            or_(*reasons),
         )
         .exists()
     )
@@ -416,6 +423,7 @@ def _read_records(connection: Connection) -> Records:
             row["account_id"] for row in read if row["outcome"] == RunOutcome.PARTIAL
         ),
         full_reports=_full_reports(connection, succeeded),
+        held_reports=_full_reports(connection, succeeded, unfinished_count=False),
     )
 
 
