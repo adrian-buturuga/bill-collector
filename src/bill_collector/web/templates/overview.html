@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% from "_parts.html" import account_action, badge, bill_line, household_filter, money, notice_line, reason_list, waiting_line with context %}
+{% block title %}{{ t("overview.title") }}{% endblock %}
+{% macro address(slug) %}{{ "/?household=" ~ slug if slug else "/" }}{% endmacro %}
+{% block content %}
+<div id="live">
+  <div class="top">
+    <h1>{{ t("overview.title") }}</h1>
+    {% if last_success %}
+    <p class="hint">{{ t("overview.last_success", moment=t.moment(last_success)) }}</p>
+    {% endif %}
+  </div>
+  {{ notice_line() }}
+  {% if busy %}
+  {{ waiting_line() }}
+  {% endif %}
+  {{ household_filter(address) }}
+  {% if not households %}
+  <div class="empty" id="empty">
+    <p>{{ t("overview.no_households") }}</p>
+    <p><a class="button" href="/accounts">{{ t("overview.add_household") }}</a></p>
+  </div>
+  {% elif view.completeness is none %}
+  <div class="empty" id="empty">
+    <p>{{ t("overview.no_accounts") }}</p>
+    <p><a class="button" href="/accounts">{{ t("overview.add_account") }}</a></p>
+  </div>
+  {% else %}
+  {% set none_text = t(nothing_text(view.total, view.completeness)) %}
+  <dl class="totals" id="totals">
+    <div>
+      <dt>{{ t("overview.this_month", month=t.month(today)) }}</dt>
+      <dd>{{ money(view.total.this_month, none_text) }}</dd>
+    </div>
+    <div>
+      <dt>{{ t("overview.outstanding") }}</dt>
+      <dd>{{ money(view.total.outstanding, none_text) }}
+        {% if overdue %}<span class="note bad">{{ t.count("overview.overdue_bills", overdue) }}</span>{% endif %}
+      </dd>
+    </div>
+    <div class="main">
+      <dt>{{ t("overview.due_now") }}</dt>
+      <dd>{{ money(view.total.due_now, t(due_text(view.total, view.completeness))) }}
+        {{ badge(view.completeness) }}
+      </dd>
+    </div>
+    <div>
+      <dt>{{ t("overview.upcoming") }}</dt>
+      <dd>{{ money(view.total.upcoming, none_text) }}</dd>
+    </div>
+  </dl>
+  {{ reason_list() }}
+  {% if mismatches %}
+  <div class="mismatch" id="mismatch">
+    <p><strong>{{ t("mismatch.title") }}</strong> {{ t("mismatch.explained") }}</p>
+    <ul>
+      {% for account, location in mismatches %}
+      <li>{{ account.label }}, <bdi>{{ location.label|clean }}</bdi>:
+        <span class="note">{{ t("mismatch.balance") }} <span class="amount">{{ t.amount(location.balance.minor, location.balance.currency) }}</span>
+          {%- if location.balance_from %} ({{ t("mismatch.balance_from", moment=t.moment(location.balance_from)) }}){% endif %}</span>
+        <span class="note">{{ t("mismatch.bills_now") }} {{ money(location.amounts.due_now, t("data.none")) }}</span>
+        {% if location.amounts.upcoming %}
+        <span class="note">{{ t("mismatch.bills_later") }} {{ money(location.amounts.upcoming, "") }}</span>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% for household, lines in sections %}
+  <section class="household" id="household-{{ household.slug }}">
+    <div class="top">
+      <h2>{{ household.name }}</h2>
+      {% if household.completeness is not none and sections|length > 1 %}
+      <p class="subtotal">{{ t("overview.due_now") }}
+        {{ money(household.amounts.due_now, t(due_text(household.amounts, household.completeness))) }}
+        {{ badge(household.completeness) }}</p>
+      {% endif %}
+    </div>
+    {% if household.completeness is none %}
+    <p class="hint">{{ t("overview.empty_household") }}</p>
+    {% else %}
+    {% for group in lines %}
+    <div id="{{ household.slug }}-{{ group.key }}">
+      <h3>{{ t(group.title) }}</h3>
+      <ul class="bills">
+        {% for row in group.rows %}
+        {{ bill_line(row) }}
+        {% endfor %}
+        {% for account, location in group.balances %}
+        <li class="bill">
+          <span class="status unpaid">{{ t("balance.status") }}</span>
+          <span class="what"><strong>{{ account.label }}</strong> <bdi>{{ location.label|clean }}</bdi>
+            <span class="note">{{ t("balance.explained") }}</span>
+            {% if location.balance_from %}
+            <span class="note warn">{{ t("balance.kept", moment=t.moment(location.balance_from)) }}</span>
+            {% endif %}</span>
+          <span class="when">{{ t("bill.no_date") }}</span>
+          <span class="sum"><span class="amount">{{ t.amount(location.balance_counted.minor, location.balance_counted.currency) }}</span></span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% else %}
+    <p class="hint">{{ t("overview.no_open_bills") }}</p>
+    {% endfor %}
+    <h3>{{ t("accounts.title") }}</h3>
+    <ul class="accounts">
+      {% for account in household.accounts %}
+      <li>
+        <span class="what"><strong>{{ account.label }}</strong>
+          <span class="note{{ ' warn' if account.state not in ('ok', 'new') }}">{{ t(states[account.state]) }}</span>
+          <span class="note">{{ t("account.data_from", moment=t.moment(account.last_success)) if account.last_success else t("account.never") }}</span>
+        </span>
+        {{ account_action(account.id, account.label, account.state) }}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  {% endfor %}
+  {% endif %}
+</div>
+{% endblock %}

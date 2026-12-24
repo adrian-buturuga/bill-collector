@@ -1,0 +1,11 @@
+name: Idea
+description: Something you would like the app to do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do, and why?
+      description: Without account data, bills or addresses.
+    validations:
+      required: true

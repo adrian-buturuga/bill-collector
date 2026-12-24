@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% from "_forms.html" import field %}
+{% from "_parts.html" import csrf with context %}
+{% block title %}{{ t("delete.title") }}{% endblock %}
+{% block content %}
+<h1>{{ t("delete.title") }}: {{ account.label }}</h1>
+<p>{{ t("delete.explained") }}</p>
+<ul>
+  <li>{{ t("delete.secrets") }}</li>
+  <li>{{ t.count("delete.locations", locations) }}</li>
+  <li>{{ t.count("delete.bills", bills) }}</li>
+  <li>{{ t("delete.history") }}</li>
+</ul>
+<p>{{ t("delete.provider") }}</p>
+<form method="post">
+  {{ csrf() }}
+  {{ field("label", t("delete.type_label", label=account.label), t("delete.wrong_label") if wrong else none) }}
+  <button class="danger">{{ t("delete.submit") }}</button>
+  <a href="/accounts">{{ t("delete.cancel") }}</a>
+</form>
+{% endblock %}

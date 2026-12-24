@@ -1,0 +1,31 @@
+# Local agent scratch and discovery results (may hold personal data)
+.superpowers/
+discovery-output/
+
+# Secrets
+.env
+*.key
+
+# Python and tool output
+.venv/
+__pycache__/
+*.py[cod]
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.nox/
+build/
+dist/
+*.egg-info/
+site/
+
+# Throwaway database of the alembic command
+/alembic-dev.db
+
+# Encryption keys of a local Docker installation, see compose.yaml
+/secrets/

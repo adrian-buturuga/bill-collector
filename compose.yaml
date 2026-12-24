@@ -1,0 +1,144 @@
+# Bill Collector in Docker, reachable from this computer only.
+#
+# FIRST START, in the folder of this file:
+#
+#   1. Build the image:
+#
+#        docker compose build
+#
+#   2. Create the encryption key. It protects the saved passwords and is kept in a file on this
+#      computer, outside the data. Do this once; an existing file is never overwritten.
+#
+#      Windows (PowerShell):
+#
+#        mkdir secrets
+#        docker run --rm -v "${PWD}/secrets:/keys" bill-collector:local create-key --out /keys/bill_collector.key
+#        icacls secrets /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F"
+#
+#      macOS and Linux:
+#
+#        mkdir -m 700 secrets
+#        docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/secrets:/keys" bill-collector:local create-key --out /keys/bill_collector.key
+#        cp -pn secrets/bill_collector.key ~/bill_collector.key.copy
+#        docker run --rm --user 0 -v "$PWD/secrets:/keys" --entrypoint chown bill-collector:local 10001 /keys/bill_collector.key
+#
+#      The third line makes the copy to put in a safe place; afterwards you cannot read the file
+#      yourself any more. It never replaces a copy that is there already (-n). If one is there
+#      from an earlier key, move it elsewhere first, or the new key gets no copy. The last line
+#      gives it to the user of the application (UID 10001), because Docker on Linux keeps the
+#      owner of a file and nobody else may read this one.
+#      (Rootless Docker: use --user 0 in the second line.)
+#
+#      Windows users skip the last line. Copy secrets/bill_collector.key to a safe place too,
+#      under a name that no other copy has.
+#
+#   3. Start it and read the setup token, which is printed only until you have chosen a password:
+#
+#        docker compose up -d
+#        docker compose logs
+#
+#      Then open http://localhost:8080
+#
+# Keep that copy apart from your backups. Without the key the saved passwords are lost; the bills
+# are not.
+#
+# "There is a folder where the key file should be": the application was started before step 2, and
+# Docker created a folder with that name. "docker compose down", remove the empty folder
+# secrets/bill_collector.key, and go on with step 2.
+#
+# LATER ("docker compose down" stops it and keeps the data):
+#
+#   Backup, also while it runs. The key is not in it. The second line replaces a file of the same
+#   name on this computer without asking, so use a new name each time. Restoring: docs/backup.md.
+#
+#        docker compose exec bill-collector bill-collector backup --out /data/backup.db
+#        docker compose cp bill-collector:/data/backup.db ./backup-2026-01-31.db
+#        docker compose exec bill-collector python -c "import os; os.remove('/data/backup.db')"
+#
+#   Forgotten password:
+#
+#        docker compose down
+#        docker compose run --rm bill-collector reset-admin
+#        docker compose up -d
+#        docker compose logs
+#
+#   New encryption key: run the commands of step 2 again, except mkdir and icacls, with
+#   bill_collector_new.key in place of bill_collector.key everywhere, also in the name of the
+#   copy. Windows users again skip the line with chown. The new file has to exist before the next
+#   commands, or the new key would be lost with the container that made it.
+#   Use a name that is not in the folder yet, every time: after the first rotation
+#   bill_collector_new.key is the key in use, so take for example bill_collector_2027-01.key next.
+#   Never delete or rename the file that is named at the end of this file to make room.
+#
+#        docker compose down
+#        docker compose run --rm -v ./secrets/bill_collector_new.key:/run/secrets/new_key:ro bill-collector rotate-key --new-key-file /run/secrets/new_key --use-existing
+#
+#      Change the file name at the end of this file to the new one, and "docker compose up -d".
+#      Keep the old key for as long as you keep older backups, but never use it again otherwise.
+#
+#   Lost key (the file in secrets is missing, damaged or wrong):
+#
+#     First look for the copy of the key, for example ~/bill_collector.key.copy, or
+#     ~/bill_collector_new.key.copy after a rotation. With it nothing is lost. The file to put
+#     back is the one named at the end of this file. If a damaged or wrong file is there, rename
+#     it first; do not delete it. Then, on macOS and Linux, with the name at the end of this file
+#     in place of bill_collector.key everywhere:
+#
+#        docker compose down
+#        cp -pn ~/bill_collector.key.copy secrets/bill_collector.key
+#        docker run --rm --user 0 -v "$PWD/secrets:/keys" --entrypoint chown bill-collector:local 10001 /keys/bill_collector.key
+#        docker compose up -d
+#
+#     On Windows, copy the file back in Explorer, then run "docker compose up -d".
+#
+#     If there is no copy anywhere: create a new key as in step 2, then:
+#
+#        docker compose down
+#        docker compose run --rm bill-collector reset-credentials
+#        docker compose up -d
+#
+# Only "docker compose down --volumes" DELETES the data.
+
+name: bill-collector
+
+services:
+  bill-collector:
+    image: bill-collector:local
+    build: .
+    ports:
+      # Without 127.0.0.1 every device in your network could reach it, unencrypted. For access
+      # from elsewhere put an HTTPS reverse proxy in front of it.
+      - "127.0.0.1:8080:8080"
+    environment:
+      # True because of the port line above. Delete this line if you change the port line.
+      BILL_COLLECTOR_PUBLISHED_LOCALLY: "true"
+      # Invented providers to try the application with:
+      # BILL_COLLECTOR_ENABLE_SIMULATED: "true"
+    secrets:
+      - bill_collector_key
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    # Stopping waits for running checks, so that a renewed login is not lost.
+    stop_grace_period: 30s
+    # It needed at most about 220 MiB in a test with many sign-ins and connections at once. If the
+    # log ends suddenly and "docker inspect" says OOMKilled, raise this, for example to 1g.
+    mem_limit: 512m
+    # At most 30 MB of log. The oldest lines go first.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+
+volumes:
+  data:
+
+secrets:
+  bill_collector_key:
+    file: ./secrets/bill_collector.key

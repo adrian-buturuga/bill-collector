@@ -1,0 +1,15 @@
+# Every built-in rule of Gitleaks, over the whole history.
+[extend]
+useDefault = true
+
+# One false alarm. It is not a secret: the 32 bytes 0, 1, 2 ... 31 as a key, which a test types
+# where a path belongs, to see that it is not shown back. No installation can have it by chance.
+# Allowed only for this rule, this value, in this file, in the one commit that added it.
+[[allowlists]]
+description = "counting bytes as an invented key in a test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+commits = ["f2ec939ae68c017df3d3a6e1818d0444546515cf"]
+paths = ['''^tests/test_config\.py$''']
+regexTarget = "secret"
+regexes = ['''^AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=$''']

@@ -1,0 +1,26 @@
+site_name: Bill Collector
+strict: true
+# Internal design and planning notes are not part of the user documentation.
+exclude_docs: |
+  superpowers/
+nav:
+  - Home: index.md
+  - Install: install.md
+  - Docker: docker.md
+  - Backup and keys: backup.md
+  - Security:
+      - Overview: security.md
+      - Threat model: threat-model.md
+      - Review of M1: security/2026-m1-review.md
+  - Providers: connectors.md
+  - Provider discovery:
+      - Overview: discovery/README.md
+      - PPC: discovery/ppc.md
+      - Engie: discovery/engie.md
+markdown_extensions:
+  - admonition
+# A link to a heading that does not exist fails the build, like a link to a missing page.
+validation:
+  anchors: warn
+  unrecognized_links: warn
+  absolute_links: warn

@@ -1,0 +1,403 @@
+"""One check of one account: get a session, fetch a snapshot, store the result.
+
+A failed sign-in can lock the owner out of their account, so a check signs in at most once
+and refreshes at most once, and an account that needs its owner is left alone. Since the
+result of a sign-in can get lost, the account is marked as waiting for its owner before the
+password is sent. There is one operation at a time per account.
+"""
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from enum import StrEnum, auto
+
+from bill_collector.connectors.base import (
+    Challenge,
+    Connector,
+    ConnectorError,
+    Context,
+    ErrorCategory,
+    Session,
+    SessionExpired,
+    Snapshot,
+)
+from bill_collector.connectors.http import client_for
+from bill_collector.connectors.registry import Registry
+from bill_collector.logs import SafeLogger
+from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
+from bill_collector.vault import Vault, VaultError
+
+_log = logging.getLogger(__name__)
+
+_TIME_LIMIT = timedelta(minutes=5)
+_GRACE = timedelta(seconds=10)
+# Only the owner can get these accounts going again; trying anyway risks a lockout.
+PAUSED = frozenset({AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIRED})
+
+
+class AccountPausedError(RuntimeError):
+    """The account waits for its owner, so it is not checked."""
+
+
+class Refresh(StrEnum):
+    """How a keep-alive went, unless the provider or the way to it failed."""
+
+    DONE = auto()
+    SKIPPED = auto()
+    # The provider no longer takes the session.
+    REFUSED = auto()
+
+
+type KeepAlive = Refresh | ErrorCategory
+
+
+class _UnclearLoginError(Exception):
+    """The password was sent and what became of it is unclear."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+
+@dataclass(frozen=True, slots=True)
+class _Result:
+    """What to record about a check. A ``state`` of ``None`` leaves the account as it is."""
+
+    outcome: RunOutcome
+    state: AccountState | None
+    category: ErrorCategory | None = None
+    bills: int = 0
+    event: str = "check"
+
+
+def _failed(category: ErrorCategory) -> _Result:
+    states = {
+        ErrorCategory.INVALID_CREDENTIALS: AccountState.INVALID_CREDENTIALS,
+        ErrorCategory.ACTION_REQUIRED: AccountState.ACTION_REQUIRED,
+    }
+    return _Result(RunOutcome.FAILED, states.get(category, AccountState.FAILING), category)
+
+
+# Our own fault, not the provider's, so it gets no category.
+_VAULT_FAILED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_vault_error")
+_INTERRUPTED = _Result(RunOutcome.INTERRUPTED, None)
+
+
+def _unexpected(error: Exception) -> _Result:
+    # The log formatter writes the type and our own frames, never the message.
+    _log.error("unexpected error during a check", exc_info=error)
+    return _failed(ErrorCategory.FORMAT_CHANGED)
+
+
+def _unclear_login(error: Exception) -> _Result:
+    """Keep the category, but do not send the password again without the owner."""
+    if isinstance(error, VaultError):
+        result = _VAULT_FAILED
+    elif isinstance(error, ConnectorError):
+        result = _failed(error.category)
+    else:
+        result = _unexpected(error)
+    return replace(result, state=AccountState.ACTION_REQUIRED)
+
+
+async def _finish_within(task: asyncio.Task[None], seconds: float) -> None:
+    """Give a task time to end, however often we are cancelled meanwhile, then stop it."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while not task.done() and (left := deadline - loop.time()) > 0:
+        # The caller is already cancelled and raises that again afterwards.
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait({task}, timeout=left)
+    task.cancel()
+    while not task.done():
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait({task})
+    if not task.cancelled() and (error := task.exception()) is not None:
+        # The formatter writes the type and our own frames, never the message.
+        _log.error("a refresh that outlived a cancellation failed", exc_info=error)
+
+
+def _needs_owner() -> ConnectorError:
+    return ConnectorError(ErrorCategory.ACTION_REQUIRED, "sign_in_needed")
+
+
+class Runner:
+    """Checks accounts and keeps their sessions alive."""
+
+    def __init__(
+        self,
+        repo: Repo,
+        vault: Vault,
+        registry: Registry,
+        clock: Callable[[], datetime],
+        *,
+        limit: timedelta = _TIME_LIMIT,
+        grace: timedelta = _GRACE,
+    ) -> None:
+        """``clock`` returns the time in UTC; ``limit`` bounds a whole check.
+
+        ``grace`` is how long a refresh that has started may still run after a cancellation.
+        """
+        self._repo = repo
+        self._vault = vault
+        self._registry = registry
+        self._clock = clock
+        self._limit = limit.total_seconds()
+        self._grace = grace.total_seconds()
+        self._events = SafeLogger()
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def lock(self, account_id: str) -> asyncio.Lock:
+        """The lock that every operation on this account holds."""
+        return self._locks.setdefault(account_id, asyncio.Lock())
+
+    def recover(self) -> int:
+        """Close the runs a stopped process left open. Call once, before any check."""
+        return self._repo.interrupt_open_runs(self._clock())
+
+    @asynccontextmanager
+    async def operation(self, account_id: str) -> AsyncIterator[tuple[Connector, Context]]:
+        """The connector of an account and a context for it, with the account locked.
+
+        For steps that the owner takes, so a paused account is not refused. Raises
+        :class:`NotFoundError` for an unknown account and ``KeyError`` for an unknown or
+        disabled connector.
+
+        There is no time limit here, and the lock must never be held while waiting for a
+        person: use one operation per sign-in step, each with a timeout.
+        """
+        async with self.lock(account_id):
+            connector = self._registry.get(self._account(account_id).connector)
+            async with self._context(account_id, connector) as ctx:
+                yield connector, ctx
+
+    async def check(self, account_id: str) -> RunOutcome:
+        """Check one account and record how it went.
+
+        Raises :class:`AccountPausedError`, without a run or a request, if the account
+        waits for its owner.
+        """
+        async with self.lock(account_id):
+            account = self._account(account_id)
+            if account.state in PAUSED:
+                raise AccountPausedError("the account waits for its owner")
+            started = self._clock()
+            run_id = self._repo.start_run(account_id, started)
+            # What the check decided counts even if closing the client then fails.
+            decided: list[_Result] = []
+            try:
+                await self._bounded_check(account, decided)
+            except asyncio.CancelledError:
+                # Shutting down says nothing about the account, so its state goes back.
+                interrupted = replace(_INTERRUPTED, state=account.state)
+                self._record_cancelled(account, run_id, started, (decided or [interrupted])[0])
+                raise
+            except TimeoutError:
+                decided.append(_failed(ErrorCategory.PROVIDER_UNAVAILABLE))
+            except Exception as error:
+                decided.append(_unexpected(error))
+            self._record(account, run_id, started, decided[0])
+            return decided[0].outcome
+
+    async def keep_alive(self, account_id: str) -> KeepAlive:
+        """Refresh the stored session, do nothing else, and say how it went."""
+        async with self.lock(account_id):
+            account = self._account(account_id)
+            connector = self._connector(account)
+            if account.state in PAUSED or connector is None:
+                return Refresh.SKIPPED
+            # The account may be deleted while it is being refreshed.
+            with suppress(NotFoundError):
+                return await self._keep_alive(account, connector)
+            return Refresh.SKIPPED
+
+    async def _keep_alive(self, account: Account, connector: Connector) -> KeepAlive:
+        try:
+            refreshed = await self._refresh_stored(account.id, connector)
+        except SessionExpired:
+            # Without a person the others simply sign in again at the next check.
+            if connector.manifest.interactive_login:
+                self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
+                self._note("keep_alive_expired", account)
+            return Refresh.REFUSED
+        except ConnectorError as error:
+            self._note("keep_alive_failed", account, category=error.category)
+            return error.category
+        except TimeoutError:
+            category = ErrorCategory.PROVIDER_UNAVAILABLE
+            self._note("keep_alive_failed", account, category=category)
+            return category
+        except NotFoundError:
+            raise
+        except Exception as error:
+            _log.error("unexpected error during keep-alive", exc_info=error)
+            self._note("keep_alive_failed", account)
+            return ErrorCategory.FORMAT_CHANGED
+        return Refresh.DONE if refreshed else Refresh.SKIPPED
+
+    def _account(self, account_id: str) -> Account:
+        for account in self._repo.list_accounts():
+            if account.id == account_id:
+                return account
+        raise NotFoundError("no such account")
+
+    def _connector(self, account: Account) -> Connector | None:
+        try:
+            return self._registry.get(account.connector)
+        except KeyError:
+            return None
+
+    @asynccontextmanager
+    async def _context(self, account_id: str, connector: Connector) -> AsyncIterator[Context]:
+        def save_session(session: Session) -> None:
+            self._vault.store(account_id, "session", session)
+
+        # A client keeps cookies, so none is shared or reused.
+        async with client_for(connector) as http:
+            yield Context(http=http, log=self._events, now=self._clock, save_session=save_session)
+
+    async def _bounded_check(self, account: Account, decided: list[_Result]) -> None:
+        async with asyncio.timeout(self._limit):
+            connector = self._connector(account)
+            if connector is None:
+                # Waiting for the owner, so that it is not retried every day.
+                decided.append(_failed(ErrorCategory.ACTION_REQUIRED))
+                return
+            async with self._context(account.id, connector) as ctx:
+                decided.append(await self._attempt(account, connector, ctx))
+
+    async def _attempt(self, account: Account, connector: Connector, ctx: Context) -> _Result:
+        """Fetch and store, turning every failure into what to record."""
+        try:
+            snapshot = await self._fetch(account, connector, ctx)
+            return self._store(account.id, snapshot)
+        except ConnectorError as error:
+            return _failed(error.category)
+        except SessionExpired:
+            # A new session that never works may mean the password was not accepted.
+            return _failed(ErrorCategory.ACTION_REQUIRED)
+        except _UnclearLoginError as unclear:
+            return _unclear_login(unclear.error)
+        except VaultError:
+            return _VAULT_FAILED
+        except TimeoutError:
+            return _failed(ErrorCategory.PROVIDER_UNAVAILABLE)
+        except Exception as error:
+            return _unexpected(error)
+
+    async def _fetch(self, account: Account, connector: Connector, ctx: Context) -> Snapshot:
+        session = self._vault.load(account.id, "session")
+        signed_in = session is None
+        if session is None:
+            session = await self._login(account, connector, ctx)
+        try:
+            return await connector.fetch(ctx, session)
+        except SessionExpired:
+            pass
+        try:
+            # The fetch may have replaced the token before it failed.
+            latest = self._vault.load(account.id, "session") or session
+            renewed = await self._renew(connector, ctx, latest)
+            return await connector.fetch(ctx, renewed)
+        except SessionExpired:
+            if signed_in:
+                raise
+        return await connector.fetch(ctx, await self._login(account, connector, ctx))
+
+    async def _login(self, account: Account, connector: Connector, ctx: Context) -> Session:
+        """Sign in with the stored credentials, unless that takes a person."""
+        if connector.manifest.interactive_login:
+            raise _needs_owner()
+        credentials = self._vault.load(account.id, "credentials")
+        if credentials is None:
+            raise _needs_owner()
+        # Committed first: if the result gets lost, the password is not sent again.
+        self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
+        try:
+            session = await connector.login(ctx, credentials)
+        except ConnectorError as error:
+            if error.category is ErrorCategory.FORMAT_CHANGED:
+                raise _UnclearLoginError(error) from None
+            raise
+        except TimeoutError:
+            raise
+        except Exception as error:
+            raise _UnclearLoginError(error) from None
+        if isinstance(session, Challenge):
+            raise _needs_owner()
+        ctx.save_session(session)
+        # The sign-in is on record now, so a kill from here on must not pause the account.
+        self._repo.set_state(account.id, account.state)
+        return session
+
+    def _store(self, account_id: str, snapshot: Snapshot) -> _Result:
+        self._repo.save_locations(account_id, snapshot.locations, self._clock())
+        bills = sum(len(location.bills) for location in snapshot.locations)
+        # No address at all is more likely the provider's trouble, or ours, than the truth.
+        if not snapshot.locations or not snapshot.complete:
+            return _Result(RunOutcome.PARTIAL, AccountState.FAILING, bills=bills)
+        return _Result(RunOutcome.OK, AccountState.OK, bills=bills)
+
+    async def _refresh_stored(self, account_id: str, connector: Connector) -> bool:
+        """Refresh the session if there is one, and say whether there was."""
+        session = self._vault.load(account_id, "session")
+        if session is None:
+            return False
+        async with asyncio.timeout(self._limit), self._context(account_id, connector) as ctx:
+            await self._renew(connector, ctx, session)
+        return True
+
+    async def _renew(self, connector: Connector, ctx: Context, session: Session) -> Session:
+        """Refresh and save, seeing it through if cancelled: the old token may be spent."""
+        renewed: list[Session] = []
+
+        async def refresh_and_save() -> None:
+            renewed.append(await connector.refresh(ctx, session))
+            ctx.save_session(renewed[0])
+
+        task = asyncio.create_task(refresh_and_save())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await _finish_within(task, self._grace)
+            raise
+        return renewed[0]
+
+    def _record_cancelled(
+        self, account: Account, run_id: str, started: datetime, result: _Result
+    ) -> None:
+        try:
+            self._record(account, run_id, started, result)
+        except Exception as error:
+            # The caller re-raises the cancellation, which this must not replace.
+            _log.error("could not record an interrupted check", exc_info=error)
+
+    def _record(self, account: Account, run_id: str, started: datetime, result: _Result) -> None:
+        now = self._clock()
+        try:
+            self._repo.finish_run(
+                run_id, result.outcome, result.category, result.bills, now, state=result.state
+            )
+        except NotFoundError:
+            self._set_state_of_closed(account.id, result.state)
+        self._note(
+            result.event,
+            account,
+            outcome=result.outcome,
+            category=result.category,
+            bills=result.bills,
+            duration_ms=int((now - started).total_seconds() * 1000),
+        )
+
+    def _set_state_of_closed(self, account_id: str, state: AccountState | None) -> None:
+        """The run was closed already, or deleted along with its account."""
+        if state is not None:
+            with suppress(NotFoundError):
+                self._repo.set_state(account_id, state)
+
+    def _note(self, event: str, account: Account, **fields: object) -> None:
+        present = {name: value for name, value in fields.items() if value is not None}
+        self._events.info(event, account=account.short_id, connector=account.connector, **present)

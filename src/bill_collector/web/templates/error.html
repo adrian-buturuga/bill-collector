@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ t("error.title") }}{% endblock %}
+{% block content %}
+<h1>{{ t("error.title") }}</h1>
+<p>{{ message }}</p>
+<p><a href="/">{{ t("error.home") }}</a></p>
+{% endblock %}
+{# The address may only accept forms, so it cannot be opened again in another language. #}
+{% block footer %}{% endblock %}

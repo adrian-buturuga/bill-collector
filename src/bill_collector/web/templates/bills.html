@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "_parts.html" import badge, bill_line, household_filter, notice_line, reason_list with context %}
+{% block title %}{{ t("bills.title") }}{% endblock %}
+{% macro of_household(slug) %}{{ address(this_month, slug) }}{% endmacro %}
+{% block content %}
+<h1>{{ t("bills.title") }}</h1>
+{{ notice_line() }}
+{{ household_filter(of_household) }}
+<nav class="months" aria-label="{{ t('bills.months') }}">
+  {% if earlier %}<a href="{{ earlier }}" rel="prev">{{ t("bills.earlier") }}</a>{% endif %}
+  <h2>{{ t.month(month) }} {{ month.year }}</h2>
+  {% if later %}<a href="{{ later }}" rel="next">{{ t("bills.later") }}</a>{% endif %}
+</nav>
+{% if view.completeness %}
+<p>{{ badge(view.completeness) }}</p>
+{{ reason_list() }}
+{% endif %}
+{% if balance_only %}
+<p class="hint">{{ t("bills.balance_only") }} <a href="/">{{ t("overview.title") }}</a></p>
+{% endif %}
+{% if rows %}
+<ul class="bills" id="bills">
+  {% for row in rows %}
+  {{ bill_line(row) }}
+  {% endfor %}
+</ul>
+{% else %}
+<p class="empty">{{ t("bills.none") }}</p>
+{% endif %}
+<p class="hint">{{ t("bills.explained") }}</p>
+{% endblock %}

@@ -109,11 +109,13 @@ The core derives status; connectors only report facts. "Today" is evaluated in E
 
 A month view also lists every bill by due month, paid or not, so past months stay comparable.
 
-**Bills or balance.** Each location uses one source for totals, never both. If every bill's status is known, the bills count. If any is `unknown` and the provider gives a balance, the balance counts instead, as Outstanding. If known bills and balance disagree, the bills count and a warning shows both.
+**Bills or balance.** Each location uses one source for totals, never both. If every bill's status is known, the bills count. If any is `unknown` and the provider gives a balance, the balance counts instead, as Outstanding. The balance may never replace a larger known debt: if it is lower than the known unpaid bills, the bills still count and the total is flagged as disagreeing and incomplete. If known bills and balance disagree, the bills count and a warning shows both. If the balance is the higher one, a bill may be missing, so the total is also `incomplete`; bills marked as paid by the owner explain a balance up to their amount, because the provider may not have registered the payment yet.
 
-**Failed and stale checks.** The last good data stays visible with its age **and stays in the totals**. After 48 hours without success it is marked stale. Every total carries a completeness state: `complete`, `stale` (includes old data) or `incomplete` (an account has never succeeded, or an amount is unknown). One broken account therefore flags a household total but does not blank it.
+**Failed and stale checks.** The last good data stays visible with its age **and stays in the totals**. After 48 hours without success it is marked stale. The same limit applies to a single address or contract that the provider stops reporting while something is still owed there. A bill missing from the latest report is marked as no longer listed, but still counts. Every total carries a completeness state: `complete`, `stale` (includes old data) or `incomplete` (an account has never succeeded, an amount is unknown, or a balance is higher than the bills explain). One broken account therefore flags a household total but does not blank it.
 
-**Manual correction.** The owner can mark a bill as paid, for example when it disappeared from the provider's list. This is local only, shown as manual, reversible, and dropped if the provider later reports a changed remaining amount.
+**Manual correction.** The owner can mark a bill as paid, for example when it disappeared from the provider's list. This is local only, shown as manual, reversible, and dropped if the provider later reports a changed remaining amount, or a changed total without a remaining amount.
+
+**Amounts the provider leaves out.** A missing balance or remaining amount means that the provider did not say, never 0. The last one given is kept with the time it was given, shown with that time, and marked stale after the same 48 hours if a total depends on it. Only an explicit 0 or "paid" clears it. If the total of a bill changes and no remaining amount is given, the last one no longer holds, and the bill is `unknown`. A kept balance is compared with the bills by the rules above and never added to them, and it does not cover a bill of unknown amount. A new balance above the kept amounts of bills counts instead of them. An address for which neither a bill nor a balance was ever given makes the total `incomplete`, also after the provider stops reporting it, and so does an account for which no address was found.
 
 - `unknown` bills are listed and counted next to totals, never silently treated as zero.
 - A bill missing from a later response keeps its last state; absence alone does not mean paid.
@@ -142,9 +144,10 @@ Connectors ship inside the project and are added by pull request. Installing thi
 
 - Each account is checked **once a day**, at a stable time spread across a configurable window (default 06:00-09:00).
 - A check missed while the app was off runs shortly after startup.
-- Temporary failures are retried up to three times with increasing delays. `rate_limited` and `blocked` wait for the next day.
-- `invalid_credentials` and `action_required` **pause the account** until the owner acts, preventing lockouts and unwanted SMS codes.
-- "Check now" is available with a 15-minute cooldown per account.
+- Temporary failures are retried up to three times with increasing delays. `rate_limited` and `blocked` wait for the next day. There are always at least 6 hours between such a refusal and the next automatic contact, including session keep-alive, and at least 15 minutes between any attempt and the daily check.
+- `invalid_credentials` and `action_required` **pause the account** until the owner acts, preventing lockouts and unwanted SMS codes. The same applies when a sign-in ends in a way the connector does not recognise, or its result could not be recorded: a password is never resent automatically after an unclear sign-in. A sign-in that only timed out, was cut off by a normal shutdown, or met an unavailable provider may be retried within the limits above.
+- "Check now" is available with a 15-minute cooldown per account. The check after a guided sign-in follows the same cooldown, unless the last check failed because a sign-in was needed.
+- Guided sign-ins are limited to 3 in 15 minutes and 8 in 24 hours per account. If the provider refuses one as `rate_limited` or `blocked`, the 6-hour pause applies to automatic contact, and another sign-in in that time needs an explicit confirmation.
 - One operation at a time per account, one process per database, enforced by a lock.
 - **Session keep-alive is a separate, lightweight job**, used only by connectors that declare it. Vodafone may need it more often than daily.
 
@@ -162,7 +165,7 @@ Connectors ship inside the project and are added by pull request. Installing thi
 
 **Application**
 
-- One administrator, with an Argon2id password hash, secure session cookies, CSRF protection and login throttling. First-run setup needs a one-time token printed to the console.
+- One administrator, with an Argon2id password hash, secure session cookies, CSRF protection and login throttling. First-run setup needs a one-time token printed to the console. Browsers that have signed in before, or completed the setup, are throttled separately from unknown ones, so another device on the network cannot keep the owner out by failing on purpose. A correct setup token always works, even while wrong ones are throttled.
 - API and metrics use separate, revocable, read-only tokens, stored hashed.
 - Local installs listen on `127.0.0.1`. The sample Compose file publishes only to localhost. Remote access needs an HTTPS reverse proxy, with trusted proxies configured explicitly.
 - Outgoing requests only reach each connector's allowed hosts, with TLS verification on and redirects rechecked.
@@ -220,7 +223,7 @@ None of these interfaces is an official public API. All can change without notic
 
 ### 4.1 PPC Energie
 
-- **Source**: the myPPC mobile app's SOAP service, `POST https://myppc.ppcenergy.ro/me/rfc`. **[unverified]**
+- **Source**: the myPPC mobile app's SOAP service, `POST https://myppc.ppcenergy.ro/me/rfc`. Confirmed with one account on 2026-12-23; see `docs/discovery/ppc.md`.
 - **Sign-in**: `GetToken` with email and password returns a token and its lifetime. When it expires, the connector signs in again.
 - **Data**: `ConsumptionLocationsAssociatedV2` for locations, `InvoicesListV4` per location for bills, `OnlinePaymentsListV2` for outstanding documents and balances.
 - **Status**: outstanding documents are matched to bills by document ID. The reference code treats a bill absent from that list as paid. We do so only when the outstanding call succeeded and discovery confirms the rule; this is the one connector-level exception to "absence does not mean paid", reported as an explicit remaining amount of 0.
@@ -229,10 +232,10 @@ None of these interfaces is an official public API. All can change without notic
 
 ### 4.2 Engie Romania
 
-- **Source**: the MyENGIE app's JSON API at `gwss.engie.ro/myservices`, with token refresh at `auth.engie.ro`. **[unverified]**
-- **Sign-in**: `POST /v1/login` with username and password returns access and refresh tokens, lasting about two hours by default. The connector tries refresh first, then a full login.
+- **Source**: the MyENGIE app's JSON API at `gwss.engie.ro/myservices`, with token refresh at `auth.engie.ro`. Reading confirmed with one account on 2026-12-23, but the refresh was refused; see `docs/discovery/engie.md`.
+- **Sign-in**: `POST /v1/login` with username and password returns access and refresh tokens, lasting about two hours by default. Discovery found the refresh refused, so the connector signs in again when the token has expired.
 - **Data**: `/v1/placesofconsumption` and its divisions for locations and contract accounts; `/v1/invoices/history-only/{poc}` for bills, falling back to `/v1/invoices/history/{poc}`; `/v1/invoices/ballance-details` (the provider's spelling) for balances.
-- **Status**: the reference code accepts many alternative field names, a sign that the response shape is not settled. Discovery must establish exactly how paid, unpaid and balance are represented. Until then status is `unknown` and the balance is shown.
+- **Status**: the reference code accepts many alternative field names, a sign that the response shape is not settled. Discovery found one remaining amount per bill, `unpaid`, which is 0 for paid bills; a bill without it stays `unknown`. The balance equalled the unpaid bills and is only a cross-check.
 - **Risks**: the website uses reCAPTCHA, though the app login in the reference code does not. Gas and electricity must not be counted twice when they share a balance.
 - **Person needed**: only if the password changes.
 

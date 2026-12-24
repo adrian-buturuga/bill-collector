@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}{{ t("health.title") }}{% endblock %}
+{% block content %}
+<h1>{{ t("health.title") }}</h1>
+{% for account in accounts %}
+{% set run = runs[account.id] %}
+<section class="card">
+  <h2>{{ account.label }}</h2>
+  <dl class="facts">
+    <div><dt>{{ t("account.provider") }}</dt> <dd>{{ providers[account.connector] }}</dd></div>
+    <div><dt>{{ t("account.state") }}</dt> <dd>{{ t(states[account.state]) }}</dd></div>
+    <div><dt>{{ t("health.last_check") }}</dt> <dd>{{ t.moment(run.started_at) if run else t("health.never") }}</dd></div>
+    <div><dt>{{ t("account.last_success") }}</dt> <dd>{{ t.moment(account.last_success) if account.last_success else t("account.never") }}</dd></div>
+    <div><dt>{{ t("health.problem") }}</dt> <dd>{{ t(problems[account.id]) }}</dd></div>
+    <div><dt>{{ t("health.next_step") }}</dt> <dd>{{ t(steps[account.next_step]) }}
+      {% if account.state in paused %}<a href="/accounts/{{ account.id }}/signin">{{ t("account.fix") }}</a>{% endif %}</dd></div>
+  </dl>
+</section>
+{% else %}
+<p class="empty">{{ t("overview.no_accounts") }}</p>
+{% endfor %}
+{% endblock %}

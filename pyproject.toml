@@ -1,0 +1,106 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bill-collector"
+version = "0.1.0"
+description = "Self-hosted collector for household bills from Romanian providers"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Bill Collector contributors" }]
+requires-python = ">=3.13"
+dependencies = [
+    "alembic>=1.14",
+    "argon2-cffi>=23.1",
+    "cryptography>=44",
+    # The telemetry option that create_app turns off exists since 0.142. Releases before 0.165.2
+    # import a module that current OpenTelemetry deprecates, which our tests treat as an error.
+    "fastapi>=0.165.2",
+    # The first release with preserve_lock_file.
+    "filelock>=3.30",
+    "httpx>=0.28",
+    "jinja2>=3.1",
+    "keyring>=25",
+    "platformdirs>=4",
+    "pydantic-settings>=2",
+    "python-multipart>=0.0.20",
+    "sqlalchemy>=2.0.30",
+    "tzdata>=2024.1",
+    "uvicorn>=0.34",
+]
+
+[project.scripts]
+bill-collector = "bill_collector.cli:main"
+
+[dependency-groups]
+# What the build backend needs, locked, so that the image is built without isolation.
+build = ["hatchling>=1.27"]
+dev = [
+    "bandit[toml]>=1.8",
+    "defusedxml>=0.7.1",
+    "hypothesis>=6",
+    "mkdocs>=1.6,<2",
+    "mypy>=1.14",
+    "nox>=2025.2",
+    "pip-audit>=2.8",
+    "pytest>=8",
+    "pytest-cov>=6",
+    "pyyaml>=6",
+    "ruff>=0.9",
+    "types-defusedxml>=0.7",
+    "types-pyyaml>=6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bill_collector"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/tools", "/alembic.ini"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests", "tools", "tools/dast", "tools/discovery"]
+# Markdown code blocks are illustrations, not code to lint or reformat.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "S", "C90", "UP", "SIM", "ASYNC", "DTZ", "D1"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+# Tests need no docstrings, pytest is built around plain asserts (S101), and the commands that
+# tests start are fixed in the tests themselves (S603).
+"tests/**" = ["D1", "S101", "S603"]
+# These start git, gh, docker and uv with commands written in the script; nothing from outside
+# becomes a command.
+"tools/{audit,release_check,scan,smoke}.py" = ["S603"]
+"tools/dast/run.py" = ["S603"]
+"src/bill_collector/storage/migrations/**" = ["D1"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src", "tests", "tools", "noxfile.py"]
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The discovery scripts are run as files, not installed.
+pythonpath = ["tools", "tools/dast", "tools/discovery"]
+# The image tests build and start containers, which takes minutes: python -m uv run nox -s image
+addopts = ["--strict-markers", "--strict-config", "-m", "not image"]
+markers = ["image: builds the Docker image and starts containers"]
+filterwarnings = ["error"]
+xfail_strict = true
+
+[tool.coverage.run]
+branch = true
+source = ["bill_collector"]
+
+[tool.coverage.report]
+show_missing = true

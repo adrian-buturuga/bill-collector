@@ -1,0 +1,11 @@
+# Only what the image is built from. Keys, data and local files cannot get in by accident.
+*
+!src
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+**/__pycache__
+**/*.pyc
+**/*.key
+**/.env
