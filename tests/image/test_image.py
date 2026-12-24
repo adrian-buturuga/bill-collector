@@ -473,7 +473,31 @@ def test_the_restore_steps_in_docker(
     assert "Restored." in said
     installation.start()
 
+    # Refused while the application runs in another container.
+    installation.start()
+    running = ("run", "--rm", "-T", "bill-collector", "restore", f"/data/{kept}", "--yes")
+    refused = installation.compose(*running, check=False)
+    assert refused.returncode == 2 and "already running" in refused.stdout
+    assert "Restored." not in refused.stdout
+
+    # A backup whose key is gone.
+    installation.compose("down")
+    new = tmp_path / "new.key"
+    create_key(image, new)
+    text = installation.override.read_text()
+    changed = text.replace(json.dumps(str(installation.key)), json.dumps(str(new)))
+    assert changed != text
+    installation.override.write_text(changed)
+    said = "".join(map(steps.run, restoring[:4]))
+    assert "does not match" in said and "Restored." not in said
+    gone = documented("### A backup whose key is gone", after="Docker (Windows and Linux)")
+    assert len(gone) == 6
+    said = "".join(map(steps.run, gone))
+    assert "Restored." in said and signs_in(installation)
+    assert "restore-from" not in steps.inside("ls -A /data")
+
     # An empty installation.
     installation.compose("down", "--volumes")
+    installation.override.write_text(text)
     said = "".join(map(steps.run, restoring))
     assert "Restored." in said and "no database" in said and signs_in(installation)

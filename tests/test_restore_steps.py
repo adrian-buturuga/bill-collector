@@ -30,7 +30,13 @@ def block(containing: str, language: str = "sh") -> str:
     """The one block of the restore section that holds this and is not for Docker."""
     section = PAGE.partition("\n## Restore\n")[2].partition("\n## ")[0]
     found = re.findall(rf"^```{language}\n(.*?)^```$", section, re.MULTILINE | re.DOTALL)
-    [only] = [text for text in found if containing in text and "docker" not in text]
+    [only] = [
+        text
+        for text in found
+        if containing in text
+        and "docker" not in text
+        and ("--without-passwords" in text) == ("--without-passwords" in containing)
+    ]
     return str(only)
 
 
@@ -38,9 +44,11 @@ class Place:
     """A folder of the project, from which the owner runs the commands."""
 
     def __init__(self, folder: Path) -> None:
-        self.folder = folder
-        self.data = folder / "some where" / "data"
-        self.key = folder / "the.key"
+        # A space and a letter that is not ASCII, as in many names of people and folders.
+        self.folder = folder / "Casă nouă"
+        self.folder.mkdir()
+        self.data = self.folder / "some where" / "data"
+        self.key = self.folder / "the.key"
         self.write_key()
 
     def write_key(self) -> None:
@@ -79,7 +87,8 @@ class Place:
         script = script.replace("uv run --locked --no-dev ", "")
         script = re.sub(r"bill-collector (restore|reset-credentials)", r"\g<0> --yes", script)
         file = self.folder / ("steps.ps1" if WINDOWS else "steps.sh")
-        file.write_text(script, "utf-8")
+        # Windows PowerShell reads a script without the mark in the old encoding of the system.
+        file.write_text(script, "utf-8-sig" if WINDOWS else "utf-8")
         program = shutil.which("powershell" if WINDOWS else "sh")
         assert program is not None
         options = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
@@ -97,6 +106,7 @@ class Place:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=120,
             check=False,
         )
@@ -134,9 +144,5 @@ def test_a_backup_whose_key_is_gone(place: Place) -> None:
     place.write_key()
     said = " ".join(place.run(block('bill-collector restore "backup')).split())
     assert "does not match" in said and "Restored." not in said
-    if WINDOWS:
-        place.run(block("reset-credentials", "powershell"))
-    else:
-        place.run(block("reset-credentials"))
-    assert "Restored." in place.run(block("restore without-key"))
+    assert "Restored." in place.run(block("--without-passwords"))
     assert place.households() == ["In the backup"]

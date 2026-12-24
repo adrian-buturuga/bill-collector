@@ -161,6 +161,7 @@ Connectors ship inside the project and are added by pull request. Installing thi
 - Passwords, cookies and tokens are encrypted with AES-256-GCM before reaching the database. Each record has a unique nonce and is bound to its account, so records cannot be swapped.
 - The master key is never in the database or data folder. Local installs use the operating system keychain; Docker uses a mounted secret file. The app refuses to start if encrypted data exists and the key is missing or wrong.
 - A CLI command rotates the key. Losing it means re-entering credentials; bill history survives.
+- A CLI command restores a backup while the application is stopped. It judges a copy of the file before changing anything, keeps the replaced database, ends every web session and never changes a key. A backup that the key in use does not open is refused; `--without-passwords` restores one whose key is gone, leaving out the saved provider passwords and sessions.
 - Secrets are write-only in the UI and API: they can be replaced or deleted, never displayed.
 - Remembering a password is optional for Digi, and unnecessary for Vodafone.
 

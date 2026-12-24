@@ -12,7 +12,13 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import pytest
 
 from bill_collector.storage import backup
-from bill_collector.storage.backup import BackupError, RefusedError, back_up, restore
+from bill_collector.storage.backup import (
+    BackupError,
+    RefusedError,
+    UnfinishedError,
+    back_up,
+    restore,
+)
 from bill_collector.storage.repo import Repo, WebSession, database_path, open_database
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
@@ -540,3 +546,173 @@ def test_the_kept_database_has_the_date_of_its_last_change(source: Path, backup_
         os.utime(path, (then, then))
     kept = restore(backup_file, source)
     assert kept is not None and kept.stat().st_mtime == then
+
+
+# Damage, lack of space and other things that go wrong
+
+
+def with_header_byte(database: Path, offset: int, value: int) -> None:
+    content = bytearray(database.read_bytes())
+    content[offset] = value
+    database.write_bytes(content)
+
+
+# Each of these SQLite reports as a fault of the operation, not of the file.
+@pytest.mark.parametrize(("offset", "value"), [(18, 9), (47, 255)], ids=["write format", "schema"])
+def test_a_source_with_a_damaged_header_is_called_damaged(
+    source: Path, backup_file: Path, offset: int, value: int
+) -> None:
+    with_header_byte(backup_file, offset, value)
+    before = data_files(source.parent)
+    with pytest.raises(RefusedError, match="damaged"):
+        restore(backup_file, source)
+    assert data_files(source.parent) == before
+
+
+@pytest.mark.parametrize(("offset", "value"), [(18, 9), (47, 255)], ids=["write format", "schema"])
+def test_a_database_with_a_damaged_header_can_be_replaced(
+    source: Path, backup_file: Path, offset: int, value: int
+) -> None:
+    with_header_byte(source, offset, value)
+    old = {name: data for name, data in data_files(source.parent).items() if "-shm" not in name}
+
+    kept = restore(backup_file, source)
+
+    assert kept is not None and kept.is_dir() and data_files(kept) == old
+    assert names(source) == ["restored"]
+    assert {path.name for path in source.parent.iterdir()} == {source.name, kept.name}
+
+
+def test_without_enough_space_nothing_is_started(
+    source: Path, backup_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    usage = shutil.disk_usage(source.parent)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=1000))
+    before = data_files(source.parent)
+    with pytest.raises(RefusedError, match="free space"):
+        restore(backup_file, source)
+    assert data_files(source.parent) == before
+
+
+def full(*args: object, **kwargs: object) -> None:
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def nth_fails(monkeypatch: pytest.MonkeyPatch, module: object, name: str, number: int) -> None:
+    real = getattr(module, name)
+    calls = []
+
+    def call(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        if len(calls) == number:
+            full()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, call)
+
+
+@pytest.mark.parametrize("number", range(1, 7))
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [(shutil, "copyfile"), (os, "replace"), (os, "rename"), (backup, "_flush")],
+    ids=["copy", "replace", "rename", "flush"],
+)
+def test_a_failure_leaves_nothing_that_it_does_not_name(
+    source: Path,
+    backup_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    module: object,
+    name: str,
+    number: int,
+) -> None:
+    nth_fails(monkeypatch, module, name, number)
+    left = None
+    try:
+        restore(backup_file, source)
+    except RefusedError:
+        assert names_in(source.parent) <= {source.name, f"{source.name}-wal", f"{source.name}-shm"}
+    except UnfinishedError as error:
+        left = error.left
+    except OSError:
+        pytest.fail("the error does not say what is left")
+    else:
+        return
+    assert not list(source.parent.glob(".*"))
+    others = {entry for entry in names_in(source.parent) if not entry.startswith(source.name)}
+    assert others == (set() if left is None else {left.name})
+    assert names(source) in (["current"], ["restored"]) or seen(source, source.parents[1] / "s")
+
+
+def names_in(folder: Path) -> set[str]:
+    return {path.name for path in folder.iterdir()}
+
+
+@pytest.mark.parametrize(
+    ("code", "kept"),
+    [("SQLITE_FULL", False), ("SQLITE_IOERR_WRITE", False), ("SQLITE_ERROR", True)],
+)
+def test_only_a_fault_of_the_file_counts_as_damage(
+    source: Path, backup_file: Path, monkeypatch: pytest.MonkeyPatch, code: str, kept: bool
+) -> None:
+    real = backup._is_sound
+    calls = []
+
+    def check(database: sqlite3.Connection) -> bool:
+        calls.append(database)
+        # The first is that of the source.
+        if len(calls) == 1:
+            return real(database)
+        error = sqlite3.OperationalError("no")
+        error.sqlite_errorname = code
+        raise error
+
+    monkeypatch.setattr(backup, "_is_sound", check)
+    if kept:
+        folder = restore(backup_file, source)
+        assert folder is not None and folder.is_dir() and names(source) == ["restored"]
+    else:
+        with pytest.raises(UnfinishedError):
+            restore(backup_file, source)
+        assert seen(source, source.parents[1] / "scratch") == ["current"]
+
+
+def symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this user may not create symbolic links")
+
+
+def test_a_link_to_a_source_is_followed_to_its_log(source: Path, tmp_path: Path) -> None:
+    left_with_a_log(source, "logged")
+    symlink(tmp_path / "link.db", source)
+    database = tmp_path / "new" / "bill-collector.db"
+    database.parent.mkdir()
+    restore(tmp_path / "link.db", database)
+    assert names(database) == ["logged"]
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["direct", "through a link"])
+def test_a_source_among_the_leftovers_is_not_removed(
+    source: Path, backup_file: Path, linked: bool
+) -> None:
+    leftover = source.parent / ".bill-collector.restore-aa.tmp"
+    leftover.mkdir()
+    given = leftover / "bill-collector.db"
+    backup_file.rename(given)
+    if linked:
+        symlink(source.parents[1] / "link.db", given)
+        given = source.parents[1] / "link.db"
+
+    restore(given, source)
+
+    assert names(source) == ["restored"] and names(given) == ["restored"]
+
+
+def test_the_judge_may_change_the_copy(source: Path, backup_file: Path) -> None:
+    def judge(copy: Path) -> None:
+        with closing(sqlite3.connect(copy)) as raw, raw:
+            raw.execute("UPDATE household SET name = 'judged'")
+
+    restore(backup_file, source, judge=judge)
+    assert names(source) == ["judged"] and names(backup_file) == ["restored"]

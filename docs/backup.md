@@ -81,8 +81,11 @@ docker compose up -d
 ### What the command does
 
 - It refuses, and changes nothing, while the program runs or another program has the database
-  open, and if the file is damaged, is not a database of Bill Collector, is from a newer
-  version, or holds saved passwords that the key in use does not open. The message says which.
+  open, if there is not enough free space, and if the file is damaged, is not a database of Bill
+  Collector, is from a newer version, or holds saved passwords that the key in use does not
+  open. The message says which.
+- If it fails later, for example because the disk fills up, it says what it left in the data
+  folder. Then free some space and run it again.
 - A backup of an older version is fine: the next start updates it, see [Upgrading](#upgrading).
 - The database that it replaces stays in the data folder under a new name, such as
   `bill-collector.before-restore-20260131T120000Z.db`. Delete it when you no longer need it; it
@@ -111,6 +114,10 @@ restored one are lost. The same happens if a rotation was cut short: the next st
 database finishes it and deletes the old key. To keep them, first run
 `rotate-key --new-key-file` while the restored database is in place.
 
+**Key file:** going back needs the key that was in use when that copy was made. If you set
+`BILL_COLLECTOR_KEY_FILE` to another file for the restore, set it back first (with Docker, name
+that file at the end of `compose.yaml`).
+
 It is a restore like any other, of the file that the command named. Without Docker, with the
 program stopped:
 
@@ -135,11 +142,12 @@ After `Restored.`, run `docker compose up -d`.
 
 ### The key of a restored database
 
-The restored database needs the key from when the backup was made. If you replaced the key
-since then, the restore refuses:
+The restored database needs the key that was in use when that file was made, whether it is a
+backup or the database kept by an earlier restore. If you replaced the key since then, the
+restore refuses:
 
-- Key file: set `BILL_COLLECTOR_KEY_FILE` to the old key file (with Docker, name it at the end
-  of `compose.yaml`) and run the restore again.
+- Key file: set `BILL_COLLECTOR_KEY_FILE` to the key file of that time (with Docker, name it at
+  the end of `compose.yaml`) and run the restore again.
 - System keychain: the old key was deleted. Look for a newer backup, or see
   [A backup whose key is gone](#a-backup-whose-key-is-gone). If Windows still had a copy of the
   old key, the restore goes ahead, and the start tells you to move this database to a key file
@@ -148,40 +156,21 @@ since then, the restore refuses:
 
 ### A backup whose key is gone
 
-Your bills come back, and you sign in to the providers again. First give up the saved passwords
-in a copy of the backup, with the key that you use now, then restore that copy. The program must
-be stopped.
+**First look for the right key.** With it, nothing is lost. If it is gone for good, add
+`--without-passwords`: your bills come back, and you enter the passwords of the providers again.
+The saved passwords and sessions of the providers are left out of the restored database. No key
+is changed, and your backup and the database that is replaced keep theirs. The command refuses
+this option if the key in use opens the backup.
 
-Without Docker, on Windows (PowerShell). Type `reset credentials` when asked:
-
-```powershell
-& {
-  $before = $env:BILL_COLLECTOR_DATA_DIR
-  New-Item -ItemType Directory without-key | Out-Null
-  Copy-Item -LiteralPath "backup-2026-01-31.db" without-key\bill-collector.db
-  try {
-    $env:BILL_COLLECTOR_DATA_DIR = "$PWD\without-key"
-    uv run --locked --no-dev bill-collector reset-credentials
-  } finally { $env:BILL_COLLECTOR_DATA_DIR = $before }
-}
-```
-
-Without Docker, on Linux:
+Without Docker, on Windows and Linux, with the program stopped. Type `yes` when asked:
 
 ```sh
-mkdir -m 700 without-key &&
-install -m 600 "backup-2026-01-31.db" without-key/bill-collector.db &&
-BILL_COLLECTOR_DATA_DIR="$PWD/without-key" uv run --locked --no-dev bill-collector reset-credentials
+uv run --locked --no-dev bill-collector restore "backup-2026-01-31.db" --without-passwords
 ```
 
-Then, on both, type `yes` when asked:
-
-```sh
-uv run --locked --no-dev bill-collector restore without-key/bill-collector.db
-```
-
-After `Restored.`, delete the folder `without-key`, which holds your bills, and start the
-program.
+After `Restored.`, start the program and sign in to each provider account. With a key file, the
+start needs one: if yours is gone, make a new one with `create-key` first and set
+`BILL_COLLECTOR_KEY_FILE` to it.
 
 Docker (Windows and Linux), with a key file in `secrets` (a new one as in
 [step 2 of Docker](docker.md#2-create-the-encryption-key) if you have none):
@@ -189,26 +178,19 @@ Docker (Windows and Linux), with a key file in `secrets` (a new one as in
 ```sh
 docker compose down
 docker compose create
-docker run --rm --user 0 -v bill-collector_data:/data --entrypoint install bill-collector:local -d -o 10001 -g 10001 -m 700 /data/without-key
-docker run --rm --user 0 -v bill-collector_data:/data -v "${PWD}:/restore:ro" --entrypoint install bill-collector:local -p -o 10001 -g 10001 -m 600 "/restore/backup-2026-01-31.db" /data/without-key/bill-collector.db
+docker run --rm --user 0 -v bill-collector_data:/data -v "${PWD}:/restore:ro" --entrypoint install bill-collector:local -p -o 10001 -g 10001 -m 600 "/restore/backup-2026-01-31.db" /data/restore-from.db
 ```
 
-Type `reset credentials` when asked:
+Then restore it, and type `yes`:
 
 ```sh
-docker compose run --rm -e BILL_COLLECTOR_DATA_DIR=/data/without-key bill-collector reset-credentials
+docker compose run --rm bill-collector restore /data/restore-from.db --without-passwords
 ```
 
-Type `yes` when asked:
+After `Restored.`, remove that copy and start the application:
 
 ```sh
-docker compose run --rm bill-collector restore /data/without-key/bill-collector.db
-```
-
-After `Restored.`:
-
-```sh
-docker compose run --rm --entrypoint rm bill-collector -rf /data/without-key /data/restore-from.db
+docker compose run --rm --entrypoint rm bill-collector /data/restore-from.db
 docker compose up -d
 ```
 
@@ -255,7 +237,9 @@ Docker:
     docker run --rm --user 0 -v "$PWD/secrets:/keys" --entrypoint chown bill-collector:local 10001 /keys/bill_collector.key
     ```
 
-2. Restore as above.
+2. Restore as above. Without a copy of the key, make a new one as in
+   [step 2 of Docker](docker.md#2-create-the-encryption-key) instead of step 1, and follow
+   [A backup whose key is gone](#a-backup-whose-key-is-gone).
 
 ## Upgrading
 
@@ -292,6 +276,9 @@ the later date and time is newer. The oldest copy can be months old.
 Restore the copy **before** you install the older version: the restore is part of this version,
 and it leaves the copy in its old layout. The copies are in the
 [data folder](install.md#where-your-data-is).
+
+**Did you install the older version already?** It cannot restore. Install the newer version
+again, then follow these steps.
 
 Without Docker:
 
@@ -461,7 +448,7 @@ A start that is killed while it copies the database before an upgrade leaves suc
 data folder, named like `.bill-collector.before-0003.db.xxxx.tmp`. It holds bill data and saved
 passwords (encrypted). The following starts name it; delete it.
 
-A killed restore can leave a hidden file or folder whose name starts with
+A restore that fails removes what it made, or names it. A killed restore can leave a hidden file or folder whose name starts with
 `.bill-collector.restore-` in the data folder. It holds bill data. The next restore removes it;
 you can also delete it. It can also leave a folder `bill-collector.before-restore-...-files`, a copy
 of the database from before; treat it like the kept database.
