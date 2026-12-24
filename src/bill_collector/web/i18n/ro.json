@@ -91,6 +91,8 @@
   "connect.too_long": "Textul este prea lung. Aici sunt posibile cel mult {maximum} de caractere.",
   "connect.too_slow": "Furnizorul nu a răspuns la timp, așa că nu se știe dacă a funcționat. Nu s-a salvat nimic.",
   "connect.unexpected": "A apărut o eroare neașteptată. Nu s-a salvat nimic. Detalii găsiți în jurnal.",
+  "connector.ppc.password": "Parolă",
+  "connector.ppc.username": "Adresa de e-mail",
   "connector.simulated.choose_phone": "Unde să fie trimis codul?",
   "connector.simulated.enter_code": "Codul din SMS",
   "connector.simulated.password": "Parolă",

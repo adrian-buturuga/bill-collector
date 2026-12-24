@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from bill_collector.connectors.base import ConnectorError, ErrorCategory
-from bill_collector.connectors.soap import parse_soap
+from bill_collector.connectors.soap import is_fault, parse_soap
 
 ENVELOPE = (
     '<?xml version="1.0" encoding="UTF-8"?>'
@@ -107,3 +107,33 @@ def test_content_that_would_be_dropped(answer: str) -> None:
 def test_whitespace_is_no_content() -> None:
     answer = '<r>\n  <a x:nil="true"> \n </a>\n  <b>1</b>\n</r>'
     assert parse(answer)[1] == {"a": None, "b": "1"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["private<r/>", "<r/>private", "<r/><q>private</q>", "<r/><s:Fault/>"],
+    ids=["text before", "text after", "two answers", "answer and fault"],
+)
+def test_a_body_with_more_than_one_answer(answer: str) -> None:
+    with pytest.raises(ConnectorError) as caught:
+        parse(answer)
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED
+    assert "private" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (ENVELOPE.format("<s:Fault/>"), True),
+        (ENVELOPE.format("<s:Fault>text<a/></s:Fault>"), True),
+        (ENVELOPE.format("<r/><s:Fault/>"), True),
+        (ENVELOPE.format("<r><Fault/></r>"), False),
+        ("<Fault/>", False),
+        ("<html><body><Fault/></body></html>", False),
+        ("broken", False),
+        (ENTITY, False),
+        ("", False),
+    ],
+)
+def test_a_fault_is_recognised_whatever_it_holds(body: str, expected: bool) -> None:
+    assert is_fault(httpx.Response(500, content=body.encode())) is expected

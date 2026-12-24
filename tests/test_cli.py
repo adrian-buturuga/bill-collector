@@ -223,7 +223,7 @@ _AS_A_LIST = 'is written as a list: ["one", "two"].'
         (
             "PROVIDERS",
             "pcc",
-            "there is no real provider yet; write none, or leave the setting out",
+            "the valid names are: ppc; or none for no provider",
             " BILL_COLLECTOR_PROVIDERS is written as names with commas between them, or none.",
         ),
         (

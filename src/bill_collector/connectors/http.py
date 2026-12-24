@@ -159,6 +159,23 @@ def _is_refusal(body: str) -> bool:
     return isinstance(data, dict) and any(key.casefold() == "incidentid" for key in data)
 
 
+def _text(response: httpx.Response) -> str:
+    return response.content.decode("utf-8", errors="replace").removeprefix("\ufeff")
+
+
+def is_html(response: httpx.Response) -> bool:
+    """Whether a web page came back, judged by the content and, if it is unclear, the label.
+
+    What starts like JSON and a SOAP envelope are data however they are labelled.
+    """
+    body = _text(response)
+    if not body.strip() or body.lstrip().startswith(("{", "[")):
+        return False
+    body = body.casefold()
+    labelled = "text/html" in response.headers.get("content-type", "").lower()
+    return bool(_HTML.match(body) or (labelled and not _SOAP.match(body)))
+
+
 def _is_bot_page(response: httpx.Response) -> bool:
     """Whether bot protection answered instead of the provider.
 
@@ -166,13 +183,10 @@ def _is_bot_page(response: httpx.Response) -> bool:
     well mention a captcha, so what starts like JSON counts only as Imperva's own refusal and
     a SOAP envelope not at all.
     """
-    body = response.content.decode("utf-8", errors="replace").removeprefix("\ufeff")
+    body = _text(response)
     if body.lstrip().startswith(("{", "[")):
         return _is_refusal(body.lstrip())
-    body = body.casefold()
-    labelled = "text/html" in response.headers.get("content-type", "").lower()
-    is_page = _HTML.match(body) or (labelled and not _SOAP.match(body))
-    return bool(is_page) and any(mark in body for mark in _BOT_MARKS)
+    return is_html(response) and any(mark in body.casefold() for mark in _BOT_MARKS)
 
 
 async def send(

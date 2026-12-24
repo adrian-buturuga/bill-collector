@@ -1,4 +1,8 @@
-"""Reading a provider's SOAP answer."""
+"""Reading a provider's SOAP answer.
+
+The handling of the envelope is adapted from HAForgeLabs/utilitati_romania (MIT); see
+THIRD_PARTY_NOTICES.md.
+"""
 
 from typing import Any
 from xml.etree.ElementTree import Element  # noqa: S405  # nosec B405 - the type only
@@ -37,6 +41,39 @@ def _data(element: Element) -> Any:
     return {name: found[0] if len(found) == 1 else found for name, found in children.items()}
 
 
+_UNREADABLE = (
+    ParseError,
+    DefusedXmlException,
+    StopIteration,
+    ValueError,
+    LookupError,
+    RecursionError,
+)
+
+
+def _body(response: httpx.Response) -> Element:
+    root = fromstring(response.content)
+    if _name(root) != "Envelope":
+        raise ValueError("not an envelope")
+    return next(node for node in root if _name(node) == "Body")
+
+
+def _only_child(body: Element) -> Element:
+    """The answer; anything beside it would be dropped, so it is refused."""
+    (child,) = body
+    if (body.text or "").strip() or (child.tail or "").strip():
+        raise ValueError("text beside the answer")
+    return child
+
+
+def is_fault(response: httpx.Response) -> bool:
+    """Whether this is a SOAP envelope with a fault, whatever the fault holds."""
+    try:
+        return any(_name(node) == "Fault" for node in _body(response))
+    except _UNREADABLE:
+        return False
+
+
 def parse_soap(response: httpx.Response) -> tuple[str, Any]:
     """The name of the answer element, without its namespace, and its content.
 
@@ -44,18 +81,8 @@ def parse_soap(response: httpx.Response) -> tuple[str, Any]:
     means the provider's format changed.
     """
     try:
-        root = fromstring(response.content)
-        if _name(root) == "Envelope":
-            body = next(node for node in root if _name(node) == "Body")
-            answer = next(iter(body))
-            return _name(answer), _data(answer)
-    except (
-        ParseError,
-        DefusedXmlException,
-        StopIteration,
-        ValueError,
-        LookupError,
-        RecursionError,
-    ):
+        answer = _only_child(_body(response))
+        return _name(answer), _data(answer)
+    except _UNREADABLE:
         pass
     raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "not_soap")
