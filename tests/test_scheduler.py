@@ -1567,3 +1567,155 @@ def test_anyway_does_not_override_a_paused_or_switched_off_account(world: World)
         assert not world.scheduler.check_now(off, anyway=True)
 
     play(world, script)
+
+
+# Runs dated ahead, because the clock was set back
+
+
+@pytest.mark.parametrize("ahead", [2 * MINUTE, 30 * MINUTE, 5 * HOUR])
+def test_a_limited_run_dated_ahead_causes_no_stream_of_checks(
+    world: World, ahead: timedelta
+) -> None:
+    account_id = world.account("first")
+    world.scripted.failing.add("first")
+    record(world, account_id, NOW + ahead, ErrorCategory.LOGIN_LIMIT)
+
+    async def script() -> None:
+        task = await world.start()
+        for _ in range(2 * 120):
+            await world.time.advance(30)
+        # The check, its three retries, and one more once the run is no longer ahead.
+        assert len(world.scripted.fetched) <= 5
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_a_limited_check_is_not_followed_up_right_after_another_check() -> None:
+    down = ErrorCategory.PROVIDER_UNAVAILABLE
+    runs = [limited_run(NOW), run(NOW - 5 * MINUTE, RunOutcome.FAILED, down)]
+    assert decide_limited(runs, NOW + 9 * MINUTE, None) is None
+    assert decide_limited(runs, NOW + 10 * MINUTE, None) == "check"
+
+
+def test_a_success_dated_ahead_ends_no_hold_and_cancels_no_follow_up(world: World) -> None:
+    account_id = world.account("kept", "keeping")
+    record(world, account_id, NOW + 5 * HOUR)
+    record(world, account_id, NOW - MINUTE, ErrorCategory.BLOCKED)
+    assert world.scheduler.held_until(account_id) == NOW - MINUTE + 6 * HOUR
+    assert decide_limited([run(NOW + HOUR), limited_run(NOW - MINUTE)], NOW, None) == "check"
+
+
+def test_a_run_dated_ahead_does_not_hide_a_stopped_one(world: World) -> None:
+    account_id = world.signed_out("first")
+    record(world, account_id, NOW + 5 * HOUR, ErrorCategory.PROVIDER_UNAVAILABLE)
+    record(world, account_id, NOW, ErrorCategory.LOGIN_LIMIT)
+    for _ in range(3):
+        world.attempts.add(account_id)
+    assert world.scheduler.stopped_until(account_id) is not None
+
+
+# Asking again while the limit holds
+
+
+def expired_and_limited(world: World) -> str:
+    """An account whose session no longer works, with no sign-in left."""
+    account_id = world.account("first")
+    world.vault.store(account_id, "credentials", {"username": "first"})
+    world.scripted.expired.add("first")
+
+    async def expired(ctx: Context, session: Session) -> Snapshot:
+        world.scripted.fetched.append("first")
+        raise SessionExpired
+
+    world.scripted.fetch = expired  # type: ignore[method-assign]
+    for _ in range(3):
+        world.attempts.add(account_id)
+    return account_id
+
+
+@pytest.mark.parametrize("anyway", [False, True])
+def test_pressing_check_now_while_limited_contacts_the_provider_once(
+    world: World, anyway: bool
+) -> None:
+    account_id = expired_and_limited(world)
+
+    async def script() -> None:
+        for _ in range(50):
+            world.scheduler.check_now(account_id, anyway=anyway)
+            await settle()
+            await world.time.advance(1)
+        assert world.scripted.fetched == ["first"] and world.scripted.refreshed == ["first"]
+        assert len(world.runs(account_id)) == 1
+        assert world.scheduler.stopped_until(account_id) == NOW + 15 * MINUTE
+        await world.time.advance(15 * 60)
+        assert world.scheduler.stopped_until(account_id) is None
+        assert world.scheduler.check_now(account_id, anyway=anyway)
+        await settle()
+
+    play(world, script)
+
+
+def test_a_session_saved_since_lets_a_check_start(world: World) -> None:
+    account_id = world.signed_out("first")
+
+    async def script() -> None:
+        for _ in range(3):
+            world.attempts.add(account_id)
+        assert world.scheduler.check_now(account_id)
+        await settle()
+        assert not world.scheduler.check_now(account_id)
+        # The check that follows a sign-in is never held back by the limit.
+        world.vault.store(account_id, "session", {"token": "first"})
+        assert world.scheduler.stopped_until(account_id) is not None
+        await world.time.advance(1)
+        world.vault.store(account_id, "session", {"token": "first"})
+        assert world.scheduler.stopped_until(account_id) is None
+        assert world.scheduler.check_now(account_id)
+        await settle()
+        assert world.scripted.fetched == ["first"]
+
+    play(world, script)
+
+
+def test_a_session_dated_ahead_lets_no_check_start(world: World) -> None:
+    account_id = world.signed_out("first")
+    record(world, account_id, NOW, ErrorCategory.LOGIN_LIMIT)
+    for _ in range(3):
+        world.attempts.add(account_id)
+    world.time.now = NOW + HOUR
+    world.vault.store(account_id, "session", {"token": "first"})
+    world.time.now = NOW + MINUTE
+    assert world.scheduler.stopped_until(account_id) is not None
+
+
+def test_the_check_after_a_sign_in_starts_at_once(world: World) -> None:
+    account_id = world.signed_out("first")
+
+    async def script() -> None:
+        record(world, account_id, NOW, ErrorCategory.LOGIN_LIMIT)
+        for _ in range(3):
+            world.attempts.add(account_id)
+        world.vault.store(account_id, "session", {"token": "first"})
+        assert world.scheduler.check_now(account_id, after_sign_in=True)
+        await settle()
+
+    play(world, script)
+
+
+def test_a_limited_check_follows_at_once_when_a_session_arrives(world: World) -> None:
+    account_id = world.signed_out("first")
+
+    async def script() -> None:
+        for _ in range(8):
+            world.attempts.add(account_id)
+        task = await world.start()
+        assert world.scripted.fetched == []
+        await world.time.advance(30)
+        world.vault.store(account_id, "session", {"token": "first"})
+        assert world.scheduler.next_check(account_id) == world.time.clock()
+        await world.time.advance(30)
+        assert world.scripted.fetched == ["first"]
+        await world.finish(task)
+
+    play(world, script)

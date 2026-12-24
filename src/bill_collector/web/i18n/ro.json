@@ -172,6 +172,7 @@
   "notice.account_busy": "Contul este folosit pentru altă operațiune. Încercați din nou peste câteva momente.",
   "notice.account_deleted": "Contul a fost șters.",
   "notice.check_held": "Verificarea nu a pornit: furnizorul ne-a refuzat cererile de curând. Cel mai bine este să așteptați până la {moment}.",
+  "notice.check_limited": "Verificarea nu a pornit: autentificarea a fost încercată prea des. Puteți verifica din nou de la {moment}.",
   "notice.check_not_now": "Verificarea nu a putut începe acum. Încercați din nou peste câteva minute.",
   "notice.check_paused": "Verificările sunt oprite până când vă conectați din nou.",
   "notice.check_off": "Verificarea nu a pornit: furnizorul acestui cont este dezactivat.",

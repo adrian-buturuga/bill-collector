@@ -3,7 +3,11 @@
 Too often may get the owner blocked and never means missed bills, so: one check a day at a
 time of the account's own, a few retries after a temporary failure, distance from a provider
 that has refused us, and nothing for an account that waits for its owner or whose provider is
-switched off. A check that the login limit stopped is made once the limit allows it.
+switched off. A check that the login limit stopped is made once the limit allows it, or once a
+session has been saved; until then asking for one does not start it either.
+
+A clock that was set back leaves runs dated ahead. They must not cause checks, or end what
+holds checks back.
 """
 
 import asyncio
@@ -74,17 +78,32 @@ def _latest_slot(account_id: str, now: datetime, window: tuple[time, time]) -> d
     return slot if slot <= now else slot_for(account_id, today - timedelta(days=1), *window)
 
 
-def _believable(runs: Sequence[CheckRun], now: datetime) -> list[CheckRun]:
-    return [run for run in runs if run.started_at <= now + _AHEAD]
-
-
 def _started(run: CheckRun) -> datetime:
     return run.started_at
 
 
+def _past(runs: Sequence[CheckRun], now: datetime) -> list[CheckRun]:
+    """Without the runs that are dated ahead: only these may let anything happen."""
+    return [run for run in runs if run.started_at <= now]
+
+
+def _limited_run(run: CheckRun) -> bool:
+    return run.category == ErrorCategory.LOGIN_LIMIT
+
+
+def _believable(runs: Sequence[CheckRun], now: datetime) -> list[CheckRun]:
+    """The runs that the rules go by, seen at the real time.
+
+    Those dated ahead still count where they hold something back. One that the login limit
+    stopped holds nothing back and would make a check due at every look, so it does not count.
+    """
+    near = [run for run in runs if run.started_at <= now + _AHEAD]
+    return [run for run in near if run.started_at <= now or not _limited_run(run)]
+
+
 def _sent(runs: Sequence[CheckRun]) -> list[CheckRun]:
     """Without the runs that the login limit stopped: no password was sent in those."""
-    return [run for run in runs if run.category != ErrorCategory.LOGIN_LIMIT]
+    return [run for run in runs if not _limited_run(run)]
 
 
 def _temporary(run: CheckRun) -> bool:
@@ -101,6 +120,25 @@ def _over(run: CheckRun) -> datetime:
     if finished is None or not timedelta() <= finished - run.started_at <= _LONGEST:
         return run.started_at
     return finished
+
+
+def _waits_for_limit(
+    runs: Sequence[CheckRun],
+    now: datetime,
+    limited_until: datetime | None,
+    session_saved: datetime | None,
+) -> bool:
+    """Whether another check would only meet the login limit again.
+
+    Asked only once the limit has stopped one, as a check with a working session needs no
+    password. A session saved after that run may be a working one.
+    """
+    last = max(_past(runs, now), key=_started, default=None)
+    if last is None or not _limited_run(last):
+        return False
+    if limited_until is None or now >= limited_until:
+        return False
+    return session_saved is None or not _over(last) < session_saved <= now
 
 
 def _just_signed_in(last_sign_in: datetime | None, now: datetime) -> bool:
@@ -124,6 +162,7 @@ def _check_due(
     now: datetime,
     window: tuple[time, time],
     limited_until: datetime | None,
+    session_saved: datetime | None,
 ) -> bool:
     if _just_signed_in(account.last_sign_in_at, now):
         return False
@@ -133,12 +172,15 @@ def _check_due(
         # Delayed if need be, and still the check of this slot.
         sent = _sent(runs)
         return not sent or now - max(map(_started, sent)) >= _COOLDOWN
-    if max(this_slot, key=_started).category != ErrorCategory.LOGIN_LIMIT:
+    so_far = _past(this_slot, now)
+    if not so_far or not _limited_run(max(so_far, key=_started)):
         return _retry_due(_sent(this_slot), now)
     # Stopped by the login limit: still to be made, unless the slot has had its success.
-    if any(run.outcome is RunOutcome.OK for run in this_slot):
+    if any(run.outcome is RunOutcome.OK for run in so_far):
         return False
-    return limited_until is None or now >= limited_until
+    if any(now - run.started_at < _COOLDOWN for run in _sent(_past(runs, now))):
+        return False
+    return not _waits_for_limit(runs, now, limited_until, session_saved)
 
 
 def _refresh_due(now: datetime, interval: timedelta, moments: Sequence[datetime | None]) -> bool:
@@ -152,7 +194,8 @@ def _hold_end(
 ) -> datetime | None:
     """Until when to stay away from a provider that refused us, or ``None`` if not now.
 
-    A check that succeeded since then shows that the provider takes us again.
+    A check that succeeded since then, and is not dated ahead, shows that the provider takes us
+    again.
     """
     refused = [_over(run) for run in runs if run.category in REFUSALS]
     if answer is not None and answer[1] in REFUSALS:
@@ -160,7 +203,7 @@ def _hold_end(
     if not refused or now >= max(refused) + _STAND_OFF:
         return None
     latest = max(refused)
-    if any(run.outcome is RunOutcome.OK and run.started_at > latest for run in runs):
+    if any(run.outcome is RunOutcome.OK and run.started_at > latest for run in _past(runs, now)):
         return None
     return latest + _STAND_OFF
 
@@ -194,6 +237,7 @@ def next_action(
     ``runs`` are its latest runs, ``keep_alive`` the interval its connector declares, and
     ``last_session_save`` is ``None`` if no session is stored. ``last_answer`` is when the
     latest keep-alive ended and how, and ``limited_until`` until when the login limit holds.
+    ``last_session_save`` also tells whether a check stopped by that limit may go ahead.
     """
     if account.state in PAUSED:
         return None
@@ -201,7 +245,7 @@ def next_action(
     last_answer = _trusted(last_answer, now)
     if _hold_end(runs, now, last_answer) is not None:
         return None
-    if _check_due(account, runs, now, window, limited_until):
+    if _check_due(account, runs, now, window, limited_until, last_session_save):
         return "check"
     if keep_alive is None or last_session_save is None:
         return None
@@ -247,6 +291,7 @@ def _next_check(
     answer: tuple[datetime, KeepAlive] | None,
     window: tuple[time, time],
     limited_until: datetime | None,
+    session_saved: datetime | None,
 ) -> datetime | None:
     """When a check is due next if nothing else happens until then.
 
@@ -265,7 +310,9 @@ def _next_check(
         moments.append(limited_until)
     for moment in sorted(moment for moment in moments if moment >= now):
         held = _hold_end(runs, moment, answer) is not None
-        if not held and _check_due(account, runs, moment, window, limited_until):
+        if held:
+            continue
+        if _check_due(account, runs, moment, window, limited_until, session_saved):
             return moment
     return None
 
@@ -329,6 +376,9 @@ class Scheduler:
             runs = self._runs(account_id, now)
             if not anyway and self.held_until(account_id) is not None:
                 return False
+            # The check after a sign-in uses its session, so the login limit is nothing to it.
+            if not after_sign_in and self.stopped_until(account_id) is not None:
+                return False
             if _cooling_down(account, runs, now, after_sign_in=after_sign_in):
                 return False
         except Exception as error:
@@ -348,6 +398,14 @@ class Scheduler:
             starts.append(signed_in)
         end = max(starts) + _COOLDOWN if starts else now
         return end if end > now else None
+
+    def stopped_until(self, account_id: str) -> datetime | None:
+        """Until when no check is started on request because of the login limit, if at all."""
+        now, limited = self._clock(), self._limited_until(account_id)
+        runs = self._runs(account_id, now)
+        if not _waits_for_limit(runs, now, limited, self._session_saved(account_id)):
+            return None
+        return max(moment for moment in (limited, self.cooling_until(account_id)) if moment)
 
     def held_until(self, account_id: str) -> datetime | None:
         """When the provider may be contacted again without being asked to, if it refused us."""
@@ -373,12 +431,16 @@ class Scheduler:
         now = self._clock()
         answer = _trusted(self._answers.get(account_id), now)
         runs, until = self._runs(account_id, now), self._limited_until(account_id)
-        return _next_check(account, runs, now, answer, self._window, until)
+        saved = self._session_saved(account_id)
+        return _next_check(account, runs, now, answer, self._window, until, saved)
 
     def _limited_until(self, account_id: str) -> datetime | None:
         """Asked for anew each time, as later sign-ins move it."""
         limit = self._runner.attempts.limit(account_id)
         return None if limit is None else limit.until
+
+    def _session_saved(self, account_id: str) -> datetime | None:
+        return self._repo.secret_updated_at(account_id, "session")
 
     def _account(self, account_id: str) -> Account | None:
         return next((a for a in self._repo.list_accounts() if a.id == account_id), None)
@@ -415,7 +477,7 @@ class Scheduler:
         try:
             now = self._clock()
             interval = self._interval(account)
-            saved = self._repo.secret_updated_at(account.id, "session") if interval else None
+            saved = self._session_saved(account.id)
             return next_action(
                 account,
                 self._runs(account.id, now),

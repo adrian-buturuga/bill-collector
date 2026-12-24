@@ -1323,3 +1323,46 @@ def test_checking_anyway_with_success_ends_the_refusal(
     answer = submit(browser, "/", f"/accounts/{account}/check")
     assert answer.headers["location"] == "/?notice=check_started"
     site.settle()
+
+
+@pytest.mark.parametrize(
+    ("language", "said"),
+    [
+        ("en", "You can check again from 23 Dec 2026, 10:31."),
+        ("ro", "Puteți verifica din nou de la 23 dec. 2026, 10:31."),
+    ],
+)
+def test_check_now_while_limited_says_from_when(
+    site: Site, home: Home, browser: Browser, language: str, said: str
+) -> None:
+    account = signed_out(site, home)
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    submit(browser, "/", f"/accounts/{account}/check")
+    site.settle()
+    site.wait(minutes=1)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == f"/?notice=check_limited&about={account}"
+    site.settle()
+    assert len(site.repo.list_runs(account, 10)) == 2
+    assert said in part(browser.get(f"{answer.headers['location']}&lang={language}"), "notice")
+    site.wait(minutes=14)
+    assert 'id="notice"' not in browser.get(answer.headers["location"]).text
+
+
+def test_check_anyway_while_limited_says_from_when(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home, AccountState.FAILING)
+    refused(site, home, account)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    form = offered(browser.follow(submit(browser, "/", f"/accounts/{account}/check")))
+    anyway(browser, account, form)
+    site.settle()
+    answer = anyway(browser, account, form)
+    assert answer.headers["location"] == f"/?notice=check_limited&about={account}"
+    assert "10:35" in part(browser.follow(answer), "notice")
+    for about in ("", "&about=x"):
+        assert 'id="notice"' not in browser.get(f"/?notice=check_limited{about}").text

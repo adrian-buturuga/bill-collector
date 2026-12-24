@@ -425,6 +425,8 @@ def _start_check(request: Request, account: Account, *, anyway: bool) -> str:
         return "account_busy"
     if not anyway and services.scheduler.held_until(account.id):
         return "check_held"
+    if services.scheduler.stopped_until(account.id):
+        return "check_limited"
     if services.scheduler.cooling_until(account.id):
         return "check_too_soon"
     return "check_not_now"
@@ -432,7 +434,7 @@ def _start_check(request: Request, account: Account, *, anyway: bool) -> str:
 
 def _checked(request: Request, account: Account, target: str, *, anyway: bool) -> Response:
     notice = _start_check(request, account, anyway=anyway)
-    about = {"about": account.id} if notice == "check_held" else {}
+    about = {"about": account.id} if notice in ("check_held", "check_limited") else {}
     return _back_to(target, notice, **about)
 
 

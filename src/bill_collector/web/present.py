@@ -70,11 +70,14 @@ _OUTCOMES = {
 _SIGNED_IN_ONLY = "notice.signed_in_only"
 # Followed by which account it is about, to offer a check in spite of the refusal.
 _CHECK_HELD = "notice.check_held"
+# Followed by which account it is about, to say from when it can be checked.
+_CHECK_LIMITED = "notice.check_limited"
 # What a change led to, by the short name that travels in the address after a redirect.
 NOTICES = {
     "account_busy": "notice.account_busy",
     "account_deleted": "notice.account_deleted",
     "check_held": _CHECK_HELD,
+    "check_limited": _CHECK_LIMITED,
     "check_not_now": "notice.check_not_now",
     "check_off": "notice.check_off",
     "check_paused": "notice.check_paused",
@@ -434,6 +437,13 @@ def _held_check(request: Request) -> HeldCheck | None:
     return HeldCheck(about, label, whole_minute(hold), hold_mark(hold))
 
 
+def _limited_notice(request: Request, t: Translator) -> str | None:
+    """From when the account in the address can be checked again, if the limit still says so."""
+    scheduler, about = request.app.state.services.scheduler, request.query_params.get("about", "")
+    until = scheduler.stopped_until(about)
+    return None if until is None else t(_CHECK_LIMITED, moment=t.moment(whole_minute(until)))
+
+
 def _notice(request: Request, held: HeldCheck | None) -> str | None:
     """What the last change led to, in words."""
     key = NOTICES.get(request.query_params.get("notice", ""))
@@ -442,6 +452,8 @@ def _notice(request: Request, held: HeldCheck | None) -> str | None:
         return None
     if key == _CHECK_HELD:
         return t(key, moment=t.moment(held.until)) if held else None
+    if key == _CHECK_LIMITED:
+        return _limited_notice(request, t)
     return _unchecked(request, t) if key == _SIGNED_IN_ONLY else t(key)
 
 

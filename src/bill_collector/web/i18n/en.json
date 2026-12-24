@@ -172,6 +172,7 @@
   "notice.account_busy": "Something else is being done with this account. Try again in a moment.",
   "notice.account_deleted": "The account was deleted.",
   "notice.check_held": "The check did not start: the provider refused our requests not long ago. It is best to wait until {moment}.",
+  "notice.check_limited": "The check did not start: signing in was tried too often. You can check again from {moment}.",
   "notice.check_not_now": "The check could not start now. Try again in a few minutes.",
   "notice.check_paused": "This account is paused until you sign in again.",
   "notice.check_off": "The check did not start: the provider of this account is switched off.",
