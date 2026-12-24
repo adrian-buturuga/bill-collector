@@ -23,7 +23,7 @@ from test_engie import (
 from bill_collector import runner as runner_module
 from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.money import Money
-from bill_collector.overview import Completeness, Dismissal, dismissal_mark, stop_counting
+from bill_collector.overview import Completeness
 from bill_collector.runner import AccountPausedError
 from bill_collector.storage.repo import AccountState, Repo, RunOutcome, open_database
 from bill_collector.web.present import due_text
@@ -120,21 +120,14 @@ def test_one_address_becomes_two(world: World) -> None:
     owes(world, 1)
     step(world, OWED)
     world.provider.addresses = [address(1), address(2)]
-    # The first address is given no balance any more; the debt stays, the new one owes nothing.
+    # The first address is given no balance while it owes; the debt stays.
     step(world, OWED)
-    assert world.places()["2"].balance is not None
     pays(world, 1)
-    for _ in range(3):
-        assert world.check() is RunOutcome.OK
-        # The kept balance is higher than the bills: a warning, and no debt hidden.
-        assert world.overview().total.mismatch
-        assert world.overview().completeness is not Completeness.COMPLETE
+    # Every bill is settled, so the balance kept from the time of one address is cleared.
+    for days_later in (1, 3, 30):
+        step(world, NOTHING, days=days_later)
     view = world.places()["1"]
-    assert view.balance_from is not None
-    mark = dismissal_mark(view, "balance")
-    assert stop_counting(world.repo, view.id, "balance", mark, world.now) is Dismissal.DONE
-    world.assert_fine(NOTHING)
-    step(world, NOTHING)
+    assert (view.balance, view.balance_from) == (Money(0, "RON"), None)
     owes(world, 2)
     step(world, OWED)
 

@@ -259,13 +259,6 @@ def _stand_in(
     return balance if wanted and floor >= owed else None
 
 
-def location_amounts(
-    bills: Sequence[tuple[BillFacts, bool]], balance: Money | None, today: date
-) -> Amounts:
-    """The totals of :func:`location_breakdown`."""
-    return location_breakdown(bills, balance, today).amounts
-
-
 def location_breakdown(
     bills: Sequence[tuple[BillFacts, bool]],
     balance: Money | None,

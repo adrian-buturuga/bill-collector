@@ -498,6 +498,11 @@ def _old_since(
     return min((at for at in given if at is not None and _is_stale(at, now)), default=None)
 
 
+def _holds_no_debt(location: Location, bills: Sequence[Bill]) -> bool:
+    """Whether there is only a balance of 0 or less, which leaves nothing to get old."""
+    return not bills and location.balance is not None and location.balance.minor <= 0
+
+
 def _location(
     household: Household,
     account: Account,
@@ -536,7 +541,9 @@ def _location(
         balance_from=location.balance_from,
         last_reported_at=location.balance_at,
         stale=stale,
-        old_since=_old_since(counted, bills, breakdown, now),
+        old_since=None
+        if vanished and _holds_no_debt(counted, bills)
+        else _old_since(counted, bills, breakdown, now),
         nothing_known=not bills and counted.balance is None,
         balance_unexplained=breakdown.balance_unexplained,
         balance_counted=None if breakdown.balance is None else breakdown.balance.amount,

@@ -337,7 +337,10 @@ def _snapshot(
         for key, document in documents.items()
         if key not in bills
     }
-    complete = None not in unbilled.values()
+    # One that owes nothing, or is a credit, hides no debt wherever it belongs.
+    complete = all(
+        home is not None or documents[key].balance.minor <= 0 for key, home in unbilled.items()
+    )
     found: dict[str, list[BillFacts]] = {key: [] for key in addresses}
     placed: set[str] = set()
     for location, entries in listed.items():

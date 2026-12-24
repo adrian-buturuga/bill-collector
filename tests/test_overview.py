@@ -411,6 +411,26 @@ def test_a_vanished_location_that_owes_makes_totals_old(
     assert not account.stale and overview.stale_accounts == 0
 
 
+@pytest.mark.parametrize("balance", [ron(0), ron(-3)])
+def test_a_vanished_location_with_a_kept_balance_of_nothing_is_not_old_data(
+    repo: Repo, balance: Money
+) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    # Given once, then left out of the last report that names the address.
+    repo.save_locations(account.id, [place("gone", balance=balance)], NOW - timedelta(days=60))
+    repo.save_locations(account.id, [place("gone")], NOW - timedelta(days=50))
+    repo.save_locations(account.id, [place("here", balance=ron(0))], NOW)
+    run(repo, account)
+    repo.set_state(account.id, AccountState.OK)
+
+    gone, _ = only(repo).accounts[0].locations
+
+    assert gone.vanished and gone.balance_from is not None
+    assert gone.old_since is None
+    assert only(repo).completeness is Completeness.COMPLETE
+
+
 @pytest.mark.parametrize(
     "vanished",
     [place("gone", fact("1", ron(0))), place("gone", balance=ron(-3))],

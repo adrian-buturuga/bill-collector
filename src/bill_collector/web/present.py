@@ -18,6 +18,7 @@ from bill_collector.overview import (
     LocationView,
     NextStep,
     Overview,
+    dismissible,
     owes,
 )
 from bill_collector.runner import PAUSED
@@ -221,7 +222,8 @@ def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[Re
                 found += [] if reason is None else [Reason(reason, link)]
             if location.balance_unexplained:
                 names = {"account": clean(account.label), "location": clean(location.label)}
-                found.append(Reason(t("reason.balance_unexplained", **names)))
+                link = "/accounts" if dismissible(location, "balance") else None
+                found.append(Reason(t("reason.balance_unexplained", **names), link))
     return found
 
 

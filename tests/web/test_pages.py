@@ -1652,6 +1652,19 @@ def test_the_reason_about_a_dropped_address_leads_to_the_action(
     assert reasons.count("href=") == 1
 
 
+@pytest.mark.parametrize("kept", [True, False])
+def test_the_reason_about_a_high_balance_leads_to_the_action_if_there_is_one(
+    home: Home, browser: Browser, kept: bool
+) -> None:
+    given = place("Main", OVERDUE, balance=ron(50000))
+    account = home.account(home.household(), "Digi", given, checked=NOW - 2 * HOUR)
+    home.check(account, NOW - HOUR, place("Main", OVERDUE) if kept else given)
+    reasons = part_html(browser.get("/"), "reasons").partition("</ul>")[0]
+    [line] = [item for item in reasons.split("<li>") if "higher than the known bills" in item]
+    # Only a balance that the latest report left out can be dropped.
+    assert ('href="/accounts"' in line) is kept
+
+
 @pytest.mark.parametrize(
     ("language", "said"),
     [

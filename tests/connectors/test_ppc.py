@@ -568,6 +568,19 @@ def test_a_document_of_no_address_makes_the_report_incomplete() -> None:
     assert {item.remaining for item in bills_of(snapshot).values()} == {None}
 
 
+@pytest.mark.parametrize("balance", ["0.00", "-5.00"])
+def test_a_document_of_no_address_that_owes_nothing_changes_nothing(balance: str) -> None:
+    def change(provider: Provider) -> None:
+        provider.bills["552"] = rows([])
+        provider.list_unpaid(document(99, paymentCode="424242", balance=balance))
+
+    snapshot = read(change)
+    assert snapshot.complete
+    assert "70099" not in bills_of(snapshot)
+    assert snapshot.locations[1].balance == Money(0, "RON")
+    assert None not in {item.remaining for item in bills_of(snapshot).values()}
+
+
 def test_an_address_with_only_an_unpaid_document_has_no_zero_balance() -> None:
     def change(provider: Provider) -> None:
         provider.bills = {"551": rows([]), "552": rows([])}

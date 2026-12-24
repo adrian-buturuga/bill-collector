@@ -440,7 +440,8 @@ def test_what_a_bill_says() -> None:
     assert (first.provider_location_id, first.label) == ("5501001", STREET)
     # Gas and electricity list one bill twice; it counts once.
     assert placed(snapshot) == [["910001", "910002", "910003"], ["910004", "910005"]]
-    assert (first.balance, second.balance) == (None, None)
+    # Something is unpaid at the first; every bill of the second is settled.
+    assert (first.balance, second.balance) == (None, ron(0))
     assert bills_of(snapshot)["910002"] == BillFacts(
         provider_bill_id="910002",
         number="910002",
@@ -454,7 +455,17 @@ def test_what_a_bill_says() -> None:
 
 @pytest.mark.parametrize(
     ("given", "minor"),
-    [(12, 1200), ("12.5", 1250), ("0.00", 0), (0, 0), ("-3.10", -310)],
+    [
+        (12, 1200),
+        ("12.5", 1250),
+        ("0.00", 0),
+        (0, 0),
+        ("-3.10", -310),
+        (12.5, 1250),
+        (100.05, 10005),
+        (-3.1, -310),
+        (0.0, 0),
+    ],
 )
 def test_amounts(given: Any, minor: int) -> None:
     def change(provider: Provider) -> None:
@@ -484,11 +495,12 @@ BROKEN = [
     without(invoice(4), "total"),
     invoice(4, total=None),
     invoice(4, total="12,50"),
-    invoice(4, total=12.5),
+    invoice(4, total=12.505),
+    invoice(4, total=0.001),
     invoice(4, total=True),
     invoice(4, unpaid=None),
     invoice(4, unpaid=""),
-    invoice(4, unpaid=12.5),
+    invoice(4, unpaid=12.505),
     invoice(4, unpaid="soon"),
     without(invoice(4), "due_date"),
     invoice(4, due_date="10.02.2026"),
@@ -552,8 +564,8 @@ def test_a_bill_at_two_addresses_goes_to_the_lowest_number() -> None:
     snapshot = read(change)
     assert [item.provider_location_id for item in snapshot.locations] == ["5501002", "5501001"]
     assert placed(snapshot) == [[], ["910001"]]
-    # What it listed is counted elsewhere, and nothing is unpaid.
-    assert balances(snapshot) == [ron(0), None]
+    # What one listed is counted at the other, and nothing is unpaid at either.
+    assert balances(snapshot) == [ron(0), ron(0)]
 
 
 def test_an_old_unpaid_bill_comes_from_the_balance_details() -> None:

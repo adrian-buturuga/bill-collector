@@ -9,6 +9,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, timedelta
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import version
 from typing import Any
 
@@ -42,6 +43,7 @@ from bill_collector.domain.money import Money
 _HOST = "gwss.engie.ro"
 _URL = f"https://{_HOST}/myservices/v1"
 _CURRENCY = "RON"
+_BAN = Decimal("0.01")
 _DEVICE = {
     "Accept": "application/json",
     "source": "android",
@@ -165,16 +167,32 @@ def _unpadded(row: Row, name: str) -> str:
 
 
 def _money(row: Row, name: str) -> Money:
-    """A whole number or a text with a decimal point; a fraction would have been a float."""
+    """A number, or a text with a decimal point, of whole bani.
+
+    A fraction is read as a ``Decimal``, never as a float.
+    """
     value = row.get(name)
     if type(value) is int:
         value = str(value)
+    elif isinstance(value, Decimal):
+        return _bani(value)
     if not isinstance(value, str):
         raise format_changed()
     try:
         return Money.parse(value, _CURRENCY, decimal=".")
     except ValueError:
         raise format_changed() from None
+
+
+def _bani(value: Decimal) -> Money:
+    """A fraction of the answer that is a whole number of bani."""
+    try:
+        rounded = value.quantize(_BAN)
+    except InvalidOperation:  # too large to hold its bani
+        raise format_changed() from None
+    if rounded != value:
+        raise format_changed()
+    return Money(int(rounded.scaleb(2)), _CURRENCY)
 
 
 def _date(row: Row, name: str) -> date | None:
@@ -340,7 +358,8 @@ def _place_balance(
     if single:
         # A total of nothing is not taken from an answer that is not fully understood.
         return total if complete or total.minor > 0 else None
-    if bills or unknown or not complete:
+    # Bills that are all settled owe nothing, so this also ends a balance kept for the address.
+    if any(_owed(bill) for bill in bills) or unknown or not complete:
         return None
     return Money(0, _CURRENCY)
 
