@@ -1,6 +1,6 @@
 import json
 from collections.abc import Iterator
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -269,6 +269,38 @@ def test_a_balance_above_the_bills_is_incomplete(
     assert household.completeness is expected
     assert household.accounts[0].locations[0].balance_unexplained is (
         expected is Completeness.INCOMPLETE
+    )
+
+
+@pytest.mark.parametrize(("balance", "complete"), [(10000, False), (25000, True)])
+def test_a_balance_that_has_not_caught_up_with_a_changed_total(
+    repo: Repo, balance: int, complete: bool
+) -> None:
+    account = connected(repo, repo.add_household("Home").id, place("a", fact("1", ron(10000))))
+    grown = replace(fact("1", None), total=ron(25000))
+    repo.save_locations(account.id, [place("a", grown, balance=ron(balance))], NOW)
+
+    household = only(repo)
+
+    assert household.amounts.outstanding == {"RON": balance}
+    assert household.amounts.incomplete is not complete
+    expected = Completeness.COMPLETE if complete else Completeness.INCOMPLETE
+    assert household.completeness is expected
+
+
+@pytest.mark.parametrize(("balance", "mismatch"), [(12000, False), (15000, True)])
+def test_a_marked_bill_of_unknown_amount_explains_a_balance_up_to_its_total(
+    repo: Repo, balance: int, mismatch: bool
+) -> None:
+    unknown = replace(fact("1", None), total=ron(12000))
+    connected(repo, repo.add_household("Home").id, place("a", unknown, balance=ron(balance)))
+    repo.set_manual_paid(repo.list_bills()[0].id, True, NOW)
+
+    household = only(repo)
+
+    assert household.amounts.mismatch is mismatch
+    assert household.completeness is (
+        Completeness.INCOMPLETE if mismatch else Completeness.COMPLETE
     )
 
 

@@ -140,14 +140,40 @@ class BillHistory:
         """The mark holds until the provider reports something that it was not made against."""
         if self.marked_after is None:
             return False
-        for index in range(self.marked_after, len(self.reports)):
-            before, new = self.reports[:index], self.reports[index]
-            if new.remaining is not None:
-                if new.remaining != left_to_pay(before):
-                    return False
-            elif new.total is not None and new.total != self._basis(before):
-                return False
-        return True
+        return not any(map(self._ends_mark, range(self.marked_after, len(self.reports))))
+
+    def _ends_mark(self, index: int) -> bool:
+        before, new = self.reports[:index], self.reports[index]
+        if new.remaining is None:
+            return self._grows(index)
+        if new.remaining != left_to_pay(before):
+            return True
+        known = named_total(before)
+        return known is not None and new.total not in (None, known)
+
+    def _grows(self, index: int) -> bool:
+        """Whether this report names another total than what there was to compare it with."""
+        before, total = self.reports[:index], self.reports[index].total
+        basis = self._basis(before)
+        return total is not None and basis is not None and total != basis
+
+    @property
+    def new_total(self) -> Money | None:
+        """The total, if it changed and what is left of it has not been said since."""
+        changed = False
+        for index, item in enumerate(self.reports):
+            if item.remaining is not None or item.explicitly_paid:
+                changed = False
+            elif self._grows(index):
+                changed = True
+        return named_total(self.reports) if changed else None
+
+    @property
+    def explained(self) -> Money | None:
+        """What a balance may still include of this bill, once the owner has marked it."""
+        if left_to_pay(self.reports) is None:
+            return named_total(self.reports)
+        return self.owed
 
     @staticmethod
     def _basis(reports: Sequence[BillFacts]) -> Money | None:
@@ -201,17 +227,21 @@ class LocationHistory:
         return [item for item in self.bills.values() if not item.is_marked]
 
     @staticmethod
-    def _sum(bills: Iterable[BillHistory], currency: str) -> int:
-        amounts = [item.owed for item in bills]
+    def _sum(amounts: Iterable[Money | None], currency: str) -> int:
         return sum(item.minor for item in amounts if item and item.currency == currency)
 
     def owed(self, currency: str) -> int:
         """The bills to be paid, as far as their amounts are known."""
-        return self._sum(self.open_bills, currency)
+        return self._sum((item.owed for item in self.open_bills), currency)
 
     def marked(self, currency: str) -> int:
         """How much the owner says to have paid, which a balance may still include."""
-        return self._sum((item for item in self.bills.values() if item.is_marked), currency)
+        marked = (item for item in self.bills.values() if item.is_marked)
+        return self._sum((item.explained for item in marked), currency)
+
+    def new_totals(self, currency: str) -> int:
+        """The totals of open bills that changed without saying what is left."""
+        return self._sum((item.new_total for item in self.open_bills), currency)
 
     def balance(self, currency: str) -> int:
         """The last balance given, if it was in this currency."""
@@ -385,6 +415,15 @@ def assert_debts_are_told(known: LocationHistory, view: LocationView, account: A
         if known.is_unexplained(currency) and total < balance:
             assert view.amounts.mismatch
             assert account.completeness is Completeness.INCOMPLETE
+        # A balance that has not reached changed totals may not have caught up with them.
+        changed = known.new_totals(currency)
+        if changed and balance < owed + changed:
+            assert view.amounts.incomplete
+    # A warning about the balance needs a reason: the marks explain it up to their amounts.
+    if view.amounts.mismatch:
+        money = known.balances[-1][0]
+        floor, owed = max(money.minor, 0), known.owed(money.currency)
+        assert floor < owed or floor > owed + known.marked(money.currency)
     # A bill whose amount is not known is counted as such. An earlier balance does not cover it.
     unknown = sum(item.is_unknown for item in known.open_bills)
     assert view.amounts.unknown_bills == unknown
@@ -446,6 +485,9 @@ def assert_certainty(
 @example([first(OWES, replace(OWES, provider_bill_id="b", remaining=None), balance=ron(250))])
 @example([first(OWES, balance=ron(100)), again(remaining=None, balance=None)])
 @example([first(balance=ron(250)), first(replace(OWES, remaining=None))])
+@example([first(OWES, balance=ron(100)), again(total=ron(150), remaining=None)])
+@example([first(OWES), Mark(0, True), again(total=ron(150), remaining=ron(100))])
+@example([first(replace(OWES, remaining=None), balance=ron(100)), Mark(0, True)])
 @given(sequence=st.lists(steps, min_size=4, max_size=10))
 def test_a_reported_debt_is_never_lost(world: World, sequence: list[Step]) -> None:
     known: dict[str, LocationHistory] = {}

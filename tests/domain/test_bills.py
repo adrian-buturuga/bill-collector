@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
@@ -10,6 +11,7 @@ from bill_collector.domain.bills import (
     BillStatus,
     derive_status,
     location_amounts,
+    location_breakdown,
     today_in_bucharest,
 )
 from bill_collector.domain.money import Money
@@ -365,8 +367,10 @@ def test_balance_range_with_a_manual_payment(balance: int, mismatch: bool) -> No
 @pytest.mark.parametrize(
     "balance,mismatch", [(199, True), (200, False), (201, True), (500000, True)]
 )
-def test_unknown_manual_amount_counts_as_zero(balance: int, mismatch: bool) -> None:
-    bills = [(bill(None, None), True), (bill(200, T), False)]
+def test_a_marked_bill_without_amount_or_total_explains_nothing(
+    balance: int, mismatch: bool
+) -> None:
+    bills = [(bill(None, None, None), True), (bill(200, T), False)]
     assert location_amounts(bills, Money(balance, "RON"), T).mismatch is mismatch
 
 
@@ -393,3 +397,68 @@ def test_known_open_debt_is_never_hidden(
             and facts.remaining.minor > 0
         )
         assert a.due_now.get(currency, 0) + a.upcoming.get(currency, 0) >= known
+
+
+def changed(bill_id: str, total: int, *, currency: str = "RON", paid: bool = False) -> BillFacts:
+    """A bill whose total changed without the provider saying what is left."""
+    return replace(
+        bill(None, T, total, currency=currency, explicitly_paid=paid), provider_bill_id=bill_id
+    )
+
+
+@pytest.mark.parametrize("balance,incomplete", [(0, True), (249, True), (250, False), (900, False)])
+def test_balance_below_the_new_total_of_a_changed_bill(balance: int, incomplete: bool) -> None:
+    bills = [(changed("a", 250), False)]
+    a = location_breakdown(bills, Money(balance, "RON"), T, changed_bills={"a"}).amounts
+    assert a.outstanding == ({"RON": balance} if balance else {})
+    assert a.incomplete is incomplete and not a.mismatch
+
+
+def test_a_bill_whose_amount_was_never_given_does_not_make_the_balance_outdated() -> None:
+    a = location_breakdown([(changed("a", 250), False)], Money(100, "RON"), T).amounts
+    assert not a.incomplete
+
+
+@pytest.mark.parametrize("balance,incomplete", [(599, True), (600, False)])
+def test_changed_bills_and_open_amounts_add_up_against_the_balance(
+    balance: int, incomplete: bool
+) -> None:
+    bills = [
+        (changed("a", 250), False),
+        (changed("b", 300), False),
+        (replace(bill(50, T), provider_bill_id="c"), False),
+        # Neither marked bills nor other currencies are expected in the balance.
+        (changed("d", 1000), True),
+        (replace(bill(70, T, currency="EUR"), provider_bill_id="e"), False),
+    ]
+    a = location_breakdown(bills, Money(balance, "RON"), T, changed_bills={"a", "b", "d"}).amounts
+    assert a.incomplete is incomplete
+
+
+def test_a_marked_changed_bill_does_not_count_against_the_balance() -> None:
+    bills = [(changed("a", 250), True), (changed("b", 40), False)]
+    a = location_breakdown(bills, Money(40, "RON"), T, changed_bills={"a", "b"}).amounts
+    assert not a.incomplete
+
+
+@pytest.mark.parametrize("balance,mismatch", [(119, False), (120, False), (121, True)])
+def test_a_marked_bill_of_unknown_amount_explains_its_total(balance: int, mismatch: bool) -> None:
+    breakdown = location_breakdown([(bill(None, T, 120), True)], Money(balance, "RON"), T)
+    assert breakdown.amounts.mismatch is mismatch
+    assert breakdown.balance_unexplained is mismatch
+
+
+def test_a_marked_bill_called_paid_explains_nothing() -> None:
+    bills = [(bill(None, T, 120, explicitly_paid=True), True)]
+    assert location_amounts(bills, Money(120, "RON"), T).mismatch
+
+
+@pytest.mark.parametrize("balance,used", [(220, False), (221, True)])
+def test_a_marked_total_explains_a_balance_above_kept_amounts(balance: int, used: bool) -> None:
+    bills = [
+        (replace(bill(100, T), provider_bill_id="a"), False),
+        (replace(bill(None, T, 120), provider_bill_id="b"), True),
+    ]
+    breakdown = location_breakdown(bills, Money(balance, "RON"), T, kept_bills={"a"})
+    assert (breakdown.balance is not None) is used
+    assert not breakdown.amounts.mismatch

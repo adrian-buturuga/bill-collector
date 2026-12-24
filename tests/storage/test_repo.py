@@ -228,6 +228,73 @@ def test_a_mark_ends_with_another_total_and_no_amount(
     assert stored.remaining == (ron(500) if holds and not says_paid else None)
 
 
+@pytest.mark.parametrize(
+    ("first", "total", "holds"),
+    [
+        (ron(10_000), ron(10_000), True),
+        (ron(10_000), None, True),
+        (ron(10_000), ron(15_000), False),
+        (ron(10_000), Money(10_000, "EUR"), False),
+        # There was no total before, so naming one is no change.
+        (None, ron(15_000), True),
+    ],
+)
+def test_a_mark_ends_with_another_total_even_if_the_old_amount_is_repeated(
+    repo: Repo, account: Account, first: Money | None, total: Money | None, holds: bool
+) -> None:
+    repo.save_locations(account.id, [at(replace(bill(remaining=ron(500)), total=first))], NOW)
+    repo.set_manual_paid(repo.list_bills()[0].id, True, NOW)
+    repo.save_locations(account.id, [at(replace(bill(remaining=ron(500)), total=total))], LATER)
+
+    [stored] = repo.list_bills()
+    assert (stored.manual_paid_at is not None) is holds
+    assert stored.remaining == ron(500) and stored.total_changed_at is None
+
+
+def test_a_first_total_for_a_bill_without_amounts_is_no_change(
+    repo: Repo, account: Account
+) -> None:
+    repo.save_locations(account.id, [at(replace(bill(), total=None))], NOW)
+    repo.set_manual_paid(repo.list_bills()[0].id, True, NOW)
+    repo.save_locations(account.id, [at(bill())], LATER)
+
+    [stored] = repo.list_bills()
+    assert (stored.manual_paid_at, stored.total_changed_at) == (NOW, None)
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [bill(remaining=ron(12_000)), replace(bill(), explicitly_paid=True)],
+    ids=["amount", "says paid"],
+)
+def test_when_a_total_changed_is_kept_until_the_provider_says_what_is_left(
+    repo: Repo, account: Account, ending: BillFacts
+) -> None:
+    def changed_at() -> datetime | None:
+        return repo.list_bills()[0].total_changed_at
+
+    repo.save_locations(account.id, [at(bill())], NOW)
+    assert changed_at() is None
+    repo.save_locations(account.id, [at(replace(bill(), total=ron(12_000)))], LATER)
+    assert changed_at() == LATER
+    for total in (ron(12_000), None):
+        repo.save_locations(account.id, [at(replace(bill(), total=total))], LATER + timedelta(1))
+        assert changed_at() == LATER
+    repo.save_locations(account.id, [at(ending)], LATER + timedelta(2))
+    assert changed_at() is None
+
+
+def test_a_total_that_changes_as_the_bill_is_called_paid_is_not_remembered(
+    repo: Repo, account: Account
+) -> None:
+    repo.save_locations(account.id, [at(bill())], NOW)
+    repo.save_locations(
+        account.id, [at(replace(bill(), total=ron(12_000), explicitly_paid=True))], LATER
+    )
+
+    assert repo.list_bills()[0].total_changed_at is None
+
+
 def test_a_bill_called_paid_has_no_amount_left(repo: Repo, account: Account) -> None:
     repo.save_locations(account.id, [at(bill(remaining=ron(500)))], NOW)
     repo.save_locations(account.id, [at(replace(bill(), explicitly_paid=True))], LATER)

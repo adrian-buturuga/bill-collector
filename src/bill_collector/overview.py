@@ -359,6 +359,7 @@ def _location(
         today,
         kept_bills={bill.provider_bill_id for bill in bills if bill.remaining_from},
         balance_is_kept=location.balance_from is not None,
+        changed_bills={bill.provider_bill_id for bill in bills if bill.total_changed_at},
     )
     stale = location.balance_at is None or _is_stale(location.balance_at, now)
     return LocationView(

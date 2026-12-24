@@ -38,7 +38,9 @@ from sqlalchemy import (
     case,
     delete,
     func,
+    literal,
     literal_column,
+    not_,
     or_,
     select,
     update,
@@ -52,6 +54,7 @@ from bill_collector.domain.money import Money
 from bill_collector.storage.backup import BackupError, back_up
 from bill_collector.storage.engine import IMMEDIATE, sqlite_engine
 from bill_collector.storage.tables import (
+    UTCDateTime,
     account,
     admin,
     bill,
@@ -383,26 +386,21 @@ def _upsert_location(
     return str(connection.execute(statement).scalar_one())
 
 
-def _has_new_total(new: Any) -> ColumnElement[bool]:
-    """Whether a report names another total than the one known, or than the remaining amount."""
+def _differs_from(new: Any, minor: Any, currency: Any) -> ColumnElement[bool]:
+    """Whether a report names a total other than this amount. None on either side is no change."""
     return and_(
         new.total_minor.is_not(None),
-        or_(
-            new.total_minor.is_distinct_from(
-                func.coalesce(bill.c.total_minor, bill.c.remaining_minor)
-            ),
-            new.total_currency.is_distinct_from(
-                func.coalesce(bill.c.total_currency, bill.c.remaining_currency)
-            ),
-        ),
+        minor.is_not(None),
+        or_(new.total_minor.is_distinct_from(minor), new.total_currency.is_distinct_from(currency)),
     )
 
 
 def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now: datetime) -> None:
     """Store a bill. What the provider did not say this time keeps its last value.
 
-    Except that with another total, the last remaining amount and the owner's mark no longer
-    hold: how much is left is unknown until the provider says so.
+    Except that with another total the owner's mark no longer holds, and without a remaining
+    amount neither does the last one: how much is left is unknown until the provider says so.
+    When that happened is kept until it does.
     """
     said: dict[str, Any] = {
         "number": facts.number,
@@ -431,13 +429,26 @@ def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now
             bill.c.remaining_minor.is_not_distinct_from(statement.excluded.remaining_minor),
             bill.c.remaining_currency.is_not_distinct_from(statement.excluded.remaining_currency),
         )
-        reported["manual_paid_at"] = case((same_remaining, bill.c.manual_paid_at))
+        other_total = _differs_from(statement.excluded, bill.c.total_minor, bill.c.total_currency)
+        holds = and_(same_remaining, not_(other_total))
+        reported["manual_paid_at"] = case((holds, bill.c.manual_paid_at))
+        reported["total_changed_at"] = None
     else:
-        new_total = _has_new_total(statement.excluded)
+        # Without an earlier total, the remaining amount is what a new total differs from.
+        new_total = _differs_from(
+            statement.excluded,
+            func.coalesce(bill.c.total_minor, bill.c.remaining_minor),
+            func.coalesce(bill.c.total_currency, bill.c.remaining_currency),
+        )
         kept = ["manual_paid_at"]
         if not facts.explicitly_paid:
             kept += ["remaining_minor", "remaining_currency", "remaining_given_at"]
         reported |= {name: case((new_total, None), else_=bill.c[name]) for name in kept}
+        reported["total_changed_at"] = (
+            None
+            if facts.explicitly_paid
+            else case((new_total, literal(now, UTCDateTime)), else_=bill.c.total_changed_at)
+        )
     connection.execute(
         statement.on_conflict_do_update(
             index_elements=[bill.c.location_id, bill.c.provider_bill_id], set_=reported
