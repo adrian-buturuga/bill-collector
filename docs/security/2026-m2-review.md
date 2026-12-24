@@ -11,8 +11,8 @@ named below.
 ## Result
 
 No critical, high or medium finding in the application. Three low findings of the penetration
-test are fixed. One limit that a restart resets is accepted, and two low findings of
-[M1](2026-m1-review.md) remain in part. The base image still has high or critical vulnerabilities
+test are fixed. One limit that a restart resets is accepted. Of the low findings of
+[M1](2026-m1-review.md) one is still open and one remains in part. The base image still has high or critical vulnerabilities
 without a fix, accepted until a date.
 
 ## Scope and method
