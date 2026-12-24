@@ -420,6 +420,20 @@ def test_a_stored_secret_is_only_said_to_be_saved(
     assert stored(site, account)[0] == OLD
 
 
+def test_an_account_of_a_switched_off_provider_can_be_signed_in_again(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.ACTION_REQUIRED)
+    del site.services.registry._connectors["scripted"]
+    # Still there, under the only name that is left, and nothing is asked of the provider.
+    assert "scripted" in browser.get("/accounts").text
+    assert browser.get(path_of(account)).status_code == 200
+    assert stored(site, account)[0] == OLD
+    site.services.registry._connectors["scripted"] = provider
+    assert log_in(browser, account, password="").status_code == 303
+    assert provider.logins == [OLD]
+
+
 def test_a_stored_secret_can_be_replaced(site: Site, browser: Browser, provider: Scripted) -> None:
     account = add_account(site, saved=True)
     log_in(browser, account)

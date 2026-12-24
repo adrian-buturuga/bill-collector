@@ -264,7 +264,7 @@ class World:
         self.repo = repo
         self.now = START
         self.provider = Provider()
-        registry = Registry(enable_simulated=False)
+        registry = Registry(enable_simulated=False, providers=())
         registry._connectors["scripted"] = self.provider
         self.vault = Vault(repo, bytes(range(32)), lambda: self.now)
         self.runner = Runner(repo, self.vault, registry, lambda: self.now)

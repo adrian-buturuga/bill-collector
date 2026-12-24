@@ -244,7 +244,7 @@ def test_challenge_state_is_not_in_its_repr() -> None:
 
 
 def test_registry() -> None:
-    registry = Registry(enable_simulated=True)
+    registry = Registry(enable_simulated=True, providers=())
     assert [c.manifest.id for c in registry.all()] == ["simulated", "simulated_sms"]
     assert registry.get("simulated").manifest.hosts == frozenset({"simulated.invalid"})
     assert not registry.get("simulated").manifest.interactive_login
@@ -254,7 +254,7 @@ def test_registry() -> None:
 
 
 def test_registry_without_simulated() -> None:
-    registry = Registry(enable_simulated=False)
+    registry = Registry(enable_simulated=False, providers=())
     assert registry.all() == ()
     with pytest.raises(KeyError):
         registry.get("simulated")

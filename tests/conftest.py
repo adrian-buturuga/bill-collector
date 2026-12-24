@@ -2,6 +2,7 @@ import os
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import httpx
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
@@ -14,6 +15,43 @@ from keyring.errors import PasswordDeleteError
 NO_KEYCHAIN = "keyring.backends.fail.Keyring"
 os.environ["PYTHON_KEYRING_BACKEND"] = NO_KEYCHAIN
 keyring.set_keyring(load_keyring(NO_KEYCHAIN))
+
+# No program started by a test offers a real provider: the guard below cannot reach into it.
+os.environ["BILL_COLLECTOR_PROVIDERS"] = ""
+
+_THIS_MACHINE = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+@pytest.fixture(autouse=True)
+def off_machine(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """No test may send an HTTP request off this machine, for example to a provider.
+
+    Such a request is not sent, and it fails the test at its end, also if the code under test
+    swallows the error. The value is the hosts that were tried.
+    """
+    tried: list[str] = []
+    send = httpx.HTTPTransport.handle_request
+    send_async = httpx.AsyncHTTPTransport.handle_async_request
+
+    def stop(request: httpx.Request) -> None:
+        if request.url.host not in _THIS_MACHINE:
+            tried.append(request.url.host)
+            raise AssertionError(f"a test must not ask {request.url.host}")
+
+    def guarded(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        stop(request)
+        return send(transport, request)
+
+    async def guarded_async(
+        transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        stop(request)
+        return await send_async(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", guarded)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", guarded_async)
+    yield tried
+    assert not tried, f"requests that would have left this machine: {', '.join(tried)}"
 
 
 class MemoryKeyring(KeyringBackend):

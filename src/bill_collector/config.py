@@ -1,19 +1,33 @@
 """Application settings, read from ``BILL_COLLECTOR_*`` environment variables."""
 
+import os
 import re
 from datetime import time
 from ipaddress import IPv6Address, ip_network
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Self
 from urllib.parse import urlsplit
 
 from platformdirs import user_data_path
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from bill_collector.connectors import registry
 
 
 def _default_data_dir() -> Path:
     return user_data_path("bill-collector", appauthor=False)
+
+
+def _default_providers() -> frozenset[str]:
+    """All real providers, unless the variable is there and empty.
+
+    An empty variable means the default for every other setting, so it is looked at here.
+    """
+    given = {name.upper(): value for name, value in os.environ.items()}
+    if given.get("BILL_COLLECTOR_PROVIDERS") == "":
+        return frozenset()
+    return frozenset(registry.REAL)
 
 
 def _host_name(text: str) -> str:
@@ -49,6 +63,23 @@ class Settings(BaseSettings):
     window_start: time = time(6)
     window_end: time = time(9)
     enable_simulated: bool = False
+    # The real providers to offer, written with commas between them.
+    providers: Annotated[frozenset[str], NoDecode] = Field(default_factory=_default_providers)
+
+    @field_validator("providers", mode="before")
+    @classmethod
+    def _providers_are_split_at_commas(cls, value: object) -> object:
+        return value.split(",") if isinstance(value, str) else value
+
+    @field_validator("providers")
+    @classmethod
+    def _providers_are_known(cls, value: frozenset[str]) -> frozenset[str]:
+        names = frozenset(name.strip().lower() for name in value) - {""}
+        if not names <= registry.REAL.keys():
+            # What was typed is not repeated: it may be anything, also a secret.
+            valid = ", ".join(sorted(registry.REAL)) or "none yet"
+            raise ValueError(f"providers names an unknown provider; the valid names are: {valid}")
+        return names
 
     @field_validator("public_url")
     @classmethod

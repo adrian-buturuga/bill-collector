@@ -118,7 +118,7 @@ class Site:
         def clock() -> datetime:
             return self.now
 
-        registry = Registry(enable_simulated=True)
+        registry = Registry(enable_simulated=True, providers=())
         vault = Vault(self.repo, KEY, clock)
         runner = Runner(self.repo, vault, registry, clock)
         window = (self.settings.window_start, self.settings.window_end)

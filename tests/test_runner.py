@@ -110,7 +110,7 @@ class Scripted:
 
 class Connectors(Registry):
     def __init__(self, *connectors: Connector) -> None:
-        super().__init__(enable_simulated=False)
+        super().__init__(enable_simulated=False, providers=())
         self._connectors = {connector.manifest.id: connector for connector in connectors}
 
 

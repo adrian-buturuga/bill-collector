@@ -271,7 +271,9 @@ def _serve(args: argparse.Namespace) -> None:
     _warn_if_exposed(settings)
     with StopSignals() as signals, _database(settings, create=True) as repo:
         vault = _open_vault(settings, repo)
-        registry = Registry(enable_simulated=settings.enable_simulated)
+        registry = Registry(
+            enable_simulated=settings.enable_simulated, providers=settings.providers
+        )
         runner = Runner(repo, vault, registry, now)
         runner.recover()
         window = (settings.window_start, settings.window_end)

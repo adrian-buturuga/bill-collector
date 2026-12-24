@@ -64,6 +64,8 @@ def _serves(command: Path, folder: Path) -> None:
         "BILL_COLLECTOR_DATA_DIR": str(folder / "data"),
         "BILL_COLLECTOR_KEY_FILE": str(folder / "key"),
         "BILL_COLLECTOR_PORT": str(port),
+        # A check of the installation must never reach a real provider.
+        "BILL_COLLECTOR_PROVIDERS": "",
     }
     with (folder / "output.txt").open("w", encoding="utf-8") as output:
         process = subprocess.Popen(

@@ -35,6 +35,9 @@ KEY_PATH = "/run/secrets/bill_collector_key"
 
 def docker(*args: str | Path, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run a Docker command; both outputs of a container end up in ``stdout``."""
+    if args[0] == "run":
+        # No container of these tests may offer a real provider.
+        args = ("run", "--env", "BILL_COLLECTOR_PROVIDERS=", *args[1:])
     done = subprocess.run(
         [shutil.which("docker") or "docker", *map(str, args)],
         stdin=subprocess.DEVNULL,
@@ -103,7 +106,10 @@ class Installation:
                 "bill-collector": {
                     "image": image,
                     "labels": [LABEL],
-                    "environment": {"BILL_COLLECTOR_ENABLE_SIMULATED": "true"},
+                    "environment": {
+                        "BILL_COLLECTOR_ENABLE_SIMULATED": "true",
+                        "BILL_COLLECTOR_PROVIDERS": "",
+                    },
                 }
             },
             "secrets": {"bill_collector_key": {"file": str(self.key)}},

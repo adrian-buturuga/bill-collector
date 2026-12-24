@@ -175,6 +175,7 @@ class Process:
             "BILL_COLLECTOR_KEY_FILE": str(self.key),
             "BILL_COLLECTOR_PORT": str(self.port),
             "BILL_COLLECTOR_ENABLE_SIMULATED": "true",
+            "BILL_COLLECTOR_PROVIDERS": "",
             "PYTHONWARNINGS": "error",
         }
         self.output = folder / "output.txt"

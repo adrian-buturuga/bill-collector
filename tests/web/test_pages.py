@@ -1,6 +1,7 @@
 import asyncio
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -10,7 +11,10 @@ import pytest
 from fastapi.routing import iter_route_contexts
 from website import LOCAL, NOW, RIGHT, Browser, Site, csrf_in, open_site, part, words
 
+from prepare import not_simulated
+
 from bill_collector.connectors.base import ErrorCategory
+from bill_collector.connectors.simulated import SimulatedConnector
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
 from bill_collector.runner import PAUSED
@@ -1014,3 +1018,12 @@ def test_the_menu_is_only_for_the_administrator(site: Site, browser: Browser) ->
 def test_an_unknown_notice_shows_nothing(browser: Browser) -> None:
     page = browser.get("/accounts", params={"notice": HOSTILE})
     assert 'id="notice"' not in page.text and "alert(1)" not in part(page, "live")
+
+
+def test_the_attack_scan_notices_a_real_provider(site: Site, browser: Browser) -> None:
+    site.repo.add_household("Home")
+    assert not_simulated(browser.get("/accounts").text) == []
+    real = SimulatedConnector()
+    real.manifest = replace(real.manifest, id="example")
+    site.services.registry._connectors["example"] = real
+    assert not_simulated(browser.get("/accounts").text) == ["example"]

@@ -66,6 +66,15 @@ def _must(happened: object, what: str) -> None:
         raise SystemExit(f"this change did not work: {what}")
 
 
+def not_simulated(page: str) -> list[str]:
+    """The providers that the page offers for a new account and that are not invented."""
+    found = re.search(r'<select id="connector" name="connector">(.*?)</select>', page, re.DOTALL)
+    if found is None:
+        raise SystemExit("/accounts offers no provider")
+    offered = re.findall(r'<option value="([^"]*)"', found[1])
+    return [name for name in offered if name not in ("simulated", "simulated_sms")]
+
+
 def _households(client: httpx.Client) -> list[str]:
     return _ids(client, r'action="/households/([^/"]+)/delete"')
 
@@ -174,6 +183,15 @@ def _delete_household(client: httpx.Client, household: str) -> None:
     _must(household not in _households(client), "delete a household")
 
 
+def _require_only_simulated(client: httpx.Client) -> None:
+    """Stop before anything is scanned if the attacks could reach a real provider."""
+    # The form for a new account is only there once there is a household.
+    household = _add_household(client, "Offer")
+    if real := not_simulated(client.get("/accounts").text):
+        raise SystemExit(f"the application offers real providers: {', '.join(real)}")
+    _delete_household(client, household)
+
+
 def _prove(client: httpx.Client, old: str, new: str) -> list[tuple[str, str]]:
     """Make every change once, look at its effect, and leave nothing behind but the password."""
     home, other = _add_household(client, "Proof"), _add_household(client, "Proof 2")
@@ -228,7 +246,7 @@ def _fill(client: httpx.Client) -> dict[str, list[str]]:
 def _description(ids: dict[str, list[str]], tokens: dict[str, str]) -> dict[str, Any]:
     """The OpenAPI file, with values that lead past the first checks of a page."""
     folder = Path(tempfile.mkdtemp())
-    repo, registry = Repo(open_database(folder)), Registry(enable_simulated=True)
+    repo, registry = Repo(open_database(folder)), Registry(enable_simulated=True, providers=())
     vault = Vault(repo, generate_key(), _now)
     runner = Runner(repo, vault, registry, _now)
     settings = Settings()
@@ -289,6 +307,7 @@ def before(setup_token: str) -> dict[str, Any]:
         secret = {"setup_token": setup_token, "password": chosen, "password_repeat": chosen}
         _submit(client, "/setup", "/setup", **secret)
         _submit(client, "/signin", "/signin", password=chosen)
+        _require_only_simulated(client)
         proven = _prove(client, chosen, final)
         ids = _fill(client)
         cookies = dict(client.cookies)

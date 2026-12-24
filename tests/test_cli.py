@@ -118,6 +118,7 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in [name for name in os.environ if name.upper().startswith("BILL_COLLECTOR_")]:
         monkeypatch.delenv(name)
     monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", "")
     # Where the tests keep their files must not matter; some systems have /tmp in memory.
     monkeypatch.setattr("bill_collector.files._MOUNTS", tmp_path / "no-mounts")
 
@@ -191,6 +192,7 @@ def test_unknown_arguments_are_not_repeated(home: Home, words: tuple[str, ...]) 
         ("PORT", HIDDEN, "port"),
         ("ALLOWED_HOSTS", HIDDEN, "allowed_hosts"),
         ("WINDOW_START", "23:00", "window_start"),
+        ("PROVIDERS", HIDDEN, "valid names"),
     ],
 )
 def test_wrong_settings_are_named_without_their_value(
