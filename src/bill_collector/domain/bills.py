@@ -197,11 +197,11 @@ def _disagrees(
 
 
 def _says_nothing_of_newer(
-    balance: Money, open_bills: Sequence[BillFacts], older: Collection[str]
+    balance: Money, open_bills: Sequence[BillFacts], newer: Collection[str]
 ) -> bool:
-    """Tell whether a kept balance is below amounts that are all newer than it.
+    """Tell whether a balance is below amounts that were all given after it.
 
-    ``older`` are the bills whose amounts are not from the latest report.
+    ``newer`` are the bills of which that is so.
     """
     owing = (
         bill.provider_bill_id
@@ -211,7 +211,7 @@ def _says_nothing_of_newer(
         and bill.remaining.minor > 0
     )
     below = max(balance.minor, 0) < _owed(open_bills, balance.currency)
-    return below and not any(bill_id in older for bill_id in owing)
+    return below and all(bill_id in newer for bill_id in owing)
 
 
 def _lags(
@@ -275,7 +275,7 @@ def location_breakdown(
     kept_bills: Collection[str] = (),
     balance_is_kept: bool = False,
     changed_bills: Collection[str] = (),
-    unlisted_bills: Collection[str] = (),
+    newer_bills: Collection[str] = (),
 ) -> LocationBreakdown:
     """Total what one location owes. Each pair is a bill and its manually-paid flag.
 
@@ -286,9 +286,11 @@ def location_breakdown(
     ``kept_bills`` are the provider's IDs of the bills whose remaining amount, and
     ``balance_is_kept`` says that the balance, is from an earlier report because the latest one
     left it out. A new balance above such bills replaces them too. A kept balance says nothing
-    about bills of unknown amount, so the total is then incomplete. Being lower than the known
-    open amounts is no disagreement if the latest report gave all of them: none of their bills
-    is in ``kept_bills`` or in ``unlisted_bills``, those that it did not include.
+    about bills of unknown amount, so the total is then incomplete.
+
+    ``newer_bills`` are the provider's IDs of the bills whose remaining amount was given after
+    the balance. A balance below the known open amounts is no disagreement if all of those are
+    of such bills.
 
     ``changed_bills`` are the provider's IDs of the bills whose total changed without the
     provider saying what is left. While one of them is open and unknown, a balance below the
@@ -307,8 +309,7 @@ def location_breakdown(
         incomplete = bool(unknown)
         if balance is not None:
             mismatch = _disagrees(balance, open_bills, paid, today) and not (
-                balance_is_kept
-                and _says_nothing_of_newer(balance, open_bills, {*kept_bills, *unlisted_bills})
+                _says_nothing_of_newer(balance, open_bills, newer_bills)
             )
     else:
         incomplete = _lags(stand_in, open_bills, unknown, changed_bills) or any(

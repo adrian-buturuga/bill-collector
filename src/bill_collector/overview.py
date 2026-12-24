@@ -468,6 +468,12 @@ def _row(
     )
 
 
+def _given_after(bill: Bill, moment: datetime | None) -> bool:
+    """Whether what is left of a bill was said after this moment."""
+    given = bill.remaining_given_at
+    return given is not None and moment is not None and given > moment
+
+
 def _old_since(
     location: Location, bills: Sequence[Bill], breakdown: LocationBreakdown, now: datetime
 ) -> datetime | None:
@@ -506,8 +512,8 @@ def _location(
         kept_bills={bill.provider_bill_id for bill in bills if bill.remaining_from},
         balance_is_kept=counted.balance_from is not None,
         changed_bills={bill.provider_bill_id for bill in bills if bill.total_changed_at},
-        unlisted_bills={
-            bill.provider_bill_id for bill in bills if bill.last_seen != location.balance_at
+        newer_bills={
+            bill.provider_bill_id for bill in bills if _given_after(bill, counted.balance_given_at)
         },
     )
     stale = location.balance_at is None or _is_stale(location.balance_at, now)

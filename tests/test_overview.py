@@ -19,6 +19,7 @@ from bill_collector.overview import (
     NextStep,
     build_overview,
     dismissal_mark,
+    location_view,
     month_view,
     stop_counting,
 )
@@ -1042,3 +1043,46 @@ def test_a_dismissed_address_still_says_what_it_leaves_out(repo: Repo) -> None:
     assert view.left_out == {"RON": 100}
     assert view.left_out_unsure
     assert view_of(repo, "new").left_out is None
+
+
+def test_a_lowered_balance_has_to_be_confirmed_again(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+
+    def report(*places: LocationFacts, ago: int) -> None:
+        now = NOW - timedelta(days=ago)
+        repo.save_locations(account.id, places, now, unique_bill_ids=True)
+
+    report(place("a", fact("1", ron(100)), balance=ron(150)), ago=2)
+    report(place("a"), ago=1)
+    records = repo.read_records()
+    first = records.locations[0].id
+    shown = dismissal_mark(location_view(records, first, NOW), "balance")
+    report(place("b", fact("1", ron(100))), ago=0)
+
+    assert stop_counting(repo, first, "balance", shown, NOW) is Dismissal.CHANGED
+    view = location_view(repo.read_records(), first, NOW)
+    assert view.balance == ron(50)
+    assert stop_counting(repo, first, "balance", dismissal_mark(view, "balance"), NOW) is (
+        Dismissal.DONE
+    )
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_bill_that_moves_takes_its_part_of_the_balance_along(repo: Repo, marked: bool) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    account = add_account(repo, home.id)
+
+    def report(*places: LocationFacts, ago: int) -> None:
+        now = NOW - timedelta(days=ago)
+        repo.save_locations(account.id, places, now, unique_bill_ids=True)
+
+    report(place("a", fact("1", ron(100)), balance=ron(100)), place("b", balance=ron(0)), ago=1)
+    second = next(x for x in repo.list_locations() if x.provider_location_id == "b")
+    repo.assign_location(second.id, parents.id)
+    if marked:
+        repo.set_manual_paid(repo.list_bills()[0].id, True, NOW - timedelta(days=1))
+    report(place("b", fact("1", ron(100)), balance=ron(100)), ago=0)
+    run(repo, account)
+
+    totals = {x.name: x.amounts.due_now for x in build_overview(repo, NOW).households}
+    assert totals == {"Home": {}, "Parents": {} if marked else {"RON": 100}}

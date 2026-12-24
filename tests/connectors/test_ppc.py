@@ -421,10 +421,12 @@ def test_a_fault(response: httpx.Response) -> None:
         (httpx.Response(500, text="  \n"), ErrorCategory.PROVIDER_UNAVAILABLE),
         (httpx.Response(500, html=HTML), ErrorCategory.PROVIDER_UNAVAILABLE),
         (httpx.Response(500, text="wrong password"), ErrorCategory.ACTION_REQUIRED),
+        (httpx.Response(500, html="wrong password"), ErrorCategory.ACTION_REQUIRED),
+        (httpx.Response(500, html="<b>wrong password</b>"), ErrorCategory.ACTION_REQUIRED),
         (httpx.Response(500, json={"error": "no"}), ErrorCategory.ACTION_REQUIRED),
         (reply(rows([]), 500), ErrorCategory.ACTION_REQUIRED),
     ],
-    ids=["empty", "blank", "page", "text", "json", "soap"],
+    ids=["empty", "blank", "page", "text", "labelled text", "fragment", "json", "soap"],
 )
 def test_a_server_error_without_a_fault(
     response: httpx.Response, signing_in: ErrorCategory

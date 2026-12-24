@@ -29,7 +29,7 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
-from bill_collector.connectors.http import is_html, send
+from bill_collector.connectors.http import is_html, is_markup, send
 from bill_collector.connectors.soap import is_fault, parse_soap
 from bill_collector.domain.bills import BillFacts, LocationFacts, today_in_bucharest
 from bill_collector.domain.money import Money
@@ -426,7 +426,7 @@ class PpcConnector:
         client = _Client(ctx)
         response = await client.call(_LOGIN, values)
         # Words with a 500 may be a refused password; an empty or a web page is an outage.
-        if response.status_code == 500 and response.content.strip() and not is_html(response):
+        if response.status_code == 500 and response.content.strip() and not is_markup(response):
             raise ConnectorError(ErrorCategory.ACTION_REQUIRED, "soap_fault")
         refusal = ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "rejected")
         # A fault may mean a refused password, which must not be sent again.

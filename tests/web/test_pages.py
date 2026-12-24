@@ -170,7 +170,7 @@ def test_a_balance_that_stands_in_for_bills_is_a_line_of_its_own(
     home.account(home.household(), "Engie", facts)
     page = browser.get("/")
     due = part(page, "home-due")
-    assert "Balance reported by the provider" in due and "150.00 RON" in due
+    assert "From the provider's balance" in due and "150.00 RON" in due
     # The overdue bill is part of that balance, so the lines still explain the total.
     assert "included in the balance" in part(page, "home-overdue")
     assert "Outstanding 150.00 RON" in part(page, "totals")

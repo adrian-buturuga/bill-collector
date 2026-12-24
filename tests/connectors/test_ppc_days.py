@@ -283,8 +283,9 @@ def test_a_moved_bill_changes_household_with_its_address(world: World) -> None:
         reply({"message": "wrong password"}, 500),
         httpx.Response(500, text="wrong password"),
         httpx.Response(500, json={"message": "wrong password"}),
+        httpx.Response(500, html="wrong password"),
     ],
-    ids=["soap", "text", "json"],
+    ids=["soap", "text", "json", "labelled text"],
 )
 def test_a_password_answered_with_500_and_a_message_is_sent_once(
     world: World, answer: httpx.Response
@@ -322,3 +323,28 @@ def test_an_implausible_issue_date_pays_nothing(world: World) -> None:
     world.provider.list_unpaid()
     world.check()
     assert world.owed() == OWED
+
+
+def test_bills_that_are_paid_quickly_after_an_empty_start(world: World) -> None:
+    one_address(world)
+
+    def step(days: int, owed: dict[str, int]) -> None:
+        assert world.check(days=days) is RunOutcome.OK
+        world.assert_fine(owed)
+        assert world.places()["1"].old_since is None
+
+    step(1, NOTHING)
+    first = old(1, date="2026-03-16T00:00")  # the day before it is listed
+    world.provider.bills["551"] = rows([first])
+    world.provider.list_unpaid(unpaid(1))
+    step(1, OWED)
+    # Paid, but so new that the list may not be trusted yet: the amount stays for some days.
+    world.provider.list_unpaid()
+    step(1, OWED)
+    step(1, OWED)
+    for days in (1, 1, 20):
+        step(days, NOTHING)
+    world.provider.bills["551"] = rows([first, old(2, date="2026-05-01T00:00")])
+    world.provider.list_unpaid(unpaid(2))
+    step(40, OWED)
+    step(3, OWED)

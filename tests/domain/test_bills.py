@@ -494,29 +494,24 @@ def owing(bill_id: str, remaining: int, *, currency: str = "RON") -> BillFacts:
 
 
 @pytest.mark.parametrize(
-    ("balance", "kept", "unlisted", "mismatch"),
+    ("balance", "newer", "mismatch"),
     [
-        (0, (), (), False),
-        (-5, (), (), False),
-        (299, (), (), False),
-        # One of the amounts is as old as the balance may be.
-        (0, ("a",), (), True),
-        (0, (), ("b",), True),
+        (0, ("a", "b"), False),
+        (-5, ("a", "b"), False),
+        (299, ("a", "b"), False),
+        # One of the amounts was not given after the balance.
+        (0, ("a",), True),
+        (0, (), True),
         # A higher balance still says that something may be missing.
-        (301, (), (), True),
+        (301, ("a", "b"), True),
     ],
 )
-def test_a_kept_balance_says_nothing_about_newer_amounts(
-    balance: int, kept: tuple[str, ...], unlisted: tuple[str, ...], mismatch: bool
+def test_a_balance_says_nothing_about_newer_amounts(
+    balance: int, newer: tuple[str, ...], mismatch: bool
 ) -> None:
     bills = [(owing("a", 100), False), (owing("b", 200), False)]
     amounts = location_breakdown(
-        bills,
-        Money(balance, "RON"),
-        T,
-        balance_is_kept=True,
-        kept_bills=kept,
-        unlisted_bills=unlisted,
+        bills, Money(balance, "RON"), T, balance_is_kept=True, newer_bills=newer
     )
     assert amounts.amounts.mismatch is mismatch
     assert amounts.balance_used is mismatch
@@ -532,6 +527,6 @@ def test_an_old_amount_that_is_not_compared_does_not_matter(marked: bool) -> Non
     other = owing("b", 50) if marked else owing("b", 50, currency="EUR")
     bills = [(owing("a", 100), False), (other, marked)]
     breakdown = location_breakdown(
-        bills, Money(0, "RON"), T, balance_is_kept=True, kept_bills={"b"}
+        bills, Money(0, "RON"), T, balance_is_kept=True, newer_bills={"a"}
     )
     assert not breakdown.amounts.mismatch

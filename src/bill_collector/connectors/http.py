@@ -163,6 +163,11 @@ def _text(response: httpx.Response) -> str:
     return response.content.decode("utf-8", errors="replace").removeprefix("\ufeff")
 
 
+def is_markup(response: httpx.Response) -> bool:
+    """Whether the body really starts as a web page, whatever its label says."""
+    return bool(_HTML.match(_text(response).casefold()))
+
+
 def is_html(response: httpx.Response) -> bool:
     """Whether a web page came back, judged by the content and, if it is unclear, the label.
 

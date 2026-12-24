@@ -8,6 +8,7 @@ and the overview is compared with it.
 
 import asyncio
 import tempfile
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -324,7 +325,7 @@ class LocationHistory:
     @property
     def says_nothing_of_newer_amounts(self) -> bool:
         """Whether the balance is below what is owed, and older than every amount in that."""
-        if not self.balances or self.balances[-1][1] == self.reported:
+        if not self.balances:
             return False
         money = self.balances[-1][0]
         owing = (
@@ -332,11 +333,8 @@ class LocationHistory:
             for item in self.open_bills
             if item.owed and item.owed.minor and item.owed.currency == money.currency
         )
-        current = all(
-            item.times[-1] == self.reported and item.reports[-1].remaining is not None
-            for item in owing
-        )
-        return current and max(money.minor, 0) < self.owed(money.currency)
+        newer = all(item.given > self.balances[-1][1] for item in owing)
+        return newer and max(money.minor, 0) < self.owed(money.currency)
 
     @property
     def open_bills(self) -> list[BillHistory]:
@@ -584,44 +582,33 @@ def again(**changes: Money | None) -> Again:
     return Again(DAY, True, changes, paid=False)
 
 
-def claim(history: BillHistory) -> tuple[int, int]:
-    """How much of a debt the stored copy of a bill stands for, for choosing between two."""
-    if history.is_marked:
-        return 1, 0
-    if history.is_unknown:
-        return 2, 0
-    left = history.owed.minor if history.owed else 0
-    return (3, left) if left > 0 else (0, 0)
+def stated(history: BillHistory) -> datetime:
+    """When the amount that a bill stands for was last stated."""
+    return history.times[-1] if history.owed is None else history.given
 
 
-def preference(history: BillHistory, there: bool) -> tuple[tuple[int, int], int, datetime, bool]:
-    """Which of two stored copies remains: see :func:`move_bills`."""
-    total = named_total(history.reports)
-    return claim(history), -1 if total is None else total.minor, history.times[-1], there
+def let_go(place: LocationHistory, history: BillHistory) -> None:
+    """A balance stops standing for a bill that left, if it was given no earlier than that bill."""
+    amount = history.explained if history.is_marked else history.owed
+    if not place.balances or amount is None:
+        return
+    money, given = place.balances[-1]
+    if given >= stated(history) and money.currency == amount.currency and money.minor > 0:
+        place.balances[-1] = (Money(max(money.minor - amount.minor, 0), money.currency), given)
 
 
 def move_bills(known: dict[str, LocationHistory], report: Sequence[LocationFacts]) -> None:
-    """A bill named at an address and no longer at its old one is the same bill, moved.
-
-    Of two copies, one remains: the one that claims most, then the one with the higher total,
-    then the one reported last, then the one already there.
-    """
-    listed: dict[str, set[str]] = {}
-    for place in report:
-        for item in place.bills:
-            listed.setdefault(item.provider_bill_id, set()).add(place.provider_location_id)
+    """A provider with IDs of its own has one history per bill, where it was last named."""
+    with_balance = {place.provider_location_id for place in report if place.balance is not None}
     for place in report:
         target = place.provider_location_id
         for item in place.bills:
             key = item.provider_bill_id
-            copies = [
-                (name, known[name].bills.pop(key))
-                for name in sorted(known)
-                if key in known[name].bills and (name == target or name not in listed[key])
-            ]
-            if copies:
-                _, kept = max(copies, key=lambda copy: preference(copy[1], copy[0] == target))
-                known.setdefault(target, LocationHistory()).bills[key] = kept
+            for name in [name for name in known if name != target and key in known[name].bills]:
+                history = known[name].bills.pop(key)
+                if name not in with_balance:
+                    let_go(known[name], history)
+                known.setdefault(target, LocationHistory()).bills[key] = history
 
 
 def total_of(view: LocationView, currency: str) -> int:
@@ -812,9 +799,20 @@ def test_a_debt_leaves_the_totals_only_by_a_dismissal(world: World, sequence: li
     play(world, sequence)
 
 
+def once(places: tuple[LocationFacts, ...], backwards: bool) -> tuple[LocationFacts, ...]:
+    """The same report with every bill at one address only."""
+    named: set[str] = set()
+    result = []
+    for place in reversed(places) if backwards else places:
+        bills = tuple(item for item in place.bills if item.provider_bill_id not in named)
+        named.update(item.provider_bill_id for item in bills)
+        result.append(replace(place, bills=bills))
+    return tuple(result)
+
+
 moves = st.builds(Move, waits, either, st.booleans(), st.sampled_from(LEFT))
 movements = st.one_of(
-    checks,
+    st.builds(Check, waits, st.builds(once, reports, st.booleans()), st.booleans()),
     moves,
     moves,
     moves,
@@ -829,32 +827,127 @@ movements = st.one_of(
 @settings(deadline=None, max_examples=300)
 # Marked, then named at the other address without what is left of it.
 @example([first(OWES), Mark(0, True), Move(DAY, 0, True, None)])
-# Listed at both, then only at one: a copy that owes and one that is paid.
-@example(
-    [
-        Check(
-            DAY,
-            (
-                LocationFacts("one", "one", (OWES,)),
-                LocationFacts("two", "two", (replace(OWES, remaining=ron(0)),)),
-            ),
-            complete=True,
-        ),
-        Check(
-            DAY,
-            (
-                LocationFacts("one", "one", ()),
-                LocationFacts("two", "two", (replace(OWES, remaining=None),)),
-            ),
-            complete=True,
-        ),
-    ]
-)
 # An address that owed nothing gets a bill, and says nothing of its balance any more.
 @example([first(balance=ron(0)), first(OWES), again(), Again(timedelta(days=3), True, {}, False)])
+# The bill takes its part of the old balance along.
+@example([first(OWES, balance=ron(100)), Move(DAY, 0, True, ron(100))])
 @given(sequence=st.lists(movements, min_size=3, max_size=10))
 def test_a_bill_that_moves_is_counted_once(world: World, sequence: list[Step]) -> None:
     play(world, sequence, unique=True)
+
+
+# A provider that tells the truth: every bill has one amount and one address, a balance is what
+# the address's bills add up to, and each report names every bill.
+AMOUNTS = {"a": 100, "b": 60, "c": 35}
+
+
+@dataclass(frozen=True)
+class Telling:
+    """One report: where each bill is, and which addresses are reported, with a balance or not."""
+
+    after: timedelta
+    where: dict[str, str]
+    silent: frozenset[str]
+    absent: frozenset[str]
+
+
+tellings = st.builds(
+    Telling,
+    waits,
+    st.dictionaries(st.sampled_from(BILLS), st.sampled_from(LOCATIONS)),
+    st.sets(st.sampled_from(LOCATIONS)).map(frozenset),
+    st.sets(st.sampled_from(LOCATIONS)).map(frozenset),
+)
+truths = st.one_of(tellings, st.builds(Mark, st.integers(0, 5), st.booleans()))
+
+
+class Truth:
+    """What there is to pay, and which bills each address's last balance still includes."""
+
+    def __init__(self) -> None:
+        self.where: dict[str, str] = {}
+        self.said: dict[str, datetime] = {}
+        self.covered: dict[str, tuple[set[str], datetime]] = {}
+        self.marked: set[str] = set()
+
+    def report(self, telling: Telling, now: datetime) -> tuple[LocationFacts, ...]:
+        where = self.where | telling.where
+        places = []
+        for name in LOCATIONS:
+            here = [key for key in sorted(where) if where[key] == name]
+            if name in telling.absent and not here:
+                self._leave(name, where)
+                continue
+            balance = None
+            if name in telling.silent:
+                self._leave(name, where)
+            else:
+                balance = ron(sum(AMOUNTS[key] for key in here))
+                self.covered[name] = (set(here), now)
+            bills = tuple(
+                replace(OWES, provider_bill_id=k, remaining=ron(AMOUNTS[k])) for k in here
+            )
+            places.append(LocationFacts(name, name, bills, balance))
+        self.where = where
+        self.said = dict.fromkeys(where, now)
+        return tuple(places)
+
+    def _leave(self, name: str, where: dict[str, str]) -> None:
+        """A balance that is not given again lets go of the bills that left, unless it is older."""
+        bills, given = self.covered.get(name, (set(), START))
+        gone = {key for key in bills if where[key] != name and self.said[key] <= given}
+        bills -= gone
+
+    def total(self) -> int:
+        result = 0
+        for name in LOCATIONS:
+            here = {key for key, at in self.where.items() if at == name}
+            # The bills count, unless marked; a balance stands in only if there are none.
+            unpaid = here - self.marked if here else self.covered.get(name, (set(), START))[0]
+            result += sum(AMOUNTS[key] for key in unpaid)
+        return result
+
+
+@settings(deadline=None, max_examples=300)
+# A balance, then the address is gone and the bill is named at the other one.
+@example(
+    [
+        Telling(DAY, {"a": "one"}, frozenset(), frozenset()),
+        Telling(DAY, {"a": "two"}, frozenset(), frozenset({"one"})),
+    ]
+)
+# The bill has been stated again since the balance: that one stays, which shows too much.
+@example(
+    [
+        Telling(DAY, {"a": "one"}, frozenset(), frozenset()),
+        Telling(DAY, {}, frozenset({"one"}), frozenset()),
+        Telling(DAY, {"a": "two"}, frozenset({"one"}), frozenset()),
+    ]
+)
+@given(sequence=st.lists(truths, min_size=2, max_size=10))
+def test_a_bill_is_one_amount_whatever_its_address(
+    world: World, sequence: list[Telling | Mark]
+) -> None:
+    truth = Truth()
+    world.provider.manifest = replace(Provider.manifest, unique_bill_ids=True)
+    with world.account() as account_id:
+        for step in sequence:
+            if isinstance(step, Mark):
+                mark_truly(world, truth, step)
+            else:
+                world.now += step.after
+                world.provider.current = Check(step.after, truth.report(step, world.now), True)
+                asyncio.run(world.runner.check(account_id))
+            total = build_overview(world.repo, world.now).total
+            amounts = Counter(total.due_now) + Counter(total.upcoming)
+            assert amounts.get("RON", 0) == truth.total()
+
+
+def mark_truly(world: World, truth: Truth, step: Mark) -> None:
+    if truth.where:
+        key = sorted(truth.where)[step.which % len(truth.where)]
+        world.mark(truth.where[key], key, step.paid)
+        (truth.marked.add if step.paid else truth.marked.discard)(key)
 
 
 def decide(world: World, known: dict[str, LocationHistory], step: Stop | CountAgain) -> None:

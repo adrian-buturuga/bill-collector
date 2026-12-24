@@ -152,7 +152,8 @@ class Location:
 
     ``balance_at`` is when the provider last reported the location, with a balance or not.
     Bills of that report have the same ``last_seen``. ``balance`` is the last one given, at
-    ``balance_given_at``, which is earlier if the latest report left it out.
+    ``balance_given_at``, which is earlier if the latest report left it out. A kept balance is
+    lowered when a bill that it included moves to another location.
     """
 
     id: str
@@ -535,10 +536,49 @@ def _claim(row: RowMapping) -> tuple[int, int]:
     return (3, remaining) if remaining > 0 else (0, 0)
 
 
+def _stood_for(row: RowMapping) -> tuple[Money | None, datetime]:
+    """What a balance may include of a stored bill, and when that was last said.
+
+    For one that the owner marked, it is what the mark explains: the total, if what is left is
+    not known.
+    """
+    marked = row["manual_paid_at"] is not None
+    name, at = "remaining", row["remaining_given_at"]
+    if marked and row["remaining_minor"] is None and not row["explicitly_paid"]:
+        name, at = "total", row["last_seen"]
+    minor = row[f"{name}_minor"]
+    return (None if minor is None else Money(minor, row[f"{name}_currency"])), at
+
+
+def _take_off_balance(connection: Connection, row: RowMapping) -> None:
+    """Lower the kept balance of the location a bill leaves by what the bill stood for.
+
+    Only a balance given no earlier than that amount: an older one may be another debt. The
+    time of the balance stays.
+    """
+    amount, said = _stood_for(row)
+    if amount is None or amount.minor <= 0:
+        return
+    lowered = func.max(location.c.balance_minor - amount.minor, 0)
+    connection.execute(
+        update(location)
+        .where(
+            location.c.id == row["location_id"],
+            location.c.balance_currency == amount.currency,
+            location.c.balance_minor > 0,
+            location.c.balance_given_at >= said,
+        )
+        .values(balance_minor=lowered)
+    )
+
+
 def _move_bills(
     connection: Connection, account_id: str, placed: Sequence[tuple[str, LocationFacts]]
 ) -> None:
     """Bring every reported bill that is stored elsewhere to the location that names it.
+
+    A location that it leaves, and for which the report gives no balance, no longer counts it
+    in the balance that is kept.
 
     It stays where the report lists it as well. Of two stored copies one remains: the one that
     claims most, then the one with the higher total, the later report, or the one there already.
@@ -547,14 +587,21 @@ def _move_bills(
     for location_id, item in placed:
         for facts in item.bills:
             listed[facts.provider_bill_id].add(location_id)
+    given = {location_id for location_id, item in placed if item.balance is not None}
     for location_id, item in placed:
         for facts in item.bills:
             key = facts.provider_bill_id
-            _move_bill(connection, account_id, location_id, key, listed[key] - {location_id})
+            stays = listed[key] - {location_id}
+            _move_bill(connection, account_id, location_id, key, stays, given)
 
 
 def _move_bill(
-    connection: Connection, account_id: str, target: str, provider_bill_id: str, stays: set[str]
+    connection: Connection,
+    account_id: str,
+    target: str,
+    provider_bill_id: str,
+    stays: set[str],
+    balance_given: set[str],
 ) -> None:
     query = (
         select(bill)
@@ -577,6 +624,9 @@ def _move_bill(
             row["location_id"] == target,
         ),
     )
+    for row in copies:
+        if row["location_id"] != target and row["location_id"] not in balance_given:
+            _take_off_balance(connection, row)
     others = [row["id"] for row in copies if row["id"] != kept["id"]]
     connection.execute(delete(bill).where(bill.c.id.in_(others)))
     connection.execute(update(bill).where(bill.c.id == kept["id"]).values(location_id=target))

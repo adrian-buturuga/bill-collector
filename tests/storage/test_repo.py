@@ -1206,3 +1206,103 @@ def test_of_two_stored_copies_the_one_that_claims_most_remains(
     [(where, stored)] = held(repo).items()
     assert where == ("loc2", "b1")
     assert (stored.remaining, stored.manual_paid_at is not None) == left
+
+
+# --- the balance of the address a bill moved away from ---
+
+
+def balances(repo: Repo) -> dict[str, tuple[Money | None, datetime | None]]:
+    return {
+        item.provider_location_id: (item.balance, item.balance_given_at)
+        for item in repo.list_locations()
+    }
+
+
+def owed(bill_id: str, minor: int | None, currency: str = "RON") -> BillFacts:
+    amount = None if minor is None else Money(minor, currency)
+    return replace(bill(bill_id), remaining=amount, total=ron(10_000))
+
+
+def left_behind(
+    repo: Repo,
+    account: Account,
+    before: LocationFacts,
+    *after: LocationFacts,
+    mark: bool = False,
+) -> Money | None:
+    """The balance of the first address after its bill ``b1`` has moved."""
+    moved(repo, account, before, now=NOW)
+    if mark:
+        repo.set_manual_paid(held(repo)["loc1", "b1"].id, True, NOW)
+    moved(repo, account, *after)
+    balance, given = balances(repo)["loc1"]
+    assert given == (LATER if any(a.balance is not None for a in after[1:]) else NOW)
+    return balance
+
+
+GONE = [at(owed("b1", 100), location="loc2", balance=ron(100))]
+EMPTY = [at(owed("b1", 100), location="loc2"), at()]
+
+
+@pytest.mark.parametrize("after", [GONE, EMPTY], ids=["not reported", "without a balance"])
+@pytest.mark.parametrize(("balance", "rest"), [(100, 0), (150, 50), (60, 0), (0, 0), (-5, -5)])
+def test_a_balance_is_lowered_by_the_bill_that_left(
+    repo: Repo, account: Account, after: list[LocationFacts], balance: int, rest: int
+) -> None:
+    before = at(owed("b1", 100), balance=ron(balance))
+    assert left_behind(repo, account, before, *after) == ron(rest)
+
+
+@pytest.mark.parametrize("mark", [True, False])
+def test_what_a_mark_explained_is_taken_off(repo: Repo, account: Account, mark: bool) -> None:
+    before = at(owed("b1", 100), balance=ron(150))
+    assert left_behind(repo, account, before, *GONE, mark=mark) == ron(50)
+
+
+@pytest.mark.parametrize(
+    ("minor", "mark", "rest"),
+    [(None, True, 0), (None, False, 10_000)],
+    ids=["marked: its total was explained", "unknown: left alone"],
+)
+def test_a_bill_of_unknown_amount(
+    repo: Repo, account: Account, minor: int | None, mark: bool, rest: int
+) -> None:
+    before = at(owed("b1", minor), balance=ron(10_000))
+    assert left_behind(repo, account, before, *GONE, mark=mark) == ron(rest)
+
+
+def test_a_balance_in_another_currency_is_left(repo: Repo, account: Account) -> None:
+    before = at(owed("b1", 100, "EUR"), balance=ron(100))
+    assert left_behind(repo, account, before, *GONE) == ron(100)
+
+
+def test_a_balance_older_than_the_amount_is_left(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(owed("b1", 100), balance=ron(100)), now=NOW - timedelta(days=1))
+    moved(repo, account, at(owed("b1", 100)), now=NOW)
+    moved(repo, account, *GONE)
+    assert balances(repo)["loc1"] == (ron(100), NOW - timedelta(days=1))
+
+
+def test_a_balance_that_is_given_replaces_the_old_one(repo: Repo, account: Account) -> None:
+    before = at(owed("b1", 100), balance=ron(100))
+    after = [at(owed("b1", 100), location="loc2"), at(balance=ron(70))]
+    assert left_behind(repo, account, before, *after) == ron(70)
+
+
+def test_a_bill_that_stays_lowers_nothing(repo: Repo, account: Account) -> None:
+    before = at(owed("b1", 100), balance=ron(100))
+    after = [at(owed("b1", 100), location="loc2"), at(owed("b1", 100))]
+    assert left_behind(repo, account, before, *after) == ron(100)
+
+
+def test_without_unique_ids_no_balance_is_lowered(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at(owed("b1", 100), balance=ron(100))], NOW)
+    repo.save_locations(account.id, GONE, LATER)
+    assert balances(repo)["loc1"] == (ron(100), NOW)
+
+
+def test_several_bills_and_a_changed_amount(repo: Repo, account: Account) -> None:
+    """What is taken off is what each bill stood for before this report."""
+    before = at(owed("b1", 100), owed("b2", 30), owed("b3", 7), balance=ron(200))
+    after = at(owed("b1", 500), owed("b2", 0), location="loc2")
+    assert left_behind(repo, account, before, after) == ron(70)
