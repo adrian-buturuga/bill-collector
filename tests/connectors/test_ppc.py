@@ -256,6 +256,7 @@ def test_requests_are_those_of_the_app() -> None:
     pair = base64.b64encode(f"{USER}:{PASSWORD}".encode())
     assert [pair in item.content for item in harness.requests] == [True, False, False, False, False]
     assert len({item.headers["tid"] for item in harness.requests}) == len(harness.requests)
+    assert len({item.headers["sid"] for item in harness.requests}) == 1
 
 
 # --- sessions ---
@@ -268,7 +269,10 @@ def test_requests_are_those_of_the_app() -> None:
         ("86400", 86340),
         ("86460", 86400),
         ("999999999999999999", 86400),
-        ("30", 0),
+        ("120", 60),
+        ("119", 3600),
+        ("30", 3600),
+        ("0", 3600),
         (None, 3600),
         ("", 3600),
         ("soon", 3600),
@@ -284,6 +288,7 @@ def test_how_long_a_session_lasts(given: str | None, seconds: int) -> None:
     else:
         connector.provider.token["expires_in"] = given
     session = log_in(harness)
+    assert session.pop("sid")
     assert session == {
         "token": TOKEN,
         "customer": CUSTOMER,
@@ -291,18 +296,22 @@ def test_how_long_a_session_lasts(given: str | None, seconds: int) -> None:
     }
 
 
+LASTING = "2026-03-16T00:00:00+00:00"
+
+
 @pytest.mark.parametrize(
     "session",
     [
-        {"token": TOKEN, "customer": CUSTOMER, "expires_at": NOW.isoformat()},
-        {"token": TOKEN, "customer": CUSTOMER, "expires_at": "2026-03-15T11:59:00+00:00"},
-        {"token": TOKEN, "customer": CUSTOMER, "expires_at": "2026-03-16T00:00:00"},
-        {"token": TOKEN, "customer": CUSTOMER, "expires_at": "later"},
-        {"token": TOKEN, "customer": CUSTOMER},
-        {"customer": CUSTOMER, "expires_at": "2026-03-16T00:00:00+00:00"},
-        {"token": TOKEN, "expires_at": "2026-03-16T00:00:00+00:00"},
+        {"token": TOKEN, "customer": CUSTOMER, "sid": "s", "expires_at": NOW.isoformat()},
+        {"token": TOKEN, "customer": CUSTOMER, "sid": "s", "expires_at": "2026-03-15T11:59:00Z"},
+        {"token": TOKEN, "customer": CUSTOMER, "sid": "s", "expires_at": "2026-03-16T00:00:00"},
+        {"token": TOKEN, "customer": CUSTOMER, "sid": "s", "expires_at": "later"},
+        {"token": TOKEN, "customer": CUSTOMER, "sid": "s"},
+        {"customer": CUSTOMER, "sid": "s", "expires_at": LASTING},
+        {"token": TOKEN, "sid": "s", "expires_at": LASTING},
+        {"token": TOKEN, "customer": CUSTOMER, "expires_at": LASTING},
     ],
-    ids=["now", "past", "no zone", "unreadable", "no time", "no token", "no customer"],
+    ids=["now", "past", "no zone", "unreadable", "no time", "no token", "no customer", "no sid"],
 )
 def test_an_old_session_is_not_sent(session: Session) -> None:
     _, harness = start()
@@ -406,12 +415,31 @@ def test_a_fault(response: httpx.Response) -> None:
 
 
 @pytest.mark.parametrize(
-    "response",
-    [httpx.Response(500), httpx.Response(500, text="broken"), reply(rows([]), 500)],
-    ids=["empty", "text", "soap"],
+    ("response", "signing_in"),
+    [
+        (httpx.Response(500), ErrorCategory.PROVIDER_UNAVAILABLE),
+        (httpx.Response(500, text="  \n"), ErrorCategory.PROVIDER_UNAVAILABLE),
+        (httpx.Response(500, html=HTML), ErrorCategory.PROVIDER_UNAVAILABLE),
+        (httpx.Response(500, text="wrong password"), ErrorCategory.ACTION_REQUIRED),
+        (httpx.Response(500, json={"error": "no"}), ErrorCategory.ACTION_REQUIRED),
+        (reply(rows([]), 500), ErrorCategory.ACTION_REQUIRED),
+    ],
+    ids=["empty", "blank", "page", "text", "json", "soap"],
 )
-def test_a_server_error_without_a_fault(response: httpx.Response) -> None:
-    assert refused(lambda: log_in(answering(response))) is ErrorCategory.PROVIDER_UNAVAILABLE
+def test_a_server_error_without_a_fault(
+    response: httpx.Response, signing_in: ErrorCategory
+) -> None:
+    harness = answering(response)
+    assert refused(lambda: log_in(harness)) is signing_in
+    _, working = start()
+    session = log_in(working)
+    working.handler = lambda request: response
+    assert refused(lambda: fetch(working, session)) is ErrorCategory.PROVIDER_UNAVAILABLE
+
+
+def test_a_sign_in_answer_with_more_than_the_rows_cannot_be_read() -> None:
+    answer = {"Rows": {"Row": {"access_token": TOKEN, "enelid": CUSTOMER}}, "message": "no"}
+    assert refused(lambda: log_in(answering(reply(answer)))) is ErrorCategory.FORMAT_CHANGED
 
 
 @pytest.mark.parametrize("status", [302, 307, 308])
@@ -459,6 +487,9 @@ def test_what_a_bill_says() -> None:
         ("10.01.2026", False),
         ("2026-02-30T00:00", False),
         ("20260110", False),
+        ("2000-01-01T00:00", True),
+        ("1999-12-31T00:00", False),
+        ("0001-01-01T00:00", False),
     ],
 )
 def test_a_new_or_undated_bill_is_not_called_paid(issued: str | None, settled: bool) -> None:
@@ -506,15 +537,15 @@ def test_an_unpaid_document_without_a_bill_becomes_one() -> None:
     )
 
 
-def test_it_goes_to_the_first_address_with_its_payment_code() -> None:
+def test_it_goes_to_the_lowest_address_id_with_its_payment_code() -> None:
     def change(provider: Provider) -> None:
         provider.addresses = rows(
-            [group([address(1)], "111"), group([address(2)]), group([address(3)])]
+            [group([address(3)]), group([address(1)], "111"), group([address(2)])]
         )
         provider.bills["553"] = rows([])
         provider.list_unpaid(document(99))
 
-    first, second, third = read(change).locations
+    third, first, second = read(change).locations
     assert [item.provider_bill_id for item in second.bills][-1] == "70099"
     assert "70099" not in [item.provider_bill_id for item in first.bills]
     # With an empty list and nothing unpaid, nothing is owed there.
@@ -531,6 +562,8 @@ def test_a_document_of_no_address_makes_the_report_incomplete() -> None:
     assert "70099" not in bills_of(snapshot)
     # It may be owed for this address, so that is not said to owe nothing.
     assert snapshot.locations[1].balance is None
+    # Nor is any bill said to be paid: what is on the list may not be all of it.
+    assert {item.remaining for item in bills_of(snapshot).values()} == {None}
 
 
 def test_an_address_with_only_an_unpaid_document_has_no_zero_balance() -> None:
@@ -543,7 +576,10 @@ def test_an_address_with_only_an_unpaid_document_has_no_zero_balance() -> None:
     assert (second.bills, second.balance) == ((), Money(0, "RON"))
 
 
-@pytest.mark.parametrize("listed", [rows([]), rows([{"documentList": ""}])])
+@pytest.mark.parametrize(
+    "listed",
+    [rows([]), rows([{"documentList": "", "clientCode": "1", "clientName": NAME}])],
+)
 def test_an_empty_list_means_nothing_unpaid(listed: Row) -> None:
     def change(provider: Provider) -> None:
         provider.unpaid = listed
@@ -562,6 +598,10 @@ def test_an_empty_list_means_nothing_unpaid(listed: Row) -> None:
         {"Rows": {"Row": {"documentList": ""}, "Other": "1"}},
         {"Rows": [{"Row": {"documentList": ""}}, {"Row": {"documentList": ""}}]},
         {"Rows": {"Row": ""}},
+        {"Rows": "", "errorCode": "17"},
+        {"Rows": {"Row": {"documentList": {"Row": document(3)}}}, "message": "partial"},
+        rows([{"documentList": "", "message": "unavailable"}]),
+        rows([{"documentList": "", "clientCode": "1", "errorCode": "17"}]),
         rows([{"clientName": NAME}]),
         rows([{"documentList": None}]),
         rows([{"documentList": {"Document": document(3)}}]),
@@ -625,7 +665,10 @@ def test_no_number_and_no_due_date_are_allowed_to_be_said() -> None:
     assert (found.number, found.due_date) == (None, None)
 
 
-@pytest.mark.parametrize("listed", [{"message": "no"}, {"Rows": None}, ""])
+@pytest.mark.parametrize(
+    "listed",
+    [{"message": "no"}, {"Rows": None}, "", {"Rows": "", "errorCode": "17"}],
+)
 def test_a_list_of_bills_or_addresses_without_rows(listed: Any) -> None:
     format_changed(lambda p: p.bills.update({"552": listed}))
 
@@ -684,13 +727,13 @@ def test_the_same_bill_or_document_twice_counts_once() -> None:
     assert [item.provider_bill_id for item in second.bills] == ["7002"]
 
 
-def test_an_address_whose_bills_are_counted_elsewhere_has_no_zero_balance() -> None:
+def test_an_address_whose_bills_are_counted_elsewhere_owes_nothing_itself() -> None:
     def change(provider: Provider) -> None:
         provider.bills = {"551": rows([bill(1)]), "552": rows([bill(1)])}
         provider.list_unpaid()
 
     second = read(change).locations[1]
-    assert (second.bills, second.balance) == ((), None)
+    assert (second.bills, second.balance) == ((), Money(0, "RON"))
 
 
 @pytest.mark.parametrize(

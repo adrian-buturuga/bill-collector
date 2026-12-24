@@ -74,7 +74,7 @@ DETAILS = {
     "network_error": "detail.network_error",
     "not_json": "detail.unreadable",
     "not_soap": "detail.unreadable",
-    "soap_fault": "detail.http_status",
+    "soap_fault": "detail.soap_fault",
     "rejected": "detail.rejected",
     "response_too_large": "detail.response_too_large",
     "unexpected_challenge": "detail.unexpected_challenge",
@@ -151,8 +151,9 @@ _ENDED = _Failure(("connect.ended",))
 
 def _failure(error: ConnectorError) -> _Failure:
     detail, category = DETAILS.get(error.detail_key), category_of(error)
-    if category is ErrorCategory.INVALID_CREDENTIALS:
+    if category is ErrorCategory.INVALID_CREDENTIALS or error.detail_key == "soap_fault":
         # Also raised for a wrong code, so the general text about passwords would not fit.
+        # And an error at sign-in may be a refusal, which "please sign in" would not say.
         texts = [detail or "detail.rejected"]
     else:
         texts = [CATEGORIES[category], *([detail] if detail else [])]

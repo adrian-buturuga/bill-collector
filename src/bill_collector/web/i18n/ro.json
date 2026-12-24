@@ -126,6 +126,7 @@
   "detail.network_error": "Nu a putut fi contactat.",
   "detail.rejected": "Furnizorul nu a acceptat ce ați introdus.",
   "detail.response_too_large": "Răspunsul a fost prea mare.",
+  "detail.soap_fault": "Furnizorul a răspuns la conectare cu o eroare. Este posibil să nu fi acceptat datele, așa că verificați-le înainte de a încerca din nou.",
   "detail.unexpected_challenge": "A cerut ceva ce această versiune nu cunoaște.",
   "detail.unknown_scenario": "Nu există acest scenariu.",
   "detail.unreadable": "Răspunsul nu a putut fi citit.",

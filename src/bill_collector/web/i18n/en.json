@@ -126,6 +126,7 @@
   "detail.network_error": "It could not be reached.",
   "detail.rejected": "The provider did not accept what you entered.",
   "detail.response_too_large": "Its answer was too large.",
+  "detail.soap_fault": "The provider answered the sign-in with an error. It may have refused your details, so check them before you try again.",
   "detail.unexpected_challenge": "It asked for something this version does not know.",
   "detail.unknown_scenario": "There is no such scenario.",
   "detail.unreadable": "Its answer could not be read.",

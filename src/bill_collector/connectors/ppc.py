@@ -44,12 +44,15 @@ _LOCATIONS = "ConsumptionLocationsAssociatedV2"
 _BILLS = "InvoicesListV4"
 _UNPAID = "OnlinePaymentsListV2"
 
-# A session is given up a little early, and never trusted for long.
+# A session is given up a little early, and never trusted for long. A lifetime too short to
+# hold both sign-in and checks is not believed.
 _MARGIN = 60
+_SHORTEST = 120
 _LONGEST = 24 * 60 * 60
 _DEFAULT_LIFETIME = 60 * 60
 # A bill this many days old or younger may not be on the list of unpaid documents yet.
 _LAG_DAYS = 3
+_FIRST_YEAR = 2000  # an earlier issue date is a placeholder
 _DATE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T[0-9:.+Z-]*)?")
 
 type Row = dict[str, Any]
@@ -163,7 +166,8 @@ def _items(value: Any) -> list[Row]:
 
 
 def _rows(answer: Any) -> list[Row]:
-    if not isinstance(answer, dict) or "Rows" not in answer:
+    """The rows of an answer that holds nothing else: an error beside them is not overlooked."""
+    if not isinstance(answer, dict) or answer.keys() != {"Rows"}:
         raise _format_changed()
     return _items(answer["Rows"])
 
@@ -219,9 +223,14 @@ class _Document:
     payment_code: str
 
 
+def _issue_date(row: Row) -> date | None:
+    found = _date(row.get("date"))
+    return None if found is None or found.year < _FIRST_YEAR else found
+
+
 def _bill(row: Row) -> tuple[str, _Bill]:
     number, due = _optional(row, "bill"), _due_date(row)
-    bill = _Bill(number, _date(row.get("date")), due, _money(row, "amount"))
+    bill = _Bill(number, _issue_date(row), due, _money(row, "amount"))
     return _field(row, "idInvoiceBill"), bill
 
 
@@ -264,6 +273,10 @@ def _documents(answer: Any) -> dict[str, _Document]:
     for client in _rows(answer):
         if "documentList" not in client:
             raise _format_changed()
+        # Beside an empty list, anything else may be why it is empty.
+        beside = client.keys() - {"documentList", "clientCode", "clientName"}
+        if client["documentList"] == "" and beside:
+            raise _format_changed()
         entries += [_document(row) for row in _items(client["documentList"])]
     return _unique(entries)
 
@@ -271,15 +284,18 @@ def _documents(answer: Any) -> dict[str, _Document]:
 # --- putting together ---
 
 
-def _listed_bill(key: str, bill: _Bill, document: _Document | None, today: date) -> BillFacts:
+def _listed_bill(
+    key: str, bill: _Bill, document: _Document | None, today: date, *, complete: bool
+) -> BillFacts:
     """A bill of the invoice list, with what the unpaid list says about it.
 
-    Not being on that list means paid, unless the bill may be too new to be on it.
+    Not being on that list means paid, unless the bill may be too new to be on it, or the list
+    holds a document that could not be placed and so may not be understood.
     """
     remaining, status = None, None
     if document is not None:
         remaining, status = document.balance, document.status
-    elif bill.issued is not None and (today - bill.issued).days > _LAG_DAYS:
+    elif complete and bill.issued is not None and (today - bill.issued).days > _LAG_DAYS:
         remaining = Money(0, _CURRENCY)
     return BillFacts(
         provider_bill_id=key,
@@ -305,6 +321,13 @@ def _unlisted_bill(key: str, document: _Document) -> BillFacts:
     )
 
 
+def _home(addresses: dict[str, _Address], payment_code: str) -> str | None:
+    """The address with the lowest ID among those with this payment code."""
+    found = (key for key, item in addresses.items() if payment_code in item.payment_codes)
+    # Shorter first, so that numbers are compared as numbers.
+    return min(found, key=lambda key: (len(key), key), default=None)
+
+
 def _snapshot(
     addresses: dict[str, _Address],
     listed: dict[str, list[tuple[str, _Bill]]],
@@ -312,30 +335,31 @@ def _snapshot(
     today: date,
 ) -> Snapshot:
     bills = _unique(entry for entries in listed.values() for entry in entries)
+    unbilled = {
+        key: _home(addresses, document.payment_code)
+        for key, document in documents.items()
+        if key not in bills
+    }
+    complete = None not in unbilled.values()
     found: dict[str, list[BillFacts]] = {key: [] for key in addresses}
     placed: set[str] = set()
     for location, entries in listed.items():
         for key, bill in entries:
             if key not in placed:
                 placed.add(key)
-                found[location].append(_listed_bill(key, bill, documents.get(key), today))
-    complete = True
-    for key, document in documents.items():
-        if key in bills:
-            continue
-        code = document.payment_code
-        home = next((a for a, item in addresses.items() if code in item.payment_codes), None)
-        if home is None:
-            complete = False
-        else:
-            found[home].append(_unlisted_bill(key, document))
+                document = documents.get(key)
+                facts = _listed_bill(key, bill, document, today, complete=complete)
+                found[location].append(facts)
+    for key, home in unbilled.items():
+        if home is not None:
+            found[home].append(_unlisted_bill(key, documents[key]))
     locations = tuple(
         LocationFacts(
             provider_location_id=key,
             label=address.label,
             bills=tuple(found[key]),
             # A document that has no address may be owed here.
-            balance=Money(0, _CURRENCY) if complete and not (listed[key] or found[key]) else None,
+            balance=Money(0, _CURRENCY) if complete and not found[key] else None,
         )
         for key, address in addresses.items()
     )
@@ -353,30 +377,32 @@ def _lifetime(value: object) -> int:
         seconds = int(value)
     except ValueError:  # more digits than Python converts
         return _DEFAULT_LIFETIME
-    return max(0, min(seconds - _MARGIN, _LONGEST))
+    return _DEFAULT_LIFETIME if seconds < _SHORTEST else min(seconds - _MARGIN, _LONGEST)
 
 
-def _session(answer: Any, now: datetime) -> Session:
+def _session(answer: Any, now: datetime, sid: str) -> Session:
     """The session a sign-in answer gives; without one the sign-in was refused."""
+    if isinstance(answer, dict) and "Rows" in answer and answer.keys() != {"Rows"}:
+        raise _format_changed()
     try:
         row = _rows(answer)[0]
         token, customer = _field(row, "access_token"), _field(row, "enelid")
     except (ConnectorError, IndexError):
         raise ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "rejected") from None
     expires = now.astimezone(UTC) + timedelta(seconds=_lifetime(row.get("expires_in")))
-    return {"token": token, "customer": customer, "expires_at": expires.isoformat()}
+    return {"token": token, "customer": customer, "sid": sid, "expires_at": expires.isoformat()}
 
 
 def _signed_in(ctx: Context, session: Session) -> _Client:
     """A client for a stored session that is still good; nothing is sent to find out."""
     try:
         expired = ctx.now() >= datetime.fromisoformat(session["expires_at"])
-        token, customer = session["token"], session["customer"]
+        token, customer, sid = session["token"], session["customer"], session["sid"]
     except (KeyError, TypeError, ValueError):
         raise SessionExpired from None
     if expired:
         raise SessionExpired
-    return _Client(ctx, token, customer)
+    return _Client(ctx, token, customer, sid)
 
 
 class PpcConnector:
@@ -397,11 +423,15 @@ class PpcConnector:
         """Sign in, sending the password once."""
         pair = f"{credentials['username']}:{credentials['password']}".encode()
         values = {"userAuthentication": base64.b64encode(pair).decode()}
-        response = await _Client(ctx).call(_LOGIN, values)
+        client = _Client(ctx)
+        response = await client.call(_LOGIN, values)
+        # Words with a 500 may be a refused password; an empty or a web page is an outage.
+        if response.status_code == 500 and response.content.strip() and not is_html(response):
+            raise ConnectorError(ErrorCategory.ACTION_REQUIRED, "soap_fault")
         refusal = ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "rejected")
         # A fault may mean a refused password, which must not be sent again.
         answer = _content(response, refusal, ErrorCategory.ACTION_REQUIRED)
-        return _session(answer, ctx.now())
+        return _session(answer, ctx.now(), client.sid)
 
     async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
         """Refuse: this connector never asks anything."""

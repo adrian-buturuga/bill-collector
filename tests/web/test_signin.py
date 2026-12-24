@@ -511,6 +511,7 @@ def test_rejected_stored_credentials_pause_the_account(
         (error(ErrorCategory.BLOCKED, "http_status"), "refuses"),
         (error(ErrorCategory.FORMAT_CHANGED, "surprise_key"), "different"),
         (error(ErrorCategory.ACTION_REQUIRED, "surprise_key"), "needs"),
+        (error(ErrorCategory.ACTION_REQUIRED, "soap_fault"), "may have refused your details"),
         (SessionExpired(), "Start again"),
         (RuntimeError(f"{HOSTILE} {TYPED}"), "unexpected"),
         (VaultError(f"{HOSTILE} {TYPED}"), "unexpected"),
@@ -535,6 +536,15 @@ def test_failures_are_explained_and_change_nothing(
     assert pending(site) == {}
     assert len(provider.logins) == 1
     assert not leaks(log.getvalue()) and "alert(1)" not in log.getvalue()
+
+
+def test_a_fault_at_sign_in_does_not_ask_to_sign_in(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = result(error(ErrorCategory.ACTION_REQUIRED, "soap_fault"))
+    page = browser.follow(log_in(browser, account))
+    assert "needs you to sign in" not in part(page, "signin")
 
 
 def test_a_token_saved_during_a_failed_sign_in_is_not_kept(
