@@ -4,6 +4,8 @@ import asyncio
 import getpass
 import json
 import re
+import subprocess
+import sys
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -760,6 +762,18 @@ def test_unusable_login_answers_stop_the_run(
     assert result.code == 1
     assert result.report["result"] == outcome
     assert_private(result)
+
+
+def test_a_page_of_comments_is_recognised_in_linear_time() -> None:
+    script = (
+        "import common\n"
+        "assert common._HTML.match('<!---->' * 50_000 + 'x') is None\n"
+        "assert common._HTML.match('<!-- a -- > b -->' * 50_000 + '<html>')\n"
+    )
+    # In its own process: a pattern that backtracks cannot be interrupted from here.
+    subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script], cwd=Path(common.__file__).parent, check=True, timeout=20
+    )
 
 
 def test_web_page_later_stops_the_run(start: Start) -> None:

@@ -157,7 +157,10 @@ def amount(value: Any) -> Decimal | None:
     return Decimal(text) if re.fullmatch(r"-?\d+(?:\.\d+)?", text, re.ASCII) else None
 
 
-_HTML = re.compile(r"(?:\s|<\?xml[^>]*>|<!--.*?-->)*<(?:!doctype\s+html|html)\b", re.DOTALL)
+# A comment ends at its first "-->" and nothing is tried twice, so a hostile page costs no time.
+_HTML = re.compile(
+    r"(?:\s|<\?xml[^>]*>|<!--(?:(?!-->).)*-->)*+<(?:!doctype\s+html|html)\b", re.DOTALL
+)
 
 
 def _page(response: httpx.Response, readable: bool) -> Outcome | None:
