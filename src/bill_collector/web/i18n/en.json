@@ -135,7 +135,7 @@
   "dismiss.cancel": "Keep counting",
   "dismiss.changed": "This has changed since the page was shown, so nothing was done. Please look again.",
   "dismiss.count_again": "Count again",
-  "dismiss.last_balance": "The last balance kept for this address is {amount}, from {moment}, without any bills that have since moved to another address.",
+  "dismiss.last_balance": "The last balance kept for this address is {amount}, from {moment}. It may still include bills that have since moved to another address.",
   "dismiss.location_explained": "The provider no longer reports this address. Do this only if your household has left it, or if the same address is now listed as a new entry. Nothing changes at the provider: the amount may still be owed. If you are not sure, check with the provider first. Once you stop counting it, the address stays visible but is left out of every total and warning, and it counts again by itself if the provider reports it again.",
   "dismiss.no_amount": "no amount",
   "dismiss.not_counted": "Not counted",

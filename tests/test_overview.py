@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine, event
 
-from bill_collector.domain.bills import BillFacts, BillStatus, DueGroup, LocationFacts
+from bill_collector.domain.bills import Amounts, BillFacts, BillStatus, DueGroup, LocationFacts
 from bill_collector.domain.money import Money
 from bill_collector.overview import (
     BillRow,
@@ -1086,3 +1086,38 @@ def test_a_bill_that_moves_takes_its_part_of_the_balance_along(repo: Repo, marke
 
     totals = {x.name: x.amounts.due_now for x in build_overview(repo, NOW).households}
     assert totals == {"Home": {}, "Parents": {} if marked else {"RON": 100}}
+
+
+def test_a_balance_above_0_is_not_forgotten_when_the_amounts_are_repeated(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+
+    def report(*bills: BillFacts, balance: Money | None = None, ago: int) -> Amounts:
+        seen = NOW - timedelta(hours=ago)
+        repo.save_locations(account.id, [place("a", *bills, balance=balance)], seen)
+        run(repo, account, timedelta(hours=ago))
+        return only(repo).amounts
+
+    first = fact("1", ron(100))
+    assert report(first, balance=ron(140), ago=3).mismatch
+    assert report(first, ago=2).mismatch
+    assert only(repo).completeness is Completeness.INCOMPLETE
+    after = report(first, fact("2", ron(60)), ago=1)
+    assert after.due_now == {"RON": 160}
+    assert after.mismatch
+
+
+def test_the_rest_of_a_balance_is_not_forgotten_when_a_bill_comes_back(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+
+    def report(*places: LocationFacts, ago: int) -> Amounts:
+        seen = NOW - timedelta(hours=ago)
+        repo.save_locations(account.id, places, seen, unique_bill_ids=True)
+        run(repo, account, timedelta(hours=ago))
+        return only(repo).amounts
+
+    first = fact("1", ron(100))
+    report(place("a", first, balance=ron(150)), ago=3)
+    assert report(place("a"), place("b", first), ago=2).due_now == {"RON": 150}
+    back = report(place("a", first), place("b"), ago=1)
+    assert back.due_now == {"RON": 100}
+    assert back.mismatch

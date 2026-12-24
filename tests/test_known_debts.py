@@ -324,8 +324,8 @@ class LocationHistory:
 
     @property
     def says_nothing_of_newer_amounts(self) -> bool:
-        """Whether the balance is below what is owed, and older than every amount in that."""
-        if not self.balances:
+        """Whether a balance of nothing is below what is owed and older than all of that."""
+        if not self.balances or self.balances[-1][0].minor > 0:
             return False
         money = self.balances[-1][0]
         owing = (

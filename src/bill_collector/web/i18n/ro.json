@@ -135,7 +135,7 @@
   "dismiss.cancel": "Păstrați în total",
   "dismiss.changed": "Situația s-a schimbat de la afișarea paginii, așa că nu s-a făcut nimic. Verificați din nou.",
   "dismiss.count_again": "Includeți din nou",
-  "dismiss.last_balance": "Ultimul sold păstrat pentru această adresă este de {amount}, din {moment}, fără facturile mutate între timp la altă adresă.",
+  "dismiss.last_balance": "Ultimul sold păstrat pentru această adresă este de {amount}, din {moment}. Este posibil să includă în continuare facturi mutate între timp la altă adresă.",
   "dismiss.location_explained": "Furnizorul nu mai raportează această adresă. Faceți acest lucru doar dacă v-ați mutat de acolo sau dacă aceeași adresă apare acum ca o intrare nouă. La furnizor nu se schimbă nimic: suma poate fi încă datorată. Dacă aveți îndoieli, verificați mai întâi la furnizor. Dacă nu o mai includeți în total, adresa rămâne vizibilă, dar nu apare în niciun total și în nicio avertizare și se include din nou automat dacă furnizorul o raportează iar.",
   "dismiss.no_amount": "nicio sumă",
   "dismiss.not_counted": "Neinclus în total",

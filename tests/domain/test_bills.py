@@ -498,7 +498,9 @@ def owing(bill_id: str, remaining: int, *, currency: str = "RON") -> BillFacts:
     [
         (0, ("a", "b"), False),
         (-5, ("a", "b"), False),
-        (299, ("a", "b"), False),
+        # Above 0 it may hold a debt that no bill names.
+        (1, ("a", "b"), True),
+        (299, ("a", "b"), True),
         # One of the amounts was not given after the balance.
         (0, ("a",), True),
         (0, (), True),

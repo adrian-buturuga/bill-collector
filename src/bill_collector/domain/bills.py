@@ -199,19 +199,18 @@ def _disagrees(
 def _says_nothing_of_newer(
     balance: Money, open_bills: Sequence[BillFacts], newer: Collection[str]
 ) -> bool:
-    """Tell whether a balance is below amounts that were all given after it.
+    """Tell whether a balance of 0 or less is older than every amount owed in its currency.
 
-    ``newer`` are the bills of which that is so.
+    ``newer`` are the bills whose amount was given after the balance. A balance above 0 may
+    hold a debt that no bill names, however old it is.
     """
-    owing = (
-        bill.provider_bill_id
+    return balance.minor <= 0 and all(
+        bill.provider_bill_id in newer
         for bill in open_bills
         if bill.remaining is not None
         and bill.remaining.currency == balance.currency
         and bill.remaining.minor > 0
     )
-    below = max(balance.minor, 0) < _owed(open_bills, balance.currency)
-    return below and all(bill_id in newer for bill_id in owing)
 
 
 def _lags(
@@ -289,8 +288,8 @@ def location_breakdown(
     about bills of unknown amount, so the total is then incomplete.
 
     ``newer_bills`` are the provider's IDs of the bills whose remaining amount was given after
-    the balance. A balance below the known open amounts is no disagreement if all of those are
-    of such bills.
+    the balance. A balance of 0 or less, below the known open amounts, is no disagreement if all
+    of those are of such bills.
 
     ``changed_bills`` are the provider's IDs of the bills whose total changed without the
     provider saying what is left. While one of them is open and unknown, a balance below the
