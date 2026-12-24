@@ -26,6 +26,7 @@ from sqlalchemy.exc import DatabaseError
 
 import asyncio
 
+from bill_collector.attempts import Attempts
 from bill_collector.config import Settings
 from bill_collector.connectors.registry import Registry
 from bill_collector.files import is_short_lived
@@ -302,12 +303,13 @@ def _serve(args: argparse.Namespace) -> None:
         registry = Registry(
             enable_simulated=settings.enable_simulated, providers=settings.providers
         )
-        runner = Runner(repo, vault, registry, now)
+        attempts = Attempts(now)
+        runner = Runner(repo, vault, registry, now, attempts)
         runner.recover()
         window = (settings.window_start, settings.window_end)
         scheduler = Scheduler(runner, repo, registry, now, window=window)
         token = new_setup_token(repo)
-        services = Services(repo, vault, registry, runner, scheduler, now, token)
+        services = Services(repo, vault, registry, runner, scheduler, now, attempts, token)
         config = server_config(create_app(settings, services), settings)
         try:
             asyncio.run(

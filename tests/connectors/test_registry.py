@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from bill_collector.attempts import Attempts
 from bill_collector.connectors import registry
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector
@@ -63,7 +64,9 @@ def test_a_switched_off_provider_is_not_contacted_and_loses_nothing(
 
     def check(*providers: str) -> RunOutcome:
         offered = Registry(enable_simulated=False, providers=providers)
-        return asyncio.run(Runner(repo, vault, offered, lambda: NOW).check(account))
+        return asyncio.run(
+            Runner(repo, vault, offered, lambda: NOW, Attempts(lambda: NOW)).check(account)
+        )
 
     def stored() -> tuple[object, ...]:
         return (

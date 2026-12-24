@@ -282,12 +282,15 @@ class Scheduler:
         finally:
             await self._shut_down()
 
-    def check_now(self, account_id: str, *, after_sign_in: bool = False) -> bool:
+    def check_now(
+        self, account_id: str, *, after_sign_in: bool = False, anyway: bool = False
+    ) -> bool:
         """Start a check in the background if one may start now, and say whether it did.
 
-        ``after_sign_in`` is for a check nobody asked for. It respects a refusal by the
-        provider, and lifts the cooldown only if the last run ended because the owner had to
-        sign in, as nothing else would check the account until the next day.
+        None starts while a refusal by the provider holds, unless the owner asks for it
+        ``anyway``. ``after_sign_in`` is for a check nobody asked for. It lifts the cooldown
+        only if the last run ended because the owner had to sign in, as nothing else would
+        check the account until the next day.
         """
         if self._stopping or len(self._tasks) >= _AT_ONCE or self._busy(account_id):
             return False
@@ -297,7 +300,7 @@ class Scheduler:
             if account is None or not self._may_check(account):
                 return False
             runs = self._runs(account_id, now)
-            if after_sign_in and self.held_until(account_id) is not None:
+            if not anyway and self.held_until(account_id) is not None:
                 return False
             if _cooling_down(account, runs, now, after_sign_in=after_sign_in):
                 return False

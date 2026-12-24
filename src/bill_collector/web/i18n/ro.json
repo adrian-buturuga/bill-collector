@@ -1,4 +1,6 @@
 {
+  "account.check_anyway": "Verifică totuși",
+  "account.check_anyway_explained": "O verificare mai devreme îl poate face pe furnizor să ne refuze mai mult timp.",
   "account.check_now": "Verifică acum",
   "account.data_from": "Ultimele date complete: {moment}",
   "account.fix": "Conectare",
@@ -168,6 +170,7 @@
   "mismatch.title": "Facturile nu corespund cu soldul furnizorului.",
   "notice.account_busy": "Contul este folosit pentru altă operațiune. Încercați din nou peste câteva momente.",
   "notice.account_deleted": "Contul a fost șters.",
+  "notice.check_held": "Verificarea nu a pornit: furnizorul ne-a refuzat cererile de curând. Cel mai bine este să așteptați până la {moment}.",
   "notice.check_not_now": "Verificarea nu a putut începe acum. Încercați din nou peste câteva minute.",
   "notice.check_paused": "Verificările sunt oprite până când vă conectați din nou.",
   "notice.check_off": "Verificarea nu a pornit: furnizorul acestui cont este dezactivat.",
@@ -202,6 +205,7 @@
   "overview.upcoming": "Urmează",
   "reason.balance_unexplained": "Soldul furnizorului pentru {location} ({account}) este mai mare decât facturile cunoscute, așa că poate lipsi o factură.",
   "reason.location_never": "{location} ({account}) nu a fost raportată niciodată de furnizor.",
+  "reason.login_limit": "{account} nu a fost verificat. {why}",
   "reason.never": "{account} nu a fost citit niciodată complet, așa că pot lipsi facturi.",
   "reason.no_addresses": "Nu s-a găsit nicio adresă pentru {account}, așa că nu se știe dacă este ceva de plată. Dacă vă așteptați la facturi, verificați pe site-ul furnizorului.",
   "reason.not_checked_yet": "Neverificate încă de la ultima conectare: {accounts}.",

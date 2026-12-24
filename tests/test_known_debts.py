@@ -19,6 +19,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from bill_collector.attempts import Attempts
 from bill_collector.connectors.base import (
     Challenge,
     ConnectorError,
@@ -267,7 +268,9 @@ class World:
         registry = Registry(enable_simulated=False, providers=())
         registry._connectors["scripted"] = self.provider
         self.vault = Vault(repo, bytes(range(32)), lambda: self.now)
-        self.runner = Runner(repo, self.vault, registry, lambda: self.now)
+        self.runner = Runner(
+            repo, self.vault, registry, lambda: self.now, Attempts(lambda: self.now)
+        )
         self.household = repo.add_household("Home").id
 
     @contextmanager

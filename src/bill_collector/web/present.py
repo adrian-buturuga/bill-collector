@@ -1,13 +1,14 @@
 """What the pages say about the data: groups, reasons and notices. No amounts are computed."""
 
-from collections.abc import Callable, Iterable, Set
+from collections.abc import Callable, Iterable, Mapping, Set
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
+from bill_collector.attempts import Limit
 from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import Amounts, BillStatus, DueGroup
 from bill_collector.overview import (
@@ -68,10 +69,13 @@ _OUTCOMES = {
     RunOutcome.INTERRUPTED: "health.interrupted",
 }
 _SIGNED_IN_ONLY = "notice.signed_in_only"
+# Followed by which account it is about, to offer a check in spite of the refusal.
+_CHECK_HELD = "notice.check_held"
 # What a change led to, by the short name that travels in the address after a redirect.
 NOTICES = {
     "account_busy": "notice.account_busy",
     "account_deleted": "notice.account_deleted",
+    "check_held": _CHECK_HELD,
     "check_not_now": "notice.check_not_now",
     "check_off": "notice.check_off",
     "check_paused": "notice.check_paused",
@@ -221,17 +225,34 @@ def _refusal_reasons(
     return reasons
 
 
+def limit_text(t: Translator, limit: Limit) -> str:
+    """Why no password is sent at the moment, and from when one may be again."""
+    return t(limit.text, moment=t.moment(whole_minute(limit.until)))
+
+
+def _limit_reasons(
+    t: Translator, accounts: Iterable[AccountView], limited: Mapping[str, str]
+) -> list[str]:
+    found = {account.id: account for account in accounts if account.id in limited}
+    return [
+        t("reason.login_limit", account=clean(account.label), why=limited[account.id])
+        for account in found.values()
+    ]
+
+
 def reasons(
     t: Translator,
     view: Overview,
     next_check: Callable[[str], datetime | None],
     clock: Callable[[], datetime],
     switched_off: Set[str],
+    limited: Mapping[str, str],
 ) -> list[str]:
     """Why the totals may not be the whole truth, in words.
 
     ``next_check`` tells when an account is checked next, or ``None`` if it waits for its owner.
-    ``switched_off`` holds the accounts whose provider is not offered.
+    ``switched_off`` holds the accounts whose provider is not offered, and ``limited`` says why
+    for each account that was not checked because of the login limit.
     """
     accounts = _accounts(view)
     off = [account for account in accounts if account.id in switched_off]
@@ -241,12 +262,19 @@ def reasons(
     if off:
         found.append(t("reason.switched_off", accounts=_names(off)))
     found += _refusal_reasons(t, refused, next_check, clock)
+    found += _limit_reasons(t, on, limited)
     if view.unknown_bills:
         found.append(t.count("reason.unknown_bills", view.unknown_bills))
-    known = [account for account in on if account.last_success is not None]
-    waiting = [account for account in known if account.state is AccountState.NEW]
+    known = [account for account in accounts if account.last_success is not None]
+    waiting = [a for a in known if a.state is AccountState.NEW and a.id not in switched_off]
     fine = (AccountState.NEW, AccountState.OK)
-    troubled = [a for a in known if a.state not in fine and a not in refused]
+    told = limited.keys() | {account.id for account in refused}
+    troubled = [
+        a
+        for a in known
+        # A check stopped by the login limit leaves the state as it was.
+        if (a.state not in fine or a.last_error == ErrorCategory.LOGIN_LIMIT) and a.id not in told
+    ]
     if troubled:
         found.append(t("reason.problems", accounts=_names(troubled)))
     if waiting:
@@ -292,6 +320,12 @@ def problem_text(account: AccountView) -> str:
 
 
 # Pages
+
+
+def whole_minute(moment: datetime) -> datetime:
+    """Rounded up, because pages show minutes and nobody should come back too early."""
+    later = moment + timedelta(minutes=1, microseconds=-1)
+    return later.replace(second=0, microsecond=0)
 
 
 def renderer_of(request: Request) -> Renderer:
@@ -372,12 +406,42 @@ def _unchecked(request: Request, t: Translator) -> str:
     return t(_SIGNED_IN_ONLY)
 
 
-def _notice(request: Request) -> str | None:
+def hold_mark(hold: datetime) -> str:
+    """What a form sends along to say which refusal its page showed."""
+    return hold.isoformat()
+
+
+@dataclass(frozen=True, slots=True)
+class HeldCheck:
+    """A check that did not start because of a refusal, and can be asked for anyway."""
+
+    account_id: str
+    label: str
+    until: datetime
+    mark: str
+
+
+def _held_check(request: Request) -> HeldCheck | None:
+    """What the address says was held back, if a refusal holds for it now."""
+    if NOTICES.get(request.query_params.get("notice", "")) != _CHECK_HELD:
+        return None
+    scheduler, about = request.app.state.services.scheduler, request.query_params.get("about", "")
+    # Without a next check the account is paused, switched off or gone.
+    hold = scheduler.held_until(about) if scheduler.next_check(about) else None
+    if hold is None:
+        return None
+    label = find_account(request, about).label
+    return HeldCheck(about, label, whole_minute(hold), hold_mark(hold))
+
+
+def _notice(request: Request, held: HeldCheck | None) -> str | None:
     """What the last change led to, in words."""
     key = NOTICES.get(request.query_params.get("notice", ""))
     t = renderer_of(request).translator(request)
     if key is None:
         return None
+    if key == _CHECK_HELD:
+        return t(key, moment=t.moment(held.until)) if held else None
     return _unchecked(request, t) if key == _SIGNED_IN_ONLY else t(key)
 
 
@@ -390,12 +454,14 @@ def page(
     **values: object,
 ) -> Response:
     """A page for the administrator, with the notice a redirect may have brought."""
+    held = _held_check(request)
     return renderer_of(request).page(
         request,
         template,
         status=status,
         headers=headers,
-        notice=_notice(request),
+        notice=_notice(request, held),
+        held_check=held,
         statuses=STATUSES,
         completeness_texts=COMPLETENESS,
         states=STATES,

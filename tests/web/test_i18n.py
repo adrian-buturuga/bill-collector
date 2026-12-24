@@ -42,6 +42,7 @@ def used_keys() -> set[str]:
     )
     # Connectors name the texts of their own fields and questions.
     files = [*WEB.rglob("*.html"), *WEB.rglob("*.py"), *(WEB.parent / "connectors").glob("*.py")]
+    files.append(WEB.parent / "attempts.py")
     found = [pattern.findall(path.read_text("utf-8")) for path in files]
     return {first or second for matches in found for first, second in matches}
 

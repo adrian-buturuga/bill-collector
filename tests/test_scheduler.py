@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import Engine
 from sqlalchemy.exc import OperationalError
 
+from bill_collector.attempts import Attempts
 from bill_collector.connectors.base import (
     Challenge,
     Connector,
@@ -451,6 +452,7 @@ class Scripted:
             interactive_login=False,
         )
         self.fetched: list[str] = []
+        self.logins: list[str] = []
         self.refreshed: list[str] = []
         self.failing: set[str] = set()
         self.category = ErrorCategory.PROVIDER_UNAVAILABLE
@@ -462,7 +464,11 @@ class Scripted:
         self.most = 0
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
-        raise AssertionError("every account here has a session")
+        name = str(credentials["username"])
+        self.logins.append(name)
+        if name in self.failing:
+            raise ConnectorError(self.category, "network_error")
+        return {"token": name}
 
     async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session:
         raise AssertionError("nobody answers")
@@ -536,7 +542,8 @@ class World:
         self.scripted = Scripted()
         self.keeping = KeepingAlive()
         registry = self.registry = Connectors(self.scripted, self.keeping)
-        self.runner = Runner(self.repo, self.vault, registry, self.time.clock)
+        self.attempts = Attempts(self.time.clock)
+        self.runner = Runner(self.repo, self.vault, registry, self.time.clock, self.attempts)
         self.scheduler = Scheduler(
             self.runner,
             self.repo,
@@ -551,6 +558,12 @@ class World:
     def account(self, name: str, connector: str = "scripted") -> str:
         account_id = self.repo.add_account(self.household, connector, name).id
         self.vault.store(account_id, "session", {"token": name})
+        return account_id
+
+    def signed_out(self, name: str) -> str:
+        """An account that has to sign in at its next check."""
+        account_id = self.repo.add_account(self.household, "scripted", name).id
+        self.vault.store(account_id, "credentials", {"username": name})
         return account_id
 
     def hold(self, name: str) -> asyncio.Event:
@@ -705,7 +718,7 @@ def test_a_refused_refresh_is_not_repeated_for_six_hours(
         await world.time.advance(20 * 60)
         assert world.keeping.refreshed == ["kept"]
         world.keeping.failing.clear()
-        assert world.scheduler.check_now(account_id)
+        assert world.scheduler.check_now(account_id, anyway=True)
         await settle()
         await world.time.advance(6 * 3600 - 30)
         assert world.keeping.refreshed == ["kept"]
@@ -1310,5 +1323,88 @@ def test_no_session_is_kept_alive_for_a_provider_that_is_off(world: World) -> No
         assert world.keeping.fetched == fetched and world.keeping.refreshed == []
         assert len(world.runs(account_id)) == 1
         await world.finish(task)
+
+    play(world, script)
+
+
+# The login limit, and checking during a refusal
+
+
+def test_pressing_check_now_through_an_outage_signs_in_eight_times_a_day(world: World) -> None:
+    account_id = world.signed_out("first")
+    world.scripted.failing.add("first")
+
+    async def script() -> None:
+        task = await world.start()
+        for _ in range(24 * 4):
+            world.scheduler.check_now(account_id)
+            await settle()
+            await world.time.advance(15 * 60 - 30)
+            await world.time.advance(30)
+        await world.finish(task)
+
+    start = world.time.clock()
+    play(world, script)
+    assert world.time.clock() - start >= DAY
+    assert len(world.scripted.logins) == 8
+    assert ErrorCategory.LOGIN_LIMIT in {item.category for item in world.runs(account_id)}
+
+
+def test_a_limited_check_is_not_retried_and_holds_nothing(world: World) -> None:
+    account_id = world.signed_out("first")
+
+    async def script() -> None:
+        for _ in range(3):
+            world.attempts.add(account_id)
+        task = await world.start()
+        assert world.scheduler.held_until(account_id) is None
+        for _ in range(3 * 120):
+            await world.time.advance(30)
+        assert len(world.runs(account_id)) == 1 and world.scripted.logins == []
+        # The daily check of the next day is made as usual.
+        await world.time.advance(DAY.total_seconds())
+        assert world.scripted.logins == ["first"]
+        await world.finish(task)
+
+    play(world, script)
+    assert [item.category for item in world.runs(account_id)] == [None, ErrorCategory.LOGIN_LIMIT]
+
+
+@pytest.mark.parametrize("category", REFUSALS)
+def test_check_now_keeps_away_from_a_refusing_provider_unless_told(
+    world: World, category: ErrorCategory
+) -> None:
+    account_id = world.signed_out("first")
+    # No session comes of it, so each check has to sign in.
+    world.scripted.failing.add("first")
+
+    async def script() -> None:
+        record(world, account_id, NOW - HOUR, category)
+        assert not world.scheduler.check_now(account_id)
+        assert world.scheduler.check_now(account_id, anyway=True)
+        await settle()
+        assert world.scripted.logins == ["first"]
+        # The cooldown still applies.
+        assert not world.scheduler.check_now(account_id, anyway=True)
+        await world.time.advance(15 * 60)
+        # And so does the limit.
+        for _ in range(3):
+            world.attempts.add(account_id)
+        assert world.scheduler.check_now(account_id, anyway=True)
+        await settle()
+        assert world.scripted.logins == ["first"]
+        assert world.runs(account_id)[0].category == ErrorCategory.LOGIN_LIMIT
+
+    play(world, script)
+
+
+def test_anyway_does_not_override_a_paused_or_switched_off_account(world: World) -> None:
+    paused = world.signed_out("first")
+    world.repo.set_state(paused, AccountState.ACTION_REQUIRED)
+    off = world.account("gone", "removed")
+
+    async def script() -> None:
+        assert not world.scheduler.check_now(paused, anyway=True)
+        assert not world.scheduler.check_now(off, anyway=True)
 
     play(world, script)

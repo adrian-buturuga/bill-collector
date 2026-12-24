@@ -8,6 +8,15 @@
 {% if notice %}
 <p class="notice" id="notice" role="status">{{ notice }}</p>
 {% endif %}
+{% if held_check %}
+<form method="post" action="/accounts/{{ held_check.account_id }}/check/anyway" hx-post="/accounts/{{ held_check.account_id }}/check/anyway" hx-target="#live" hx-select="#live" hx-swap="outerHTML" hx-disabled-elt="find button">
+  {{ csrf() }}
+  <input type="hidden" name="hold" value="{{ held_check.mark }}">
+  <input type="hidden" name="next" value="{{ here }}">
+  <p>{{ t("account.check_anyway_explained") }}</p>
+  <button class="quiet">{{ t("account.check_anyway") }}<span class="hidden"> {{ held_check.label }}</span></button>
+</form>
+{% endif %}
 {% endmacro %}
 
 {# Asks again after a while. Without scripts, and when it gives up, the link does the same. #}

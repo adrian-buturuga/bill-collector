@@ -1,4 +1,6 @@
 {
+  "account.check_anyway": "Check anyway",
+  "account.check_anyway_explained": "Checking earlier may make the provider refuse us for longer.",
   "account.check_now": "Check now",
   "account.data_from": "Last complete data: {moment}",
   "account.fix": "Sign in",
@@ -168,6 +170,7 @@
   "mismatch.title": "The bills and the balance of the provider disagree.",
   "notice.account_busy": "Something else is being done with this account. Try again in a moment.",
   "notice.account_deleted": "The account was deleted.",
+  "notice.check_held": "The check did not start: the provider refused our requests not long ago. It is best to wait until {moment}.",
   "notice.check_not_now": "The check could not start now. Try again in a few minutes.",
   "notice.check_paused": "This account is paused until you sign in again.",
   "notice.check_off": "The check did not start: the provider of this account is switched off.",
@@ -202,6 +205,7 @@
   "overview.upcoming": "Upcoming",
   "reason.balance_unexplained": "The provider's balance for {location} ({account}) is higher than the known bills, so a bill may be missing.",
   "reason.location_never": "{location} ({account}) was never reported by the provider.",
+  "reason.login_limit": "{account} was not checked. {why}",
   "reason.never": "{account} was never read in full, so its bills may be missing.",
   "reason.no_addresses": "No addresses were found for {account}, so it is not known whether anything has to be paid. If you expect bills there, look on the provider's own site.",
   "reason.not_checked_yet": "Not checked yet since the last sign-in: {accounts}.",

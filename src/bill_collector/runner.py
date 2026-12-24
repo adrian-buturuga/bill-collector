@@ -1,7 +1,8 @@
 """One check of one account: get a session, fetch a snapshot, store the result.
 
 A failed sign-in can lock the owner out of their account, so a check signs in at most once
-and refreshes at most once, and an account that needs its owner is left alone. Since the
+and refreshes at most once, no more often than the limit that it shares with the sign-ins of
+the owner, and an account that needs its owner is left alone. Since the
 result of a sign-in can get lost, the account is marked as waiting for its owner before the
 password is sent. There is one operation at a time per account. An account whose provider is
 switched off is left alone too: nothing is recorded or changed until it is offered again.
@@ -15,11 +16,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum, auto
 
+from bill_collector.attempts import Attempts
 from bill_collector.connectors.base import (
     Challenge,
     Connector,
     ConnectorError,
     Context,
+    Credentials,
     ErrorCategory,
     Session,
     SessionExpired,
@@ -59,6 +62,10 @@ class Refresh(StrEnum):
 type KeepAlive = Refresh | ErrorCategory
 
 
+class _LoginLimitError(Exception):
+    """A check would have to sign in, and that was done too often of late."""
+
+
 class _UnclearLoginError(Exception):
     """The password was sent and what became of it is unclear."""
 
@@ -78,6 +85,13 @@ class _Result:
     event: str = "check"
 
 
+def category_of(error: ConnectorError) -> ErrorCategory:
+    """What to make of an error of a connector. Only the application sets the login limit."""
+    if error.category is ErrorCategory.LOGIN_LIMIT:
+        return ErrorCategory.FORMAT_CHANGED
+    return error.category
+
+
 def _failed(category: ErrorCategory) -> _Result:
     states = {
         ErrorCategory.INVALID_CREDENTIALS: AccountState.INVALID_CREDENTIALS,
@@ -89,6 +103,8 @@ def _failed(category: ErrorCategory) -> _Result:
 # Our own fault, not the provider's, so it gets no category.
 _VAULT_FAILED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_vault_error")
 _INTERRUPTED = _Result(RunOutcome.INTERRUPTED, None)
+# Nothing was sent, so there is nothing new to say about the account.
+_LIMITED = _Result(RunOutcome.FAILED, None, ErrorCategory.LOGIN_LIMIT)
 
 
 def _unexpected(error: Exception) -> _Result:
@@ -102,7 +118,7 @@ def _unclear_login(error: Exception) -> _Result:
     if isinstance(error, VaultError):
         result = _VAULT_FAILED
     elif isinstance(error, ConnectorError):
-        result = _failed(error.category)
+        result = _failed(category_of(error))
     else:
         result = _unexpected(error)
     return replace(result, state=AccountState.ACTION_REQUIRED)
@@ -138,11 +154,14 @@ class Runner:
         vault: Vault,
         registry: Registry,
         clock: Callable[[], datetime],
+        attempts: Attempts,
         *,
         limit: timedelta = _TIME_LIMIT,
         grace: timedelta = _GRACE,
     ) -> None:
-        """``clock`` returns the time in UTC; ``limit`` bounds a whole check.
+        """``clock`` returns the time in UTC; ``attempts`` counts every password sent.
+
+        ``limit`` bounds a whole check.
 
         ``grace`` is how long a refresh that has started may still run after a cancellation.
         """
@@ -150,6 +169,7 @@ class Runner:
         self._vault = vault
         self._registry = registry
         self._clock = clock
+        self._attempts = attempts
         self._limit = limit.total_seconds()
         self._grace = grace.total_seconds()
         self._events = SafeLogger()
@@ -232,8 +252,9 @@ class Runner:
                 self._note("keep_alive_expired", account)
             return Refresh.REFUSED
         except ConnectorError as error:
-            self._note("keep_alive_failed", account, category=error.category)
-            return error.category
+            category = category_of(error)
+            self._note("keep_alive_failed", account, category=category)
+            return category
         except TimeoutError:
             category = ErrorCategory.PROVIDER_UNAVAILABLE
             self._note("keep_alive_failed", account, category=category)
@@ -280,7 +301,9 @@ class Runner:
             snapshot = await self._fetch(account, connector, ctx)
             return self._store(account.id, snapshot)
         except ConnectorError as error:
-            return _failed(error.category)
+            return _failed(category_of(error))
+        except _LoginLimitError:
+            return _LIMITED
         except SessionExpired:
             # A new session that never works may mean the password was not accepted.
             return _failed(ErrorCategory.ACTION_REQUIRED)
@@ -319,12 +342,15 @@ class Runner:
         credentials = self._vault.load(account.id, "credentials")
         if credentials is None:
             raise _needs_owner()
+        # Before the account is touched: if nothing is sent, it stays as it was.
+        if self._attempts.limit(account.id) is not None:
+            raise _LoginLimitError
         # Committed first: if the result gets lost, the password is not sent again.
         self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
         try:
-            session = await connector.login(ctx, credentials)
+            session = await self._send_password(account.id, connector, ctx, credentials)
         except ConnectorError as error:
-            if error.category is ErrorCategory.FORMAT_CHANGED:
+            if category_of(error) is ErrorCategory.FORMAT_CHANGED:
                 raise _UnclearLoginError(error) from None
             raise
         except TimeoutError:
@@ -337,6 +363,20 @@ class Runner:
         # The sign-in is on record now, so a kill from here on must not pause the account.
         self._repo.set_state(account.id, account.state)
         return session
+
+    async def _send_password(
+        self, account_id: str, connector: Connector, ctx: Context, credentials: Credentials
+    ) -> Session | Challenge:
+        """Sign in once, counted before it is sent, and note how it went."""
+        self._attempts.add(account_id)
+        try:
+            result = await connector.login(ctx, credentials)
+        except BaseException:
+            self._attempts.fail(account_id)
+            raise
+        if not isinstance(result, Challenge):
+            self._attempts.succeed(account_id)
+        return result
 
     def _store(self, account_id: str, snapshot: Snapshot) -> _Result:
         self._repo.save_locations(account_id, snapshot.locations, self._clock())

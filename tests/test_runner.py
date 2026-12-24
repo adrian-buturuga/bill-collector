@@ -9,6 +9,7 @@ import httpx
 import pytest
 from sqlalchemy import Engine
 
+from bill_collector.attempts import Attempts
 from bill_collector.connectors.base import (
     Challenge,
     Connector,
@@ -58,8 +59,8 @@ def returns[T](value: T) -> Step[T]:
     return step
 
 
-def raises(error: BaseException) -> Step[Snapshot]:
-    async def step(ctx: Context, session: Session) -> Snapshot:
+def raises[T](error: BaseException) -> Step[T]:
+    async def step(ctx: Context, session: Session) -> T:
         raise error
 
     return step
@@ -122,6 +123,8 @@ class World:
         self.sms = SimulatedSmsConnector()
         self.scripted = Scripted()
         self.household = self.repo.add_household("Home").id
+        self.now = NOW
+        self.attempts = Attempts(lambda: self.now)
 
     def runner(
         self,
@@ -129,7 +132,9 @@ class World:
         grace: timedelta = timedelta(seconds=10),
     ) -> Runner:
         registry = Connectors(self.simulated, self.sms, self.scripted)
-        return Runner(self.repo, self.vault, registry, clock, limit=limit, grace=grace)
+        return Runner(
+            self.repo, self.vault, registry, clock, self.attempts, limit=limit, grace=grace
+        )
 
     def account(
         self,
@@ -1018,3 +1023,88 @@ def test_a_session_that_cannot_be_saved_after_cancellation_is_logged(
     (record,) = [item for item in caplog.records if item.levelno == logging.ERROR]
     assert record.getMessage() == "a refresh that outlived a cancellation failed"
     assert record.exc_info and record.exc_info[0] is VaultError
+
+
+# The login limit
+
+
+def made(world: World, account_id: str, count: int, apart: timedelta) -> None:
+    """Sign-ins somebody else made, such as the owner on the sign-in page."""
+    for _ in range(count):
+        world.attempts.add(account_id)
+        world.now += apart
+
+
+@pytest.mark.parametrize(("count", "apart"), [(3, timedelta(minutes=1)), (8, timedelta(hours=1))])
+@pytest.mark.parametrize("state", [AccountState.NEW, AccountState.OK, AccountState.FAILING])
+def test_a_check_beyond_the_login_limit_sends_nothing(
+    world: World, count: int, apart: timedelta, state: AccountState
+) -> None:
+    account_id = world.account()
+    world.repo.set_state(account_id, state)
+    made(world, account_id, count, apart)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.LOGIN_LIMIT, state)
+    assert world.scripted.calls == []
+
+
+def test_the_logins_of_checks_count(world: World) -> None:
+    account_id = world.account()
+    world.scripted.logins = [raises(down())]
+    for _ in range(5):
+        world.check(account_id)
+    assert world.scripted.calls == ["login"] * 3
+    assert world.repo.list_runs(account_id, 1)[0].category == ErrorCategory.LOGIN_LIMIT
+    for _ in range(20):
+        world.now += timedelta(minutes=15)
+        world.check(account_id)
+    assert world.scripted.calls == ["login"] * 8
+
+
+def test_a_check_with_a_working_session_is_not_limited(world: World) -> None:
+    account_id = world.account(session=STORED)
+    made(world, account_id, 8, timedelta(0))
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.calls == ["fetch"]
+
+
+def test_a_new_login_after_an_expired_session_is_limited(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.repo.set_state(account_id, AccountState.OK)
+    made(world, account_id, 3, timedelta(0))
+    world.scripted.fetches = [raises(SessionExpired())]
+    world.scripted.refreshes = [raises(SessionExpired())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.LOGIN_LIMIT, AccountState.OK)
+    assert "login" not in world.scripted.calls
+
+
+@pytest.mark.parametrize("ending", [down(), RuntimeError("no"), TimeoutError()])
+def test_failed_logins_of_checks_warn_and_a_success_clears(world: World, ending: Exception) -> None:
+    account_id = world.account()
+    for _ in range(2):
+        world.repo.set_state(account_id, AccountState.OK)
+        world.scripted.logins = [raises(ending)]
+        world.check(account_id)
+    assert world.attempts.is_risky(account_id)
+    world.repo.set_state(account_id, AccountState.OK)
+    world.scripted.logins = [returns({"token": "new"})]
+    assert world.check(account_id) is RunOutcome.OK
+    assert not world.attempts.is_risky(account_id)
+
+
+@pytest.mark.parametrize("step", ["login", "fetch", "refresh"])
+def test_a_connector_may_not_raise_the_login_limit(world: World, step: str) -> None:
+    account_id = world.account(session=None if step == "login" else STORED)
+    error = ConnectorError(ErrorCategory.LOGIN_LIMIT, "network_error")
+    world.scripted.logins = [raises(error)]
+    world.scripted.fetches = [raises(SessionExpired() if step == "refresh" else error)]
+    world.scripted.refreshes = [raises(error)]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.only_run(account_id).category == ErrorCategory.FORMAT_CHANGED
+
+
+def test_a_keep_alive_reports_no_login_limit_either(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.refreshes = [raises(ConnectorError(ErrorCategory.LOGIN_LIMIT, "network_error"))]
+    assert asyncio.run(world.runner().keep_alive(account_id)) is ErrorCategory.FORMAT_CHANGED

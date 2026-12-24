@@ -17,6 +17,7 @@ import httpx
 from argon2 import PasswordHasher
 from fastapi import FastAPI
 
+from bill_collector.attempts import Attempts
 from bill_collector.config import Settings
 from bill_collector.connectors.registry import Registry
 from bill_collector.runner import Runner
@@ -120,7 +121,8 @@ class Site:
 
         registry = Registry(enable_simulated=True, providers=())
         vault = Vault(self.repo, KEY, clock)
-        runner = Runner(self.repo, vault, registry, clock)
+        attempts = Attempts(clock)
+        runner = Runner(self.repo, vault, registry, clock, attempts)
         window = (self.settings.window_start, self.settings.window_end)
         scheduler = Scheduler(runner, self.repo, registry, clock, window=window)
         services = Services(
@@ -130,6 +132,7 @@ class Site:
             runner=runner,
             scheduler=scheduler,
             clock=clock,
+            attempts=attempts,
             setup_token=SETUP_CODE,
         )
         self.services = services

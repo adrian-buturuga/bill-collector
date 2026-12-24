@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
+from bill_collector.attempts import Attempts
 from bill_collector.config import Settings
 from bill_collector.connectors.registry import Registry
 from bill_collector.runner import Runner
@@ -44,6 +45,8 @@ class Services:
     runner: Runner
     scheduler: Scheduler
     clock: Callable[[], datetime]
+    # The one the runner counts with.
+    attempts: Attempts
     # From new_setup_token; the caller shows it to the owner.
     setup_token: str | None = field(default=None, repr=False)
 
@@ -101,7 +104,12 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
     app.state.renderer = renderer
     app.state.auth = Auth(services.repo, services.clock, services.setup_token)
     app.state.signins = SignIns(
-        services.repo, services.vault, services.runner, services.scheduler, services.clock
+        services.repo,
+        services.vault,
+        services.runner,
+        services.scheduler,
+        services.clock,
+        services.attempts,
     )
 
     for router in (health, auth.public):

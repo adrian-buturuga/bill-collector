@@ -1082,3 +1082,151 @@ def test_a_refusal_of_a_switched_off_provider_asks_for_no_sign_in(
     home.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.BLOCKED, 0, NOW)
     found = part(browser.get("/"), "reasons")
     assert "switched off" in found and "sign in" not in found
+
+
+# The login limit, and checking during a refusal
+
+
+def signed_out(site: Site, home: Home, state: AccountState = AccountState.OK) -> str:
+    """An account whose next check has to sign in."""
+    account = home.account(home.household(), "Digi", place("Main", PAID), state=state)
+    site.services.vault.store(
+        account, "credentials", {"username": "demo", "password": "x", "scenario": "normal"}
+    )
+    return account
+
+
+def logins(site: Site) -> int:
+    connector = site.services.registry.get("simulated")
+    assert isinstance(connector, SimulatedConnector)
+    return connector.provider.logins
+
+
+def refused(site: Site, home: Home, account: str) -> None:
+    home.check(account, site.now, outcome=RunOutcome.FAILED, category=ErrorCategory.BLOCKED)
+    site.wait(minutes=20)
+
+
+def offered(page: httpx.Response) -> dict[str, str]:
+    """What the form of "Check anyway" sends."""
+    found = re.search(r'(?s)action="[^"]*/check/anyway".*?</form>', page.text)
+    assert found is not None, "the page does not offer to check anyway"
+    fields = dict(re.findall(r'name="(\w+)" value="([^"]*)"', found[0]))
+    return fields
+
+
+def anyway(browser: Browser, account: str, form: dict[str, str]) -> httpx.Response:
+    return browser.post(f"/accounts/{account}/check/anyway", **form)
+
+
+@pytest.mark.parametrize("target", ["/", "/accounts"])
+def test_check_now_during_a_refusal_sends_nothing_and_offers_to_check_anyway(
+    site: Site, home: Home, browser: Browser, target: str
+) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    answer = submit(browser, target, f"/accounts/{account}/check", next=target)
+    assert "notice=check_held" in answer.headers["location"]
+    site.settle()
+    assert logins(site) == 0 and len(site.repo.list_runs(account, 10)) == 2
+    page = browser.follow(answer)
+    # Six hours after the refusal at 10:00 in Bucharest.
+    assert "refused" in part(page, "notice") and "23 Dec 2026, 16:00" in part(page, "notice")
+    done = anyway(browser, account, offered(page))
+    assert done.headers["location"] == f"{target}?notice=check_started"
+    site.settle()
+    assert logins(site) == 1 and len(site.repo.list_runs(account, 10)) == 3
+    # The cooldown holds for it as for any other check.
+    again = anyway(browser, account, offered(page))
+    assert again.headers["location"] == f"{target}?notice=check_too_soon"
+    site.settle()
+    assert len(site.repo.list_runs(account, 10)) == 3
+
+
+def test_an_old_page_does_not_check_during_a_later_refusal(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    old = offered(browser.follow(submit(browser, "/", f"/accounts/{account}/check")))
+    refused(site, home, account)
+    answer = anyway(browser, account, old)
+    assert "notice=check_held" in answer.headers["location"]
+    site.settle()
+    assert logins(site) == 0
+    # The page now shows the later one, and that can be confirmed.
+    anyway(browser, account, offered(browser.follow(answer)))
+    site.settle()
+    assert logins(site) == 1
+
+
+def test_the_offer_goes_with_the_refusal(site: Site, home: Home, browser: Browser) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    site.wait(hours=6)
+    browser.sign_in()
+    page = browser.follow(answer)
+    assert "/check/anyway" not in page.text and 'id="notice"' not in page.text
+    for path in ("/?notice=check_held", "/?notice=check_held&about=x"):
+        assert "/check/anyway" not in browser.get(path).text
+
+
+def test_checking_anyway_needs_the_token(site: Site, home: Home, browser: Browser) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    form = offered(browser.follow(submit(browser, "/", f"/accounts/{account}/check")))
+    del form["csrf_token"]
+    assert anyway(browser, account, form).status_code == 403
+    assert browser.get(f"/accounts/{account}/check/anyway").status_code == 405
+    assert logins(site) == 0
+
+
+@pytest.mark.parametrize(
+    ("language", "said", "why"),
+    [
+        ("en", "Digi was not checked.", "at most 3 times"),
+        ("ro", "Digi nu a fost verificat.", "cel mult 3 ori"),
+    ],
+)
+def test_a_check_stopped_by_the_login_limit_says_from_when(
+    site: Site, home: Home, browser: Browser, language: str, said: str, why: str
+) -> None:
+    account = signed_out(site, home)
+    # Past the cooldown of the check that made the account.
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.attempts.add(account)
+    submit(browser, "/", f"/accounts/{account}/check")
+    site.settle()
+    assert logins(site) == 0
+    for path, text in (
+        ("/", lambda page: part(page, "reasons")),
+        ("/bills", lambda page: part(page, "reasons")),
+        ("/accounts", words),
+        ("/health", words),
+    ):
+        found = text(browser.get(f"{path}?lang={language}"))
+        assert why in found and "10:31" in found, path
+    assert said in part(browser.get(f"/?lang={language}"), "reasons")
+
+
+def test_after_the_limit_a_stopped_check_still_counts_as_a_problem(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    run = home.repo.start_run(account, NOW)
+    home.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.LOGIN_LIMIT, 0, NOW)
+    assert "last check had problems: Digi" in part(browser.get("/"), "reasons")
+    assert "tried too often" in row(browser.get("/health"), "Problem")
+
+
+@pytest.mark.parametrize(
+    "state", [AccountState.FAILING, AccountState.ACTION_REQUIRED, AccountState.INVALID_CREDENTIALS]
+)
+def test_a_switched_off_account_that_failed_still_counts_as_a_problem(
+    home: Home, browser: Browser, state: AccountState
+) -> None:
+    home.account(home.household(), "Old", place("Main", OVERDUE), state=state, connector="gone")
+    found = part(browser.get("/"), "reasons")
+    assert "switched off" in found and "last check had problems: Old" in found

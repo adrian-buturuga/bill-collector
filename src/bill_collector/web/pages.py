@@ -12,11 +12,13 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from bill_collector.config import Settings
+from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import today_in_bucharest
 from bill_collector.overview import AccountView, Overview, build_overview, month_view
 from bill_collector.runner import PAUSED
 from bill_collector.scheduler import can_check_now
 from bill_collector.storage.repo import (
+    Account,
     AccountState,
     Bill,
     CheckRun,
@@ -37,7 +39,9 @@ from bill_collector.web.present import (
     due_text,
     find_account,
     groups,
+    hold_mark,
     is_busy,
+    limit_text,
     live_page,
     mismatches,
     nothing_text,
@@ -103,11 +107,20 @@ def _switched_off(request: Request) -> set[str]:
     return {account.id for account in accounts if not registry.offers(account.connector)}
 
 
+def _limited(request: Request, accounts: list[AccountView]) -> dict[str, str]:
+    """For each account whose last check the login limit stopped, why, while it still holds."""
+    t = renderer_of(request).translator(request)
+    attempts, off = request.app.state.services.attempts, _switched_off(request)
+    stopped = [a for a in accounts if a.last_error == ErrorCategory.LOGIN_LIMIT and a.id not in off]
+    limits = {account.id: attempts.limit(account.id) for account in stopped}
+    return {account_id: limit_text(t, limit) for account_id, limit in limits.items() if limit}
+
+
 def _reasons(request: Request, view: Overview) -> list[str]:
     t = renderer_of(request).translator(request)
     services = request.app.state.services
-    off = _switched_off(request)
-    return reasons(t, view, services.scheduler.next_check, services.clock, off)
+    off, limited = _switched_off(request), _limited(request, _once(view))
+    return reasons(t, view, services.scheduler.next_check, services.clock, off, limited)
 
 
 # What is shown
@@ -204,6 +217,7 @@ async def accounts_page(request: Request) -> Response:
         "accounts.html",
         bool(busy),
         accounts=_once(view),
+        limited=_limited(request, _once(view)),
         records={account.id: account for account in repo.list_accounts()},
         locations={a.id: repo.list_locations(a.id) for a in repo.list_accounts()},
         runs={a.id: _last_run(request, a.id) for a in repo.list_accounts()},
@@ -221,6 +235,8 @@ async def accounts_page(request: Request) -> Response:
 async def health_page(request: Request) -> Response:
     """How the checks went, without addresses or anything about bills."""
     accounts = _once(_overview(request, ""))
+    t = renderer_of(request).translator(request)
+    limited = _limited(request, accounts)
     return page(
         request,
         "health.html",
@@ -228,18 +244,19 @@ async def health_page(request: Request) -> Response:
         runs={account.id: _last_run(request, account.id) for account in accounts},
         providers=_provider_names(request),
         switched_off=_switched_off(request),
-        problems={account.id: problem_text(account) for account in accounts},
+        problems={a.id: limited.get(a.id) or t(problem_text(a)) for a in accounts},
     )
 
 
 # Changes
 
 
-def _back_to(target: str, notice: str) -> Response:
+def _back_to(target: str, notice: str, **about: str) -> Response:
     """To a page of this site, which then says what happened."""
     url = urlsplit(local_path(target))
     query = [(k, v) for k, v in parse_qsl(url.query) if k not in PASSING]
-    return RedirectResponse(f"{url.path}?{urlencode([*query, ('notice', notice)])}", 303)
+    query += [("notice", notice), *about.items()]
+    return RedirectResponse(f"{url.path}?{urlencode(query)}", 303)
 
 
 def _tidy(text: str) -> str:
@@ -354,27 +371,52 @@ async def assign_location(
     return _back_to("/accounts", "location_moved")
 
 
+def _start_check(request: Request, account: Account, *, anyway: bool) -> str:
+    """Start a check that goes on without this request, and say what came of it."""
+    services = request.app.state.services
+    if services.scheduler.check_now(account.id, anyway=anyway):
+        return "check_started"
+    if not services.registry.offers(account.connector):
+        return "check_off"
+    if account.state in PAUSED:
+        return "check_paused"
+    if is_busy(request, account.id):
+        return "account_busy"
+    if not anyway and services.scheduler.held_until(account.id):
+        return "check_held"
+    runs = services.repo.list_runs(account.id, _RUNS)
+    if not can_check_now(runs, services.clock(), account.last_sign_in_at):
+        return "check_too_soon"
+    return "check_not_now"
+
+
+def _checked(request: Request, account: Account, target: str, *, anyway: bool) -> Response:
+    notice = _start_check(request, account, anyway=anyway)
+    about = {"about": account.id} if notice == "check_held" else {}
+    return _back_to(target, notice, **about)
+
+
 @router.post("/accounts/{account_id}/check")
 async def check_now(
     request: Request, account_id: str, target: Annotated[str, Form(alias="next")] = "/"
 ) -> Response:
-    """Start a check that goes on without this request, or say why not."""
-    account, services = find_account(request, account_id), request.app.state.services
-    if services.scheduler.check_now(account.id):
-        notice = "check_started"
-    elif not services.registry.offers(account.connector):
-        notice = "check_off"
-    elif account.state in PAUSED:
-        notice = "check_paused"
-    elif is_busy(request, account.id):
-        notice = "account_busy"
-    elif not can_check_now(
-        services.repo.list_runs(account.id, _RUNS), services.clock(), account.last_sign_in_at
-    ):
-        notice = "check_too_soon"
-    else:
-        notice = "check_not_now"
-    return _back_to(target, notice)
+    """Start a check, or say why not."""
+    return _checked(request, find_account(request, account_id), target, anyway=False)
+
+
+@router.post("/accounts/{account_id}/check/anyway")
+async def check_anyway(
+    request: Request,
+    account_id: str,
+    hold: Annotated[str, Form()] = "",
+    target: Annotated[str, Form(alias="next")] = "/",
+) -> Response:
+    """Check although the provider refused us, if it is the refusal the page showed."""
+    account = find_account(request, account_id)
+    current = request.app.state.services.scheduler.held_until(account.id)
+    # A later one needs another look: without that it is an ordinary "Check now".
+    shown = current is not None and hold == hold_mark(current)
+    return _checked(request, account, target, anyway=shown)
 
 
 def _shown(bill: Bill) -> str:

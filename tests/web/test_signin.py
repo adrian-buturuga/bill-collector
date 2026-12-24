@@ -91,6 +91,7 @@ class Scripted:
         self.reached = asyncio.Event()
         self.fetched = 0
         self.refreshed = 0
+        self.expired = False
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
         self.logins.append(credentials)
@@ -104,10 +105,14 @@ class Scripted:
 
     async def refresh(self, ctx: Context, session: Session) -> Session:
         self.refreshed += 1
+        if self.expired:
+            raise SessionExpired
         return session
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
         self.fetched += 1
+        if self.expired:
+            raise SessionExpired
         home = LocationFacts("home", "Home", (), Money(0, "RON"))
         return Snapshot((home,), complete=True)
 
@@ -1599,3 +1604,27 @@ def test_every_text_a_connector_names_exists() -> None:
     assert {"rejected", "http_status", "network_error", "not_json"} <= details
     assert details <= signin.DETAILS.keys()
     assert set(ErrorCategory) == CATEGORIES.keys()
+
+
+def test_sign_ins_and_checks_share_one_limit(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    # One whose checks sign in by themselves.
+    provider.manifest = replace(provider.manifest, interactive_login=False)
+    account = add_account(site)
+    provider.on_login = result({"token": "new"})
+    for _ in range(2):
+        browser.follow(log_in(browser, account))
+        site.settle()
+    # The check that follows a sign-in uses its session and sends no password.
+    assert len(provider.logins) == 2
+    provider.on_login = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error"))
+    # From now on a check has to sign in by itself.
+    provider.expired = True
+    site.run(site.services.runner.check(account))
+    assert len(provider.logins) == 3
+    site.run(site.services.runner.check(account))
+    assert len(provider.logins) == 3
+    assert site.repo.list_runs(account, 1)[0].category == ErrorCategory.LOGIN_LIMIT
+    assert "3 times" in part(browser.get(path_of(account)), "signin")
+    assert "field_password" not in browser.get(path_of(account)).text
