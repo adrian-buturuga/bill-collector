@@ -5,6 +5,9 @@ THIRD_PARTY_NOTICES.md.
 """
 
 from typing import Any
+
+# Only the type is taken from the standard library; all parsing is done by defusedxml.
+# nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from xml.etree.ElementTree import Element  # noqa: S405  # nosec B405 - the type only
 
 import httpx
