@@ -59,8 +59,9 @@ twice as often, and its bills are counted twice.
   5 minutes, and then not until the next day.
 - **If the provider refuses requests,** it waits at least 6 hours.
 - On such a further try it sends the password again only if it has no sign-in that still works:
-  because signing in is what failed, or the sign-in ran out meanwhile. So while signing in at a
-  provider does not work, the password is sent four times that morning.
+  because signing in is what failed, or the sign-in ran out meanwhile. So while a provider's
+  sign-in is down, the password is sent four times that morning. A refused password is never sent
+  again by itself.
 - It never sends the password of an account more than 3 times in 15 minutes or 8 times in 24
   hours. It forgets this count when you restart it.
 
