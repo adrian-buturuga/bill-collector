@@ -213,6 +213,7 @@ dependencies = [
     { name = "alembic" },
     { name = "argon2-cffi" },
     { name = "cryptography" },
+    { name = "defusedxml" },
     { name = "fastapi" },
     { name = "filelock" },
     { name = "httpx" },
@@ -232,7 +233,6 @@ build = [
 ]
 dev = [
     { name = "bandit" },
-    { name = "defusedxml" },
     { name = "hypothesis" },
     { name = "mkdocs" },
     { name = "mypy" },
@@ -251,6 +251,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.14" },
     { name = "argon2-cffi", specifier = ">=23.1" },
     { name = "cryptography", specifier = ">=44" },
+    { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "fastapi", specifier = ">=0.165.2" },
     { name = "filelock", specifier = ">=3.30" },
     { name = "httpx", specifier = ">=0.28" },
@@ -268,7 +269,6 @@ requires-dist = [
 build = [{ name = "hatchling", specifier = ">=1.27" }]
 dev = [
     { name = "bandit", extras = ["toml"], specifier = ">=1.8" },
-    { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "hypothesis", specifier = ">=6" },
     { name = "mkdocs", specifier = ">=1.6,<2" },
     { name = "mypy", specifier = ">=1.14" },

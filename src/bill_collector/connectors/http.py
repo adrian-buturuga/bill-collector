@@ -1,6 +1,10 @@
 """The only way connectors reach the network, and the error mapping they share."""
 
+import json
+import re
 import zlib
+from collections.abc import Collection
+from decimal import Decimal
 from typing import Any, Protocol, cast, runtime_checkable
 
 import httpx
@@ -11,6 +15,13 @@ BODY_LIMIT = 5 * 1024 * 1024
 _TIMEOUT_SECONDS = 30.0
 _MAX_REDIRECTS = 5
 _COMPRESSED = frozenset({"gzip", "x-gzip", "deflate"})
+
+# What may stand before the first element. A comment ends at its first "-->" and nothing is
+# tried twice, so a hostile page costs no time.
+_PROLOG = r"(?:\s|<\?xml[^>]*>|<!--(?:(?!-->).)*-->)*+"
+_HTML = re.compile(_PROLOG + r"<(?:!doctype\s+html|html)\b", re.DOTALL)
+_SOAP = re.compile(_PROLOG + r"<(?:[\w.-]+:)?envelope\b", re.DOTALL)
+_BOT_MARKS = ("incapsula", "imperva", "captcha", "cf-chl")
 
 
 def _normalise(host: str) -> str:
@@ -138,6 +149,23 @@ def _status_category(status: int) -> ErrorCategory | None:
     return ErrorCategory.FORMAT_CHANGED
 
 
+def _is_bot_page(response: httpx.Response) -> bool:
+    """Whether bot protection answered instead of the provider.
+
+    Judged by the content, because some services label their data as a web page. Data may
+    well mention a captcha, so JSON counts only as Imperva's own refusal and a SOAP envelope
+    not at all.
+    """
+    body = response.content.decode("utf-8", errors="replace").removeprefix("\ufeff").casefold()
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        labelled = "text/html" in response.headers.get("content-type", "").lower()
+        is_page = _HTML.match(body) or (labelled and not _SOAP.match(body))
+        return bool(is_page) and any(mark in body for mark in _BOT_MARKS)
+    return isinstance(data, dict) and "incidentid" in data
+
+
 async def send(
     client: httpx.AsyncClient,
     method: str,
@@ -147,11 +175,14 @@ async def send(
     headers: dict[str, str] | None = None,
     data: dict[str, str] | None = None,
     json: Any = None,
+    content: bytes | None = None,
+    accept_status: Collection[int] = (),
     follow_redirects: bool = True,
 ) -> httpx.Response:
     """Make a request, turning failures into :class:`ConnectorError`.
 
-    The response is a success, a 401 or a 403; the connector decides what the last two mean.
+    The response is a success, a 401, a 403 or a status in ``accept_status``; the connector
+    decides what those mean. A page of bot protection is always ``BLOCKED``.
     With ``follow_redirects=False`` it may also be a redirect, for reading ``Location``.
 
     Every host in a manifest must be trusted with the credentials. A redirect from one to
@@ -166,6 +197,7 @@ async def send(
             headers=headers,
             data=data,
             json=json,
+            content=content,
             follow_redirects=follow_redirects,
         )
     except UnicodeError:
@@ -175,17 +207,26 @@ async def send(
         raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error") from None
     except (httpx.HTTPError, httpx.InvalidURL):
         raise _unreadable("bad_response") from None
+    if _is_bot_page(response):
+        raise ConnectorError(ErrorCategory.BLOCKED, "bot_page")
     if not follow_redirects and response.has_redirect_location:
         return response
     category = _status_category(response.status_code)
-    if category is not None:
+    if category is not None and response.status_code not in accept_status:
         raise ConnectorError(category, "http_status")
     return response
 
 
+def _not_a_number(name: str) -> None:
+    raise ValueError("NaN and infinity are not JSON")
+
+
 def parse_json(response: httpx.Response) -> Any:
-    """The body as JSON; anything else means the provider's format changed."""
+    """The body as JSON; anything else means the provider's format changed.
+
+    Fractions are read as :class:`~decimal.Decimal`, so that no amount becomes a float.
+    """
     try:
-        return response.json()
-    except (ValueError, RecursionError):
+        return response.json(parse_float=Decimal, parse_constant=_not_a_number)
+    except (ValueError, ArithmeticError, RecursionError):
         raise _unreadable("not_json") from None

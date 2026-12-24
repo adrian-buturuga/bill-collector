@@ -114,6 +114,7 @@
   "delete.title": "Delete account",
   "delete.type_label": "Type {label} to confirm",
   "delete.wrong_label": "This is not the label of the account, so nothing was deleted.",
+  "detail.bot_page": "It showed a page that checks for robots.",
   "detail.host_not_allowed": "It wanted to lead to another site.",
   "detail.http_status": "It answered with an error.",
   "detail.missing_fields": "Something was missing from its answer.",

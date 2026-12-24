@@ -114,6 +114,7 @@
   "delete.title": "Ștergerea contului",
   "delete.type_label": "Scrieți {label} pentru confirmare",
   "delete.wrong_label": "Acesta nu este numele contului, așa că nu s-a șters nimic.",
+  "detail.bot_page": "A afișat o pagină care verifică dacă sunteți robot.",
   "detail.host_not_allowed": "A încercat să trimită către alt site.",
   "detail.http_status": "A răspuns cu o eroare.",
   "detail.missing_fields": "Din răspuns lipsea ceva.",

@@ -154,3 +154,8 @@ def test_a_location_read_in_part_fails_even_if_admitted(
 def test_swallowed_expiry_fails() -> None:
     with pytest.raises(FAILED):
         suite(SwallowsBills).test_expiry_at_any_fetch_request()
+
+
+def test_a_swallowed_bot_page_fails() -> None:
+    with pytest.raises(FAILED):
+        suite(SwallowsBills).test_bot_page_while_fetching()

@@ -2,7 +2,7 @@
 
 A test class for a connector subclasses :class:`ConnectorContract` and supplies the
 connector, its credentials and the provider's responses. The suite supplies the failures
-that look the same everywhere: 429, 5xx and an unexpected page.
+that look the same everywhere: 429, 5xx, an unexpected page and a bot page.
 """
 
 import asyncio
@@ -89,6 +89,10 @@ def unexpected_page(request: httpx.Request) -> httpx.Response:
 
 def empty_object(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={})
+
+
+def blocked_page(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, html="<html><body>Incapsula incident</body></html>")
 
 
 FAILURES = [
@@ -252,6 +256,47 @@ class ConnectorContract:
         self._break_each_fetch_request(
             self.respond_expired, lambda error: isinstance(error, SessionExpired)
         )
+
+    def _assert_blocked_at_every_request(
+        self, start: Callable[[], tuple[Harness, Callable[[], object]]]
+    ) -> None:
+        """Answer one request of an operation at a time with a bot page."""
+        harness, action = start()
+        before = len(harness.requests)
+        action()
+        count = len(harness.requests) - before
+        assert count
+        for position in range(1, count + 1):
+            harness, action = start()
+            number = len(harness.requests) + position
+            harness.handler = _broken_request(harness, number, blocked_page)
+            with pytest.raises(ConnectorError) as caught:
+                action()
+            assert caught.value.category is ErrorCategory.BLOCKED, f"request {position}"
+
+    def test_bot_page_while_signing_in(self) -> None:
+        def start() -> tuple[Harness, Callable[[], object]]:
+            harness = self._harness()
+            sign_in = partial(self.sign_in, harness.connector, credentials=self.credentials())
+            return harness, lambda: harness.run(lambda ctx: sign_in(ctx=ctx))
+
+        self._assert_blocked_at_every_request(start)
+
+    def test_bot_page_while_refreshing(self) -> None:
+        self._require_refresh()
+
+        def start() -> tuple[Harness, Callable[[], object]]:
+            harness, session = self._signed_in()
+            return harness, partial(self._refresh, harness, session)
+
+        self._assert_blocked_at_every_request(start)
+
+    def test_bot_page_while_fetching(self) -> None:
+        def start() -> tuple[Harness, Callable[[], object]]:
+            harness, session = self._signed_in()
+            return harness, partial(self._fetch, harness, session)
+
+        self._assert_blocked_at_every_request(start)
 
     def _assert_saved_in_time(self, harness: Harness, first: int, rotates: bool) -> list[str]:
         """Every token handed out from request ``first`` on was saved before the next one."""
