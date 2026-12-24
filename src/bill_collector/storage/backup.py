@@ -210,9 +210,18 @@ def _remove_leftovers(database: Path, source: Path) -> None:
                 path.unlink()
 
 
-def _require_a_source(source: Path, database: Path) -> None:
+def _require_a_source(given: Path, source: Path, database: Path) -> None:
+    """``source`` is where ``given`` leads."""
     if not source.is_file():
         raise RefusedError("there is no such file")
+    # On Windows what was written through a link is logged beside the link.
+    log = _beside(given, "-wal")
+    if given.is_symlink() and log.is_file() and log.stat().st_size:
+        raise RefusedError(
+            "it is a link, and there is a log beside the link, not only beside the file it leads "
+            "to, so the newest changes could be left out; put a copy of the file and of that log "
+            "into one folder, named X and X-wal, and restore X"
+        )
     if database.exists() and source.samefile(database):
         raise RefusedError("that is the database that is in use")
 
@@ -272,12 +281,14 @@ def _present(database: Path) -> list[Path]:
 
 
 @contextmanager
-def _staged(source: Path, database: Path) -> Iterator[Path]:
+def _staged(given: Path, database: Path) -> Iterator[Path]:
     """The copy that will be put in place, gone again if it was not. This one gets checked."""
     staged = None
     try:
         try:
-            _require_a_source(source, database)
+            # Once, and for all uses: a link leads to the file that has the log beside it.
+            source = given.resolve()
+            _require_a_source(given, source, database)
             _remove_leftovers(database, source)
             _require_unused(_present(database))
             _require_space(source, database)
@@ -293,20 +304,6 @@ def _staged(source: Path, database: Path) -> Iterator[Path]:
     finally:
         if staged is not None:
             _remove_with_sidecars(staged)
-
-
-@contextmanager
-def copy_to_read(database: Path) -> Iterator[Path]:
-    """A copy of a database and its log, to look at without touching them; removed again."""
-    temporary = _temporary(database)
-    try:
-        shutil.copyfile(database, temporary)
-        for suffix in ("-wal", "-journal"):
-            if _beside(database, suffix).is_file():
-                shutil.copyfile(_beside(database, suffix), _beside(temporary, suffix))
-        yield temporary
-    finally:
-        _remove_with_sidecars(temporary)
 
 
 def _finish(copy: Path) -> None:
@@ -487,8 +484,7 @@ def restore(
     Raises :class:`RefusedError` with the data as it was, and :class:`UnfinishedError` if it
     failed later.
     """
-    # Once, and for all uses: a link leads to the file that has the log beside it.
-    with _staged(source.resolve(), database) as staged:
+    with _staged(source, database) as staged:
         if judge is not None:
             judge(staged)
         _finish(staged)

@@ -47,13 +47,11 @@ from bill_collector.storage.backup import (
     RefusedError,
     UnfinishedError,
     back_up,
-    copy_to_read,
     partial_files,
     restore,
 )
 from bill_collector.storage.engine import sqlite_engine
 from bill_collector.storage.repo import (
-    DATABASE_ID,
     VAULT_MARKER,
     NewerDatabaseError,
     Repo,
@@ -482,7 +480,7 @@ def _rotate_in_keychain(args: argparse.Namespace, settings: Settings, repo: Repo
         "replaces the old one.\n"
         "- If you copied the data folder and use the copy with this keychain too, the copy will "
         "be locked out: both use the same keychain entry. This is also true for a database that "
-        "you moved aside to restore a backup.\n"
+        "a restore kept or that you moved aside, unless you restored with --without-passwords.\n"
         "- Older backups need the old key, which will be deleted. Their bills stay readable, "
         "but their saved passwords do not.",
     )
@@ -679,8 +677,10 @@ def _other_key(settings: Settings) -> str:
         )
     else:
         way = (
-            "Use the key that was in use when that file was made: set BILL_COLLECTOR_KEY_FILE "
-            "to it (with Docker, name it at the end of compose.yaml) and try again."
+            "Use the key that this data used: for a backup, the one in use when it was made; "
+            "for a database that a restore kept, the one it used before that restore. Set "
+            "BILL_COLLECTOR_KEY_FILE to it (with Docker, name it at the end of compose.yaml) "
+            "and try again."
         )
     return (
         f"{way} If that key is gone for good, add --without-passwords: the bills come back, and "
@@ -714,32 +714,6 @@ def _key_problem(settings: Settings, source: Path, copy: Path) -> VaultError | N
     return None
 
 
-def _id_in_use(database: Path) -> bytes | None:
-    """Under which name the keychain has the key of the database that is replaced."""
-    if not database.is_file():
-        return None
-    with copy_to_read(database) as copy, _repo_of(copy) as repo:
-        try:
-            return repo.get_meta(DATABASE_ID)
-        except DatabaseError:
-            # Damaged, so the restored one gets a name of its own.
-            return None
-
-
-def _give_up_passwords(settings: Settings, copy: Path) -> None:
-    """Delete the saved passwords of the copy, so that any key will do for it.
-
-    The key itself is left alone. In the keychain it is found under the name of the database
-    that is replaced, so the copy takes that name over, and the start uses the same key.
-    """
-    database = database_path(settings.data_dir)
-    in_use = _id_in_use(database) if settings.key_file is None else None
-    with _repo_of(copy) as repo:
-        repo.reset_secrets()
-        if in_use is not None:
-            repo.set_meta(DATABASE_ID, in_use)
-
-
 def _require_known(source: Path, copy: Path) -> None:
     try:
         require_known_revision(copy)
@@ -767,7 +741,10 @@ def _judge_restore(args: argparse.Namespace, settings: Settings, copy: Path) -> 
             )
         _confirm(args, _what_is_replaced(settings, args.file, lost))
         if lost is not None:
-            _give_up_passwords(settings, copy)
+            # As reset-credentials does. The new name of the copy makes the start give it a
+            # keychain entry of its own; the key of the replaced database stays where it is.
+            with _repo_of(copy) as repo:
+                repo.reset_secrets()
     except (OSError, sqlite3.Error, DatabaseError) as error:
         raise Problem(
             f"{args.file} could not be checked ({type(error).__name__}), so it was not "
@@ -783,8 +760,9 @@ def _say_restored(kept: Path | None, *, without_passwords: bool) -> None:
     elif kept is not None:
         _say(
             f"The database from before is in {kept}\n"
-            "It holds bill data. To go back to it, restore that file, with the key that is in "
-            "use now; delete it when you no longer need it."
+            "It holds bill data. To go back to it, restore that file; its saved passwords need "
+            "the key that it used while it was the database here, which need not be the one "
+            "that is set now. Keep that key. Delete the file when you no longer need it."
         )
     _say(
         "Now start the application. Every browser has to sign in again, with the password from "

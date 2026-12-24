@@ -114,9 +114,9 @@ restored one are lost. The same happens if a rotation was cut short: the next st
 database finishes it and deletes the old key. To keep them, first run
 `rotate-key --new-key-file` while the restored database is in place.
 
-**Key file:** going back needs the key that was in use when that copy was made. If you set
-`BILL_COLLECTOR_KEY_FILE` to another file for the restore, set it back first (with Docker, name
-that file at the end of `compose.yaml`).
+**Keep the key of the kept database.** Its saved passwords need the key that it used while it
+was the current database. With a key file: if you set `BILL_COLLECTOR_KEY_FILE` to another file
+for the restore, set it back first (with Docker, name that file at the end of `compose.yaml`).
 
 It is a restore like any other, of the file that the command named. Without Docker, with the
 program stopped:
@@ -142,11 +142,11 @@ After `Restored.`, run `docker compose up -d`.
 
 ### The key of a restored database
 
-The restored database needs the key that was in use when that file was made, whether it is a
-backup or the database kept by an earlier restore. If you replaced the key since then, the
-restore refuses:
+The restored database needs the key that its data used: for a backup, the one in use when it was
+made; for a database kept by a restore, the one it used before that restore. If another key is
+set now, the restore refuses:
 
-- Key file: set `BILL_COLLECTOR_KEY_FILE` to the key file of that time (with Docker, name it at
+- Key file: set `BILL_COLLECTOR_KEY_FILE` to that key file (with Docker, name it at
   the end of `compose.yaml`) and run the restore again.
 - System keychain: the old key was deleted. Look for a newer backup, or see
   [A backup whose key is gone](#a-backup-whose-key-is-gone). If Windows still had a copy of the
@@ -159,7 +159,8 @@ restore refuses:
 **First look for the right key.** With it, nothing is lost. If it is gone for good, add
 `--without-passwords`: your bills come back, and you enter the passwords of the providers again.
 The saved passwords and sessions of the providers are left out of the restored database. No key
-is changed, and your backup and the database that is replaced keep theirs. The command refuses
+is changed, and your backup and the database that is replaced keep theirs. With the system
+keychain, the restored database gets an entry of its own at its first start. The command refuses
 this option if the key in use opens the backup.
 
 Without Docker, on Windows and Linux, with the program stopped. Type `yes` when asked:
@@ -237,8 +238,9 @@ Docker:
     docker run --rm --user 0 -v "$PWD/secrets:/keys" --entrypoint chown bill-collector:local 10001 /keys/bill_collector.key
     ```
 
-2. Restore as above. Without a copy of the key, make a new one as in
-   [step 2 of Docker](docker.md#2-create-the-encryption-key) instead of step 1, and follow
+2. Restore as above. Without a copy of the key: build the image as in step 1, but instead of
+   putting a copy in place, make a new key as in
+   [step 2 of Docker](docker.md#2-create-the-encryption-key). Then follow
    [A backup whose key is gone](#a-backup-whose-key-is-gone).
 
 ## Upgrading
@@ -359,8 +361,9 @@ the new name. Then `docker compose up -d`.
 **A rotation in the system keychain that was cut short** (power cut, closed window) is finished
 by the next start, which also deletes the old key.
 
-**Copied databases share one identity.** If you copied the data folder, or moved a database aside
-to restore a backup, and both use the same system keychain, rotating one locks out the other.
+**Copied databases share one identity.** If you copied the data folder, or restored a backup (the
+replaced database is kept), and both use the same system keychain, rotating one locks out the
+other. A restore with `--without-passwords` is different: it gets an identity of its own.
 
 ## Lost key
 

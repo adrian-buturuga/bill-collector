@@ -1070,11 +1070,20 @@ def test_restore_refuses_a_backup_from_before_a_new_key_file(
 
     assert "does not match" in text and "docs/backup.md" in text
     # Also true for a database that was kept by an earlier restore.
-    assert "in use when that file was made" in text
-    assert text.index("in use when") < text.index("--without-passwords")
+    assert "for a database that a restore kept, the one it used before that restore" in text
+    assert text.index("Use the key") < text.index("--without-passwords")
     assert (with_file.key.read_bytes(), with_file.new.read_bytes()) == keys
     monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.key))
-    restored_from(with_file, out)
+    text = restored_from(with_file, out)
+
+    # The key set now is not the one that the kept database needs.
+    assert "the key that it used while it was the database here" in text
+    assert "Keep that key" in text and "in use now" not in text
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    assert_refused(with_file, kept)
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.new))
+    restored_from(with_file, kept)
+    assert with_file.opens_with(read_key_file(with_file.new))
 
 
 def test_restore_without_the_key_file_creates_none(with_file: Home) -> None:
@@ -1180,7 +1189,24 @@ def test_without_passwords_with_a_new_key_file(
     assert with_file.opens_with(read_key_file(with_file.new))
 
 
-def test_without_passwords_in_the_keychain_keeps_the_key_in_use(
+def start(home: Home, password: str | None = None) -> dict[str, str] | None:
+    """What a start does with the keychain; then the saved password, after storing one."""
+
+    def open_and_read(repo: Repo) -> dict[str, str] | None:
+        vault = Vault(repo, load_or_create_key(home.settings(), repo), clock)
+        account = repo.list_accounts()[0].id
+        if password is not None:
+            vault.store(account, "credentials", {"password": password})
+        return vault.load(account, "credentials")
+
+    return home.use(open_and_read)
+
+
+def kept_databases(home: Home) -> set[Path]:
+    return set(home.data.glob("bill-collector.before-restore-*.db"))
+
+
+def test_without_passwords_in_the_keychain_gives_the_copy_a_key_of_its_own(
     with_keychain: Home, keychain: Keychain
 ) -> None:
     out = backed_up(with_keychain)
@@ -1192,14 +1218,23 @@ def test_without_passwords_in_the_keychain_keeps_the_key_in_use(
     assert code == 0, text
     assert keychain == before
     assert_passwords_are_gone(with_keychain)
-    settings = with_keychain.settings()
-    with_keychain.use(lambda repo: Vault(repo, load_or_create_key(settings, repo), clock))
-    assert keychain == before
-    [kept] = with_keychain.data.glob("bill-collector.before-restore-*.db")
-    restored_from(with_keychain, kept)
-    assert with_keychain.opens_with(
-        with_keychain.use(lambda repo: load_or_create_key(settings, repo))
-    )
+    assert start(with_keychain, "entered-again") == {"password": "entered-again"}
+    assert len(keychain) == 2 and before.items() <= keychain.items()
+
+    # A new key for the restored one does not lock out the kept one, or the other way round.
+    assert with_keychain.run("rotate-key", "--yes")[0] == 0
+    [old] = kept_databases(with_keychain)
+    restored_from(with_keychain, old)
+    assert start(with_keychain) == {"password": HIDDEN}
+    [new] = kept_databases(with_keychain) - {old}
+    restored_from(with_keychain, new)
+    assert start(with_keychain) == {"password": "entered-again"}
+
+
+def test_rotation_says_which_databases_share_the_entry(with_keychain: Home) -> None:
+    code, text = with_keychain.run("rotate-key", "--yes")
+    assert code == 0
+    assert "a restore kept" in text and "unless you restored with --without-passwords" in text
 
 
 def test_without_passwords_on_a_new_computer(with_keychain: Home, keychain: Keychain) -> None:

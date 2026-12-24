@@ -683,6 +683,23 @@ def symlink(link: Path, target: Path) -> None:
         pytest.skip("this user may not create symbolic links")
 
 
+def test_a_link_with_a_log_of_its_own_is_refused(
+    source: Path, backup_file: Path, tmp_path: Path
+) -> None:
+    """A log beside the link belongs to what was written through the link."""
+    link = tmp_path / "link.db"
+    symlink(link, backup_file)
+    link.with_name("link.db-wal").write_bytes(b"newest changes")
+    before = data_files(source.parent)
+    with pytest.raises(RefusedError, match="beside the link"):
+        restore(link, source)
+    assert data_files(source.parent) == before
+    # An empty one holds nothing.
+    link.with_name("link.db-wal").write_bytes(b"")
+    restore(link, source)
+    assert names(source) == ["restored"]
+
+
 def test_a_link_to_a_source_is_followed_to_its_log(source: Path, tmp_path: Path) -> None:
     left_with_a_log(source, "logged")
     symlink(tmp_path / "link.db", source)
