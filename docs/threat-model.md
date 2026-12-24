@@ -1,7 +1,7 @@
 # Threat model
 
 What an attacker could want from Bill Collector, from where, and what stands in the way. It is
-updated at every milestone. This version is for milestone M1, which knows only invented providers.
+updated as the program grows. It covers the connections to PPC Energie and Engie Romania.
 
 ## What is worth protecting
 
@@ -113,6 +113,43 @@ updated at every milestone. This version is for milestone M1, which knows only i
   reviewer sees; a comment in the code cannot switch the secret scan off.
 - **What remains:** the review is done by people and can miss something. A dependency can turn bad
   before anybody has reported it.
+
+## What the connections to real providers add
+
+### Credentials leave the computer
+
+The email address and password of a provider account are sent to that provider, and a token it
+gives comes back.
+
+- Only over HTTPS with the certificate checked, and only to the one host of that connector.
+  Proxy settings of the environment are ignored.
+- A redirect of a request is not followed, so it cannot send the password a second time or
+  elsewhere.
+- The token is stored encrypted, like the password. Neither is logged.
+- **What remains:** the provider, and whoever controls its server, receives the password. So would
+  somebody who can issue a certificate that this computer trusts.
+
+### Replies that are hostile, or have changed
+
+- A reply is limited to 5 MB, a silent connection to 30 seconds, and a whole check to 5 minutes. XML with entity
+  tricks is refused. A reply that is not understood, or that holds an error beside empty data, is
+  an error: the last good data stays.
+- **What remains:** the connections are unofficial and the providers can change them. A changed
+  reply that still looks valid could show wrong amounts, or a bill as paid. At PPC in particular,
+  "paid" means "no longer on the list of unpaid documents".
+
+### The account gets locked or blocked
+
+Repeated wrong passwords or too many requests could lock the owner out at the provider.
+
+- One check a day, with a few retries after an outage. A refused or unclear sign-in pauses the
+  account until the owner acts.
+- The password of an account is sent at most 3 times in 15 minutes and 8 times in 24 hours, and
+  "Check now" works at most once in 15 minutes. After a provider refuses requests, nothing is
+  sent to it automatically for at least 6 hours.
+- **What remains:** the limits of the providers are not known. The count of sign-ins is forgotten
+  at a restart, and the same login added as two accounts, or used in another program, is counted
+  apart. A provider may block the account for automated access at all.
 
 ## Not defended against
 

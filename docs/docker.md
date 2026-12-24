@@ -45,9 +45,10 @@ apart from your backups.
 After the last line you cannot read the key in `secrets` any more. That is correct: it now
 belongs to the application.
 
-## 3. Try it with the invented provider
+## 3. Try it with the invented provider, if you want
 
-Real providers are not ready. Open `compose.yaml` and remove the `#` in front of this line:
+PPC and Engie are offered without any change. To try the program without a real account, open
+`compose.yaml` and remove the `#` in front of this line:
 
 ```yaml
       BILL_COLLECTOR_ENABLE_SIMULATED: "true"
@@ -55,8 +56,14 @@ Real providers are not ready. Open `compose.yaml` and remove the `#` in front of
 
 Keep the spaces in front of it.
 
-To choose which real providers are offered, add `BILL_COLLECTOR_PROVIDERS` in the same place; a
-commented line is there. [Settings](install.md#settings) says what to write.
+To choose which real providers are offered, add `BILL_COLLECTOR_PROVIDERS` in the same place,
+with the same spaces in front, for example:
+
+```yaml
+      BILL_COLLECTOR_PROVIDERS: "ppc,engie"
+```
+
+[Settings](install.md#settings) says what to write.
 
 ## 4. Start it
 
@@ -68,7 +75,8 @@ docker compose logs
 The log shows `Open http://localhost:8080/setup and enter this setup token:` and the token. If
 the log is still empty, wait a few seconds and run the second command again.
 
-Then follow [step 6 of Install](install.md#6-set-it-up-in-the-browser).
+Then follow [step 6 of Install](install.md#6-set-it-up-in-the-browser). The computer needs
+internet access for the checks.
 
 ## Everyday commands
 

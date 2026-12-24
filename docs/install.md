@@ -71,9 +71,10 @@ Without the key, the saved passwords cannot be read.
 **Linux with a desktop:** you may use the key file as above, or skip it. Then the key goes into
 the desktop's keyring. If there is none, the program says so and you use the key file.
 
-## 4. Turn on the invented provider
+## 4. Turn on the invented provider, if you want to try first
 
-Real providers are not ready. To try the program, turn on the invented one.
+PPC and Engie are offered without any setting. To try the program without a real account, also
+turn on the invented provider. Otherwise go on with step 5.
 
 Windows:
 
@@ -115,12 +116,15 @@ Leave this window open. The program runs only while it is open.
 3. Choose **Create administrator**. You see the sign-in page.
 4. Type your new password and choose **Sign in**. You see the overview.
 5. Choose **Add a household**. Type a name, for example `Home`, and choose **Add a household**.
-6. Under **Add an account**, choose **Simulated provider**, your household and a name. Choose
-   **Add and sign in**.
-7. Type any user name and password. Leave **Scenario** empty. Choose **Sign in**.
+6. Under **Add an account**, choose **PPC Energie** or **Engie Romania**, your household and a
+   name. Choose **Add and sign in**.
+7. Type the email address and password of your account at that provider. Choose **Sign in**.
+   First read [Connect PPC or Engie](connectors.md#connect-ppc-or-engie).
 
-You see that the sign-in worked and a check was started. The **Overview** then shows invented
-bills.
+You see that the sign-in worked and a check was started. The **Overview** then shows your bills.
+
+To try the invented provider instead, choose **Simulated provider**, type any user name and
+password, and leave **Scenario** empty. Never type a real password there.
 
 ## 7. Stop it
 
@@ -153,11 +157,23 @@ Set these as environment variables before you start the program.
 | `BILL_COLLECTOR_KEY_FILE` | Path of the key file | none: system keychain |
 | `BILL_COLLECTOR_WINDOW_START`, `_END` | Time of the daily check | `06:00`, `09:00` |
 | `BILL_COLLECTOR_ENABLE_SIMULATED` | Offer the invented providers | `false` |
-| `BILL_COLLECTOR_PROVIDERS` | Real providers to offer | all of them |
+| `BILL_COLLECTOR_PROVIDERS` | Real providers to offer: `ppc`, `engie` | all of them |
 
-`BILL_COLLECTOR_PROVIDERS` takes names with commas between them. Left unset, it means all real
-providers. The word `none` means none. No real provider is available yet, so `none` is the only
-value accepted for now.
+`BILL_COLLECTOR_PROVIDERS` takes names with commas between them, such as `ppc,engie`. Left
+unset, it means all real providers. The word `none` means none. A name that is not known stops
+the program from starting, with a message.
+
+Windows:
+
+```powershell
+$env:BILL_COLLECTOR_PROVIDERS = "ppc"
+```
+
+Linux:
+
+```sh
+export BILL_COLLECTOR_PROVIDERS=ppc
+```
 
 An account of a provider that is not offered keeps its data and saved sign-in details. It is not
 checked, the pages say that the provider is switched off, and its data becomes old after 48 hours.

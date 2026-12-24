@@ -3,14 +3,16 @@
 Bill Collector is a program you run yourself. It collects your household bills from Romanian
 providers and shows what has to be paid. It only reads from providers. It never pays anything.
 
-!!! warning "Early development: no real provider yet"
-    This version (milestone M1) knows **only invented providers**. You can try it out, but it
-    cannot read your real bills yet. PPC and Engie come next.
+!!! warning "Early development"
+    It can connect to **PPC Energie** and **Engie Romania** only. These connections are
+    [not yet confirmed](connectors.md#what-is-not-yet-confirmed) with the real services, so
+    check what you see against your provider.
 
 ## Unofficial project
 
-Bill Collector is not made, checked or supported by any provider. The terms of a provider may
-restrict automated access to your account. Read them. Connect only accounts you may use.
+Bill Collector is not made, checked or supported by any provider. It asks a provider the way the
+provider's own app does; a provider may change or block that at any time. The terms of a provider
+may restrict automated access to your account. Read them. Connect only accounts you may use.
 
 ## Where to start
 
@@ -20,7 +22,7 @@ restrict automated access to your account. Read them. Connect only accounts you 
 | Run it in Docker | [Docker](docker.md) |
 | Keep your data and your key safe | [Backup and keys](backup.md) |
 | Know what it protects, and what it does not | [Security](security.md) |
-| Know which providers work | [Providers](connectors.md) |
+| Connect PPC or Engie, and understand the warnings | [Providers](connectors.md) |
 
-Home Assistant: Bill Collector does not talk to Home Assistant yet. That comes in a later
-milestone. Today you can run it on any computer beside your Home Assistant.
+Home Assistant: Bill Collector does not talk to Home Assistant yet. Today you can run it on any
+computer beside your Home Assistant.
