@@ -15,6 +15,7 @@ nav:
       - Review of M1: security/2026-m1-review.md
   - Provider discovery:
       - Overview: discovery/README.md
+      - First check with real accounts: discovery/first-check.md
       - PPC: discovery/ppc.md
       - Engie: discovery/engie.md
 markdown_extensions:
