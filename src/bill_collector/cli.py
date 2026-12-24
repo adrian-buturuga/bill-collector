@@ -45,6 +45,7 @@ from bill_collector.storage.repo import (
     UpgradeBackupError,
     database_path,
     open_database,
+    partial_upgrade_copies,
     private_folder,
 )
 from bill_collector.vault import (
@@ -189,10 +190,20 @@ def _unusable_folder(settings: Settings, error: Exception) -> Problem:
     )
 
 
+def _say_where_the_copy_is(copy: Path) -> None:
+    _say(f"The database is being updated. A copy of it as it was is in {copy}")
+
+
 @contextmanager
 def _engine(settings: Settings) -> Iterator[Repo]:
+    # The lock is held, so no start is writing one of these now.
+    for path in partial_upgrade_copies(settings.data_dir):
+        _say(
+            f"Note: {path} was left by an interrupted start and holds bill data and saved "
+            "passwords (encrypted). Please delete it."
+        )
     try:
-        engine = open_database(settings.data_dir)
+        engine = open_database(settings.data_dir, on_copy=_say_where_the_copy_is)
     except CommandError as error:
         raise Problem(
             "The database was made by a newer version of bill-collector. "

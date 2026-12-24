@@ -1,9 +1,10 @@
+import errno
 import os
 import sqlite3
 import stat
 import sys
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -125,3 +126,91 @@ def test_file_system_without_links(
     back_up(source, tmp_path / "copy.db")
     assert names(tmp_path / "copy.db") == ["Home"]
     assert_nothing_left(source, "copy.db")
+
+
+@pytest.mark.parametrize(
+    ("path", "uri"),
+    [
+        (
+            PureWindowsPath(r"\\server\share\a b#%ă\x.db"),
+            "file:////server/share/a%20b%23%25%C4%83/x.db",
+        ),
+        (PureWindowsPath(r"\\127.0.0.1\C$\x?.db"), "file:////127.0.0.1/C%24/x%3F.db"),
+        (PureWindowsPath(r"C:\a b#%ă\x.db"), "file:///C:/a%20b%23%25%C4%83/x.db"),
+        (PurePosixPath("/a b#?%ă/x.db"), "file:///a%20b%23%3F%25%C4%83/x.db"),
+    ],
+)
+def test_the_address_of_the_source_names_no_server(path: PurePath, uri: str) -> None:
+    assert backup._read_only_uri(path) == f"{uri}?mode=ro"
+
+
+# Windows allows no question mark in a name.
+ODD = "a b # % ă" if sys.platform == "win32" else "a b # ? % ă"
+
+
+def test_a_path_with_characters_that_mean_something_in_an_address(tmp_path: Path) -> None:
+    folder = tmp_path / ODD
+    engine = open_database(folder)
+    Repo(engine).add_household("Home")
+    engine.dispose()
+
+    back_up(database_path(folder), folder / "copy.db")
+
+    assert names(folder / "copy.db") == ["Home"]
+
+
+def _fsynced_folders(monkeypatch: pytest.MonkeyPatch, target: Path) -> list[bool]:
+    """For every sync of a folder, whether the file had its name by then."""
+    seen: list[bool] = []
+    real = os.fsync
+
+    def fsync(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            seen.append(target.exists())
+        real(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    return seen
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot sync a folder")
+def test_the_folder_is_synced_once_the_copy_has_its_name(
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _fsynced_folders(monkeypatch, tmp_path / "copy.db")
+    back_up(source, tmp_path / "copy.db")
+    assert seen == [True]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot sync a folder")
+@pytest.mark.parametrize(("code", "accepted"), [(errno.EINVAL, True), (errno.EIO, False)])
+def test_a_folder_that_cannot_be_synced(
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, accepted: bool
+) -> None:
+    real = os.fsync
+
+    def fsync(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError(code, "no")
+        real(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    if accepted:
+        back_up(source, tmp_path / "copy.db")
+    else:
+        with pytest.raises(OSError, match="no"):
+            back_up(source, tmp_path / "copy.db")
+
+
+def test_no_second_copy_of_the_same_state(source: Path, tmp_path: Path) -> None:
+    first = back_up(source, tmp_path / "first.db")
+
+    again = back_up(source, tmp_path / "second.db", unless_in=[tmp_path / "none", first])
+
+    assert (first, again) == (tmp_path / "first.db", first)
+    assert_nothing_left(source, "first.db")
+
+    with closing(sqlite3.connect(source)) as raw, raw:
+        raw.execute("UPDATE household SET name = 'Flat'")
+    assert back_up(source, tmp_path / "second.db", unless_in=[first]) == tmp_path / "second.db"
+    assert names(tmp_path / "second.db") == ["Flat"]

@@ -11,7 +11,7 @@ import secrets
 import sys
 import time
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -987,38 +987,55 @@ def _copy_names(revision: str) -> Iterator[str]:
         yield f"{stamped}-{number}.db"
 
 
-def _copy_beside(database: Path, revision: str) -> None:
-    """Copy the database to a name that is not taken; earlier copies are never replaced."""
-    for name in _copy_names(revision):
+def _copy_beside(database: Path, revision: str) -> Path:
+    """Keep this state of the database in a copy beside it and return the copy.
+
+    No copy is added if an earlier one of this revision has the same content, or starts that
+    fail again and again would fill the disk. Earlier copies are never replaced.
+    """
+    earlier = sorted(database.parent.glob(f"{database.stem}.before-{revision}*.db"))
+    names = _copy_names(revision)
+    while True:
         try:
-            back_up(database, database.with_name(name))
+            return back_up(database, database.with_name(next(names)), unless_in=earlier)
         except FileExistsError:
             continue
         except (BackupError, OSError) as error:
             raise UpgradeBackupError("no copy of the database could be made") from error
-        return
 
 
-def _copy_if_older(connection: Connection, config: Config, database: Path) -> None:
+def partial_upgrade_copies(data_dir: Path) -> list[Path]:
+    """What a start that was killed while it copied the database left; it holds its data."""
+    return sorted(data_dir.resolve().glob(f".{Path(_DATABASE).stem}.before-*.tmp"))
+
+
+def _copy_if_older(
+    connection: Connection, config: Config, database: Path, on_copy: Callable[[Path], None] | None
+) -> None:
     """Copy a database that an earlier version left, before it is changed."""
     found = MigrationContext.configure(connection).get_current_revision()
     scripts = ScriptDirectory.from_config(config)
     # Not a new database, which has no revision, nor one of a later version, which is refused.
     earlier = {script.revision for script in scripts.walk_revisions()}
     if found in earlier - {scripts.get_current_head()}:
-        _copy_beside(database, str(found))
+        kept = _copy_beside(database, str(found))
+        if on_copy is not None:
+            on_copy(kept)
 
 
-def open_database(data_dir: Path) -> Engine:
+def open_database(data_dir: Path, *, on_copy: Callable[[Path], None] | None = None) -> Engine:
     """Open the database in ``data_dir``, creating and migrating it as needed.
 
     A database of an earlier version is first copied to ``bill-collector.before-<revision>.db``
-    beside it. Raises :class:`UpgradeBackupError`, with nothing changed, if that fails.
+    beside it, and ``on_copy`` is told which file holds it. Raises :class:`UpgradeBackupError`,
+    with nothing changed, if that fails.
     """
     database = _private_database_file(data_dir)
     engine = sqlite_engine(URL.create("sqlite", database=str(database)))
     config = migration_config()
-    config.attributes["before_upgrade"] = partial(_copy_if_older, config=config, database=database)
+    config.attributes["before_upgrade"] = partial(
+        _copy_if_older, config=config, database=database, on_copy=on_copy
+    )
     try:
         _connect_first(engine)
         with engine.execution_options(**{IMMEDIATE: True}).connect() as connection:

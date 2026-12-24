@@ -17,6 +17,8 @@ from typing import Any
 
 import keyring
 import pytest
+from alembic import command
+from alembic.config import Config
 from filelock import FileLock
 
 from bill_collector import cli, serving
@@ -1003,6 +1005,24 @@ def test_an_upgrade_without_a_copy_is_refused(
     assert code == 2
     assert "copy of it could not be made" in text
     assert "Nothing was changed" in text and "disk space" in text
+
+
+def test_the_start_names_the_copy_and_partial_ones(home: Home) -> None:
+    home.data.mkdir()
+    config = Config()
+    config.set_main_option("script_location", "bill_collector.storage:migrations")
+    database = (home.data / "bill-collector.db").as_posix()
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{database}")
+    command.upgrade(config, "0003")
+    partial = home.data / ".bill-collector.before-0003.db.abc123.tmp"
+    partial.write_bytes(b"half a copy")
+
+    code, text = home.run("reset-admin", "--yes")
+
+    assert code == 0
+    assert str(home.data.resolve() / "bill-collector.before-0003.db") in text
+    assert str(partial.resolve()) in text and "delete it" in text
+    assert partial.read_bytes() == b"half a copy"
 
 
 def test_a_damaged_database_is_not_touched(home: Home) -> None:

@@ -260,9 +260,13 @@ of the database as it was into the data folder:
 bill-collector.before-0003.db
 ```
 
-The number says which layout the copy has. If a file of that name exists, the date and time (UTC)
-are added to the new one. The program never replaces or deletes these copies. In Docker they are
-in the data volume.
+The number says which layout the copy has. The start names the file:
+`The database is being updated. A copy of it as it was is in ...`. In Docker it is in the data
+volume, and the message is in `docker compose logs`.
+
+If a file of that name exists with other content, the new copy gets the date and time (UTC) in its
+name. If an earlier copy has exactly the same content, for example when an update is tried again,
+no new one is written. The program never replaces or deletes these copies.
 
 If the copy cannot be made, the start fails with a message, and the database is not changed. Free
 some disk space, check that the data folder can be written, and start again.
@@ -275,14 +279,46 @@ passwords (encrypted). It also keeps what you delete later, such as an account.
 The older version cannot open the upgraded database. What was recorded after the upgrade is lost
 by going back.
 
-1. Stop the program.
-2. Docker only: fetch the copy first, while the container still exists:
-   `docker compose cp bill-collector:/data/bill-collector.before-0003.db .`
-3. Install the older version again. In Docker, build its image.
-4. [Restore](#restore), with the copy as the backup: put its file name, or its whole path, in
-   place of `backup-2026-01-31.db`. In Docker, put only its file name there.
+**Which copy:** the one that the start named when it upgraded. If you no longer have that message,
+take the **newest** copy. Of the names, the one without a date is the **oldest**; among the others,
+the later date and time is newer. The oldest copy can be months old.
 
-Use the oldest copy with that number unless you want the data of a later attempt.
+Without Docker:
+
+1. Stop the program (**Ctrl+C**).
+2. Install the older version again.
+3. [Restore](#restore) with the copy as the backup: in the block, put its whole path in place of
+   `backup-2026-01-31.db`. The path is in the message of the start; the copies are in the
+   [data folder](install.md#where-your-data-is).
+
+Docker, in the folder that holds `compose.yaml`. The copy has to be fetched from the container, so
+do **not** run `docker compose down` first: it removes the container.
+
+1. Stop the application:
+
+    ```sh
+    docker compose stop
+    ```
+
+    If you ran `docker compose down` already, run `docker compose create` instead. It makes a new
+    container and starts nothing.
+
+2. See which copies there are:
+
+    ```sh
+    docker compose logs
+    docker compose run --rm --entrypoint ls bill-collector /data
+    ```
+
+3. Fetch the one you need:
+
+    ```sh
+    docker compose cp bill-collector:/data/bill-collector.before-0003.db .
+    ```
+
+4. Get the files of the older version and build its image: `docker compose build`.
+5. [Restore](#restore) with the Docker commands there. Put the file name of the copy in place of
+   `backup-2026-01-31.db`. They start the application at the end.
 
 ### When to delete it
 
@@ -424,7 +460,7 @@ If a command that writes a key is killed (power cut, closed window), a hidden fi
 
 A start that is killed while it copies the database before an upgrade leaves such a file in the
 data folder, named like `.bill-collector.before-0003.db.xxxx.tmp`. It holds bill data and saved
-passwords (encrypted). Delete it.
+passwords (encrypted). The following starts name it; delete it.
 
 A killed restore can leave `restore.tmp`, a copy of the backup, in the data folder. Delete it.
 

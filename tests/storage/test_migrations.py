@@ -5,7 +5,7 @@ import os
 import sqlite3
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -338,7 +338,7 @@ def test_only_known_values_are_stored(tmp_path: Path, table: str, column: str) -
 
 
 def test_migrated_tables_have_every_check_and_index_of_the_models(tmp_path: Path) -> None:
-    """``compare_metadata`` overlooks checks, which rebuilding a table could lose."""
+    """Rebuilding a table could lose either, and ``compare_metadata`` overlooks checks."""
     open_and_close(tmp_path / "data")
 
     for table in metadata.sorted_tables:
@@ -346,6 +346,9 @@ def test_migrated_tables_have_every_check_and_index_of_the_models(tmp_path: Path
         for constraint in table.constraints:
             if isinstance(constraint, CheckConstraint):
                 assert f"CONSTRAINT {constraint.name} CHECK ({constraint.sqltext})" in str(sql)
+        for index in table.indexes:
+            found = query(tmp_path / "data", f"PRAGMA index_info('{index.name}')")
+            assert [row[2] for row in found] == [column.name for column in index.columns]
 
 
 @pytest.mark.parametrize("revision", ["0001", "0003"])
@@ -411,13 +414,16 @@ def test_nobody_can_write_between_the_copy_and_the_upgrade(
     third_version(data_dir)
     refused: list[str] = []
 
-    def back_up_while_somebody_writes(source: Path, target: Path) -> None:
-        backup.back_up(source, target)
+    def back_up_while_somebody_writes(
+        source: Path, target: Path, *, unless_in: Sequence[Path]
+    ) -> Path:
+        kept = backup.back_up(source, target, unless_in=unless_in)
         with closing(sqlite3.connect(source, timeout=0)) as other:
             try:
                 other.execute("DELETE FROM bill")
             except sqlite3.OperationalError as error:
                 refused.append(str(error))
+        return kept
 
     monkeypatch.setattr(storage, "back_up", back_up_while_somebody_writes)
 
@@ -472,3 +478,90 @@ def test_a_newer_database_is_refused_without_a_copy(tmp_path: Path) -> None:
         storage.open_database(data_dir)
 
     assert copies(data_dir) == []
+
+
+# The column that the upgrade is about to add, so that it fails at the end of every start.
+IN_THE_WAY = "ALTER TABLE bill ADD COLUMN total_changed_at DATETIME"
+
+
+def failed_start(data_dir: Path) -> list[Path]:
+    """A start whose upgrade fails, and the copies it named."""
+    named: list[Path] = []
+    with pytest.raises(OperationalError):
+        storage.open_database(data_dir, on_copy=named.append)
+    return named
+
+
+def test_repeated_failed_starts_keep_one_copy(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir, IN_THE_WAY)
+
+    named = [failed_start(data_dir) for _ in range(3)]
+
+    assert named == [[data_dir / COPY]] * 3
+    assert copies(data_dir) == [COPY]
+
+
+def test_one_copy_also_when_changes_were_still_in_the_log(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir, IN_THE_WAY)
+    # As a killed process leaves it: what it wrote last is not yet in the main file.
+    with closing(sqlite3.connect(data_dir / "bill-collector.db")) as other:
+        other.execute("PRAGMA journal_mode=WAL")
+        other.execute("UPDATE household SET name = 'Flat' WHERE id = 'h'")
+        other.commit()
+        failed_start(data_dir)
+    failed_start(data_dir)
+
+    assert copies(data_dir) == [COPY]
+
+
+def test_a_changed_state_is_copied_and_every_earlier_copy_is_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir, IN_THE_WAY)
+    monkeypatch.setattr(storage, "_timestamp", lambda: "20261224T101500Z")
+    stamped = data_dir / "bill-collector.before-0003.20261224T101500Z.db"
+    failed_start(data_dir)
+
+    with closing(sqlite3.connect(data_dir / "bill-collector.db")) as raw, raw:
+        raw.execute("UPDATE household SET name = 'Flat' WHERE id = 'h'")
+    assert failed_start(data_dir) == [stamped]
+    # The same again: the dated copy holds it, although the plain name does not.
+    assert failed_start(data_dir) == [stamped]
+    assert copies(data_dir) == sorted([COPY, stamped.name])
+
+
+def test_a_copy_of_another_revision_does_not_count(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    scratch = tmp_path / "scratch"
+    third_version(scratch)
+    backup.back_up(scratch / "bill-collector.db", data_dir / "bill-collector.before-0002.db")
+
+    open_and_close(data_dir)
+
+    assert copies(data_dir) == ["bill-collector.before-0002.db", COPY]
+
+
+def on_the_local_share(folder: Path) -> Path:
+    """The same folder, reached through the administrative share of this computer."""
+    drive = folder.resolve().drive
+    rest = str(folder.resolve())[len(drive) :]
+    return Path(rf"\\127.0.0.1\{drive[:1]}${rest}")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="network paths of Windows")
+def test_a_database_on_a_network_folder_is_copied_and_upgraded(tmp_path: Path) -> None:
+    third_version(tmp_path / "data")
+    shared = on_the_local_share(tmp_path / "data")
+    if not os.path.isdir(shared):
+        pytest.skip("the administrative share cannot be reached")
+
+    open_and_close(shared)
+    backup.back_up(shared / "bill-collector.db", shared / "copy.db")
+
+    assert copies(tmp_path / "data") == [COPY]
+    assert query(tmp_path / "data", "SELECT version_num FROM alembic_version") == [(HEAD,)]
+    assert (tmp_path / "data" / "copy.db").is_file()
