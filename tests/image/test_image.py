@@ -37,7 +37,7 @@ def docker(*args: str | Path, check: bool = True) -> subprocess.CompletedProcess
     """Run a Docker command; both outputs of a container end up in ``stdout``."""
     if args[0] == "run":
         # No container of these tests may offer a real provider.
-        args = ("run", "--env", "BILL_COLLECTOR_PROVIDERS=", *args[1:])
+        args = ("run", "--env", "BILL_COLLECTOR_PROVIDERS=none", *args[1:])
     done = subprocess.run(
         [shutil.which("docker") or "docker", *map(str, args)],
         stdin=subprocess.DEVNULL,
@@ -108,7 +108,7 @@ class Installation:
                     "labels": [LABEL],
                     "environment": {
                         "BILL_COLLECTOR_ENABLE_SIMULATED": "true",
-                        "BILL_COLLECTOR_PROVIDERS": "",
+                        "BILL_COLLECTOR_PROVIDERS": "none",
                     },
                 }
             },

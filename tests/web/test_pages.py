@@ -1027,3 +1027,58 @@ def test_the_attack_scan_notices_a_real_provider(site: Site, browser: Browser) -
     real.manifest = replace(real.manifest, id="example")
     site.services.registry._connectors["example"] = real
     assert not_simulated(browser.get("/accounts").text) == ["example"]
+
+
+# A provider that is switched off
+
+OFF = {
+    "en": (
+        "The provider is switched off",
+        "Not checked, because the provider is switched off: Old.",
+        "The check did not start: the provider of this account is switched off.",
+        "Switch the provider on again to check the account.",
+    ),
+    "ro": (
+        "Furnizorul este dezactivat",
+        "Neverificate, deoarece furnizorul este dezactivat: Old.",
+        "Verificarea nu a pornit: furnizorul acestui cont este dezactivat.",
+        "Activați din nou furnizorul pentru a verifica contul.",
+    ),
+}
+
+
+@pytest.mark.parametrize("language", sorted(OFF))
+@pytest.mark.parametrize(
+    "state", [AccountState.OK, AccountState.FAILING, AccountState.ACTION_REQUIRED]
+)
+def test_a_switched_off_provider_is_said_instead_of_asking_for_a_sign_in(
+    site: Site, home: Home, browser: Browser, language: str, state: AccountState
+) -> None:
+    flat = home.household()
+    account = home.account(flat, "Old", place("Main", OVERDUE), state=state, connector="gone")
+    said, reason, notice, step = OFF[language]
+    signin = f'href="/accounts/{account}/signin">{"Sign in" if language == "en" else "Conect"}'
+    for path in ("/", "/accounts", "/health"):
+        page = browser.get(f"{path}?lang={language}")
+        assert said in words(page)
+        assert signin not in page.text
+    overview = browser.get(f"/?lang={language}")
+    assert reason in part(overview, "reasons")
+    # What is owed stays in the totals.
+    assert "89" in part(overview, "totals")
+    assert step in words(browser.get(f"/health?lang={language}"))
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == "/?notice=check_off"
+    assert notice in part(browser.follow(answer), "notice")
+    assert len(home.repo.list_runs(account, 10)) == 1
+    assert home.repo.list_accounts()[0].state is state
+
+
+def test_a_refusal_of_a_switched_off_provider_asks_for_no_sign_in(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(home.household(), "Old", place("Main", OVERDUE), connector="gone")
+    run = home.repo.start_run(account, NOW)
+    home.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.BLOCKED, 0, NOW)
+    found = part(browser.get("/"), "reasons")
+    assert "switched off" in found and "sign in" not in found

@@ -3,7 +3,8 @@
 A failed sign-in can lock the owner out of their account, so a check signs in at most once
 and refreshes at most once, and an account that needs its owner is left alone. Since the
 result of a sign-in can get lost, the account is marked as waiting for its owner before the
-password is sent. There is one operation at a time per account.
+password is sent. There is one operation at a time per account. An account whose provider is
+switched off is left alone too: nothing is recorded or changed until it is offered again.
 """
 
 import asyncio
@@ -40,6 +41,10 @@ PAUSED = frozenset({AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIR
 
 class AccountPausedError(RuntimeError):
     """The account waits for its owner, so it is not checked."""
+
+
+class ProviderOffError(RuntimeError):
+    """The provider of the account is not offered, so it is not checked."""
 
 
 class Refresh(StrEnum):
@@ -177,11 +182,14 @@ class Runner:
     async def check(self, account_id: str) -> RunOutcome:
         """Check one account and record how it went.
 
-        Raises :class:`AccountPausedError`, without a run or a request, if the account
-        waits for its owner.
+        Without a run or a request, raises :class:`ProviderOffError` if the provider of the
+        account is switched off, and :class:`AccountPausedError` if it waits for its owner.
         """
         async with self.lock(account_id):
             account = self._account(account_id)
+            connector = self._connector(account)
+            if connector is None:
+                raise ProviderOffError("the provider of the account is switched off")
             if account.state in PAUSED:
                 raise AccountPausedError("the account waits for its owner")
             started = self._clock()
@@ -189,7 +197,7 @@ class Runner:
             # What the check decided counts even if closing the client then fails.
             decided: list[_Result] = []
             try:
-                await self._bounded_check(account, decided)
+                await self._bounded_check(account, connector, decided)
             except asyncio.CancelledError:
                 # Shutting down says nothing about the account, so its state goes back.
                 interrupted = replace(_INTERRUPTED, state=account.state)
@@ -259,13 +267,10 @@ class Runner:
         async with client_for(connector) as http:
             yield Context(http=http, log=self._events, now=self._clock, save_session=save_session)
 
-    async def _bounded_check(self, account: Account, decided: list[_Result]) -> None:
+    async def _bounded_check(
+        self, account: Account, connector: Connector, decided: list[_Result]
+    ) -> None:
         async with asyncio.timeout(self._limit):
-            connector = self._connector(account)
-            if connector is None:
-                # Waiting for the owner, so that it is not retried every day.
-                decided.append(_failed(ErrorCategory.ACTION_REQUIRED))
-                return
             async with self._context(account.id, connector) as ctx:
                 decided.append(await self._attempt(account, connector, ctx))
 

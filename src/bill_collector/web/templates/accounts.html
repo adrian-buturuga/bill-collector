@@ -18,7 +18,7 @@
     <dl class="facts">
       <div><dt>{{ t("account.provider") }}</dt> <dd>{{ providers[account.connector] }}</dd></div>
       <div><dt>{{ t("account.household") }}</dt> <dd>{{ names[records[account.id].household_id] }}</dd></div>
-      <div><dt>{{ t("account.state") }}</dt> <dd>{{ t(states[account.state]) }}</dd></div>
+      <div><dt>{{ t("account.state") }}</dt> <dd>{{ t("state.switched_off" if account.id in switched_off else states[account.state]) }}</dd></div>
       <div><dt>{{ t("account.last_success") }}</dt> <dd>{{ t.moment(account.last_success) if account.last_success else t("account.never") }}</dd></div>
     </dl>
     {% for location in locations[account.id] %}

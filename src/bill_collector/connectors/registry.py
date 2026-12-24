@@ -24,6 +24,10 @@ class Registry:
         """Return the connector with this ID; raise ``KeyError`` if there is none."""
         return self._connectors[connector_id]
 
+    def offers(self, connector_id: str) -> bool:
+        """Whether there is such a connector; an account may name one that is switched off."""
+        return connector_id in self._connectors
+
     def all(self) -> tuple[Connector, ...]:
         """Every connector on offer."""
         return tuple(self._connectors.values())

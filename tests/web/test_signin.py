@@ -420,18 +420,28 @@ def test_a_stored_secret_is_only_said_to_be_saved(
     assert stored(site, account)[0] == OLD
 
 
-def test_an_account_of_a_switched_off_provider_can_be_signed_in_again(
-    site: Site, browser: Browser, provider: Scripted
+@pytest.mark.parametrize("state", [AccountState.OK, AccountState.ACTION_REQUIRED])
+def test_an_account_of_a_switched_off_provider_is_as_before_when_it_is_on_again(
+    site: Site, browser: Browser, provider: Scripted, state: AccountState
 ) -> None:
-    account = add_account(site, saved=True, state=AccountState.ACTION_REQUIRED)
+    account = add_account(site, saved=True, state=state)
     del site.services.registry._connectors["scripted"]
     # Still there, under the only name that is left, and nothing is asked of the provider.
     assert "scripted" in browser.get("/accounts").text
-    assert browser.get(path_of(account)).status_code == 200
-    assert stored(site, account)[0] == OLD
+    assert "not available in this installation" in words(browser.get(path_of(account)))
+    assert stored(site, account) == (OLD, {"token": "old"}, state)
     site.services.registry._connectors["scripted"] = provider
-    assert log_in(browser, account, password="").status_code == 303
-    assert provider.logins == [OLD]
+    assert stored(site, account) == (OLD, {"token": "old"}, state)
+    if state is AccountState.ACTION_REQUIRED:
+        # It was waiting before, so it still does; the stored password is enough.
+        assert log_in(browser, account, password="").status_code == 303
+        assert provider.logins == [OLD]
+    else:
+        csrf = csrf_in(browser.get("/accounts"))
+        answer = browser.post(f"/accounts/{account}/check", csrf_token=csrf)
+        assert answer.headers["location"] == "/?notice=check_started"
+        site.settle()
+        assert provider.fetched == 1 and provider.logins == []
 
 
 def test_a_stored_secret_can_be_replaced(site: Site, browser: Browser, provider: Scripted) -> None:

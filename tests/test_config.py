@@ -194,6 +194,9 @@ def test_every_real_provider_is_offered_by_default() -> None:
         ("", set()),
         (" ", set()),
         (",", set()),
+        ("none", set()),
+        (" NONE ", set()),
+        ("None,none,", set()),
     ],
 )
 def test_providers_are_chosen_by_name(
@@ -217,5 +220,14 @@ def test_an_unknown_provider_is_refused_with_the_valid_names(
 def test_it_says_if_there_is_no_provider_to_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry, "REAL", {})
     monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", "ppc")
-    with pytest.raises(ValidationError, match="valid names are: none yet"):
+    message = "there is no real provider yet; write none, or leave the setting out"
+    with pytest.raises(ValidationError, match=message):
+        Settings()
+
+
+@pytest.mark.usefixtures("two_real")
+@pytest.mark.parametrize("given", ["none,ppc", "engie, NONE"])
+def test_none_stands_alone(monkeypatch: pytest.MonkeyPatch, given: str) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", given)
+    with pytest.raises(ValidationError, match="none cannot be combined with other names"):
         Settings()

@@ -118,7 +118,7 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in [name for name in os.environ if name.upper().startswith("BILL_COLLECTOR_")]:
         monkeypatch.delenv(name)
     monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", "")
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", "none")
     # Where the tests keep their files must not matter; some systems have /tmp in memory.
     monkeypatch.setattr("bill_collector.files._MOUNTS", tmp_path / "no-mounts")
 
@@ -192,7 +192,7 @@ def test_unknown_arguments_are_not_repeated(home: Home, words: tuple[str, ...]) 
         ("PORT", HIDDEN, "port"),
         ("ALLOWED_HOSTS", HIDDEN, "allowed_hosts"),
         ("WINDOW_START", "23:00", "window_start"),
-        ("PROVIDERS", HIDDEN, "valid names"),
+        ("PROVIDERS", HIDDEN, "providers"),
     ],
 )
 def test_wrong_settings_are_named_without_their_value(
@@ -203,6 +203,45 @@ def test_wrong_settings_are_named_without_their_value(
     assert code == 2
     assert told in text
     assert not home.data.exists()
+
+
+_READ_FROM = "Settings are read from BILL_COLLECTOR_* environment variables."
+_AS_A_LIST = 'is written as a list: ["one", "two"].'
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "said", "hint"),
+    [
+        (
+            "PROVIDERS",
+            "pcc",
+            "there is no real provider yet; write none, or leave the setting out",
+            " BILL_COLLECTOR_PROVIDERS is written as names with commas between them, or none.",
+        ),
+        (
+            "ALLOWED_HOSTS",
+            '["*"]',
+            "each of allowed_hosts must be a host name or address",
+            f" BILL_COLLECTOR_ALLOWED_HOSTS {_AS_A_LIST}",
+        ),
+        (
+            "TRUSTED_PROXIES",
+            "proxy",
+            'error parsing value for field "trusted_proxies"',
+            f" BILL_COLLECTOR_TRUSTED_PROXIES {_AS_A_LIST}",
+        ),
+        ("PORT", "many", "valid integer", ""),
+    ],
+)
+def test_a_wrong_setting_gets_the_hint_that_fits_it(
+    home: Home, monkeypatch: pytest.MonkeyPatch, name: str, value: str, said: str, hint: str
+) -> None:
+    monkeypatch.setenv(f"BILL_COLLECTOR_{name}", value)
+    code, text = home.run("serve")
+    assert code == 2
+    error, _, after = text.strip().partition(f" {_READ_FROM}")
+    assert said in error
+    assert after == hint
 
 
 def test_unexpected_errors_are_told_without_their_text(

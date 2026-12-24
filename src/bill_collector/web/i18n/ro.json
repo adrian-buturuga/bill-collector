@@ -169,6 +169,7 @@
   "notice.account_deleted": "Contul a fost șters.",
   "notice.check_not_now": "Verificarea nu a putut începe acum. Încercați din nou peste câteva minute.",
   "notice.check_paused": "Verificările sunt oprite până când vă conectați din nou.",
+  "notice.check_off": "Verificarea nu a pornit: furnizorul acestui cont este dezactivat.",
   "notice.check_started": "Verificarea a fost pornită.",
   "notice.check_too_soon": "Ultima verificare sau conectare a început acum mai puțin de 15 minute. Furnizorii pot bloca conturile verificate prea des.",
   "notice.household_added": "Locuința a fost adăugată.",
@@ -210,6 +211,7 @@
   "reason.refused_until": "Furnizorul a refuzat o cerere recentă pentru {account}. Verificările automate sunt oprite până la {moment}.",
   "reason.refused_and_paused": "Furnizorul a refuzat o cerere recentă pentru {account}. Verificările automate sunt oprite până când vă conectați.",
   "reason.stale_account": "{account} are date vechi, din {moment}.",
+  "reason.switched_off": "Neverificate, deoarece furnizorul este dezactivat: {accounts}.",
   "reason.stale_location": "{location} ({account}) nu mai este raportată de furnizor. Datele sunt din {moment}.",
   "reason.unknown_bills": "{count} factură are suma necunoscută.|{count} facturi au suma necunoscută.|{count} de facturi au suma necunoscută.",
   "settings.address": "Adresă publică",
@@ -243,6 +245,7 @@
   "state.invalid_credentials": "Date de conectare respinse",
   "state.new": "Neverificat de la ultima conectare",
   "state.ok": "Funcționează",
+  "state.switched_off": "Furnizorul este dezactivat",
   "status.by_hand": "Marcată manual ca plătită",
   "status.overdue": "Restantă",
   "status.paid": "Plătită",
@@ -253,5 +256,6 @@
   "step.first_check": "Nimic de făcut. Prima verificare urmează automat.",
   "step.none": "Nimic de făcut.",
   "step.sign_in": "Conectați-vă din nou.",
+  "step.switched_off": "Activați din nou furnizorul pentru a verifica contul.",
   "step.wait": "Nimic de făcut. Se încearcă din nou automat."
 }

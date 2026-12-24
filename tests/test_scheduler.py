@@ -535,7 +535,7 @@ class World:
         self.vault = Vault(self.repo, bytes(range(32)), self.time.clock)
         self.scripted = Scripted()
         self.keeping = KeepingAlive()
-        registry = Connectors(self.scripted, self.keeping)
+        registry = self.registry = Connectors(self.scripted, self.keeping)
         self.runner = Runner(self.repo, self.vault, registry, self.time.clock)
         self.scheduler = Scheduler(
             self.runner,
@@ -1272,3 +1272,43 @@ def test_cancelling_the_loop_still_ends_what_is_running(world: World) -> None:
 
     play(world, script)
     assert [item.outcome for item in world.runs(account_id)] == [RunOutcome.INTERRUPTED]
+
+
+def test_an_account_of_a_provider_that_is_off_waits_without_being_paused(world: World) -> None:
+    account_id = world.account("gone", "removed")
+
+    async def script() -> None:
+        task = await world.start()
+        for _ in range(3):
+            await world.time.advance(30)
+        assert not world.scheduler.check_now(account_id)
+        assert not world.scheduler.check_now(account_id, after_sign_in=True)
+        assert world.scheduler.next_check(account_id) is None
+        await world.time.advance(DAY.total_seconds())
+        assert world.runs(account_id) == [] and world.scripted.fetched == []
+        (account,) = world.repo.list_accounts()
+        assert account.state is AccountState.NEW
+
+        # On again, it is checked as any other account.
+        world.registry._connectors["removed"] = world.scripted
+        assert world.scheduler.next_check(account_id) == world.time.clock()
+        await world.time.advance(30)
+        assert world.scripted.fetched == ["gone"]
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_no_session_is_kept_alive_for_a_provider_that_is_off(world: World) -> None:
+    account_id = world.account("kept", "keeping")
+
+    async def script() -> None:
+        task = await world.start()
+        fetched = list(world.keeping.fetched)
+        del world.registry._connectors["keeping"]
+        await world.time.advance(DAY.total_seconds())
+        assert world.keeping.fetched == fetched and world.keeping.refreshed == []
+        assert len(world.runs(account_id)) == 1
+        await world.finish(task)
+
+    play(world, script)

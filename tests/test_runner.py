@@ -25,7 +25,7 @@ from bill_collector.connectors.base import (
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
 from bill_collector.domain.bills import LocationFacts
-from bill_collector.runner import AccountPausedError, Refresh, Runner
+from bill_collector.runner import AccountPausedError, ProviderOffError, Refresh, Runner
 from bill_collector.storage.repo import (
     Account,
     AccountState,
@@ -422,10 +422,19 @@ def test_an_unexpected_error_is_recorded_and_contained(
     assert world.scripted.clients[-1].is_closed
 
 
-def test_an_unknown_connector_waits_for_the_owner(world: World) -> None:
-    account_id = world.account("switched-off")
-    assert world.check(account_id) is RunOutcome.FAILED
-    assert_failed(world, account_id, ErrorCategory.ACTION_REQUIRED, AccountState.ACTION_REQUIRED)
+@pytest.mark.parametrize("state", [AccountState.OK, AccountState.ACTION_REQUIRED])
+def test_an_account_of_a_provider_that_is_off_is_left_alone(
+    world: World, state: AccountState
+) -> None:
+    account_id = world.account("switched-off", session=STORED)
+    world.repo.set_state(account_id, state)
+    with pytest.raises(ProviderOffError):
+        world.check(account_id)
+    world.keep_alive(account_id)
+    assert world.repo.list_runs(account_id, 1) == []
+    assert world.state(account_id) is state
+    assert world.session(account_id) == STORED
+    assert world.scripted.calls == []
 
 
 def test_a_vault_error_is_not_blamed_on_the_provider(

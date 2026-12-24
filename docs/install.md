@@ -152,10 +152,12 @@ Set these as environment variables before you start the program.
 | `BILL_COLLECTOR_ENABLE_SIMULATED` | Offer the invented providers | `false` |
 | `BILL_COLLECTOR_PROVIDERS` | Real providers to offer | all of them |
 
-`BILL_COLLECTOR_PROVIDERS` takes names with commas between them. No real provider is available
-yet, so there is no name to write and any name is refused. Left unset, it means all of them. Set
-and empty, it means none; PowerShell removes an empty variable, so write `","` there. An account of
-a provider that is not offered keeps its data and saved sign-in details, but is not checked. If a
-check was due in that time, sign in to the account once after you offer the provider again.
+`BILL_COLLECTOR_PROVIDERS` takes names with commas between them. Left unset, it means all real
+providers. The word `none` means none. No real provider is available yet, so `none` is the only
+value accepted for now.
+
+An account of a provider that is not offered keeps its data and saved sign-in details. It is not
+checked, the pages say that the provider is switched off, and its data becomes old after 48 hours.
+When you offer the provider again, it is checked as before.
 
 Do not change `BILL_COLLECTOR_HOST` before you have read [Security](security.md#other-devices).

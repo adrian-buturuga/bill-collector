@@ -109,7 +109,7 @@
       {% for account in household.accounts %}
       <li>
         <span class="what"><strong>{{ account.label }}</strong>
-          <span class="note{{ ' warn' if account.state not in ('ok', 'new') }}">{{ t(states[account.state]) }}</span>
+          <span class="note{{ ' warn' if account.id in switched_off or account.state not in ('ok', 'new') }}">{{ t("state.switched_off" if account.id in switched_off else states[account.state]) }}</span>
           <span class="note">{{ t("account.data_from", moment=t.moment(account.last_success)) if account.last_success else t("account.never") }}</span>
         </span>
         {{ account_action(account.id, account.label, account.state) }}

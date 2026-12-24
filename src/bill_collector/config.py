@@ -20,7 +20,7 @@ def _default_data_dir() -> Path:
 
 
 def _default_providers() -> frozenset[str]:
-    """All real providers, unless the variable is there and empty.
+    """All real providers, unless the variable is there and empty, which means none.
 
     An empty variable means the default for every other setting, so it is looked at here.
     """
@@ -63,7 +63,7 @@ class Settings(BaseSettings):
     window_start: time = time(6)
     window_end: time = time(9)
     enable_simulated: bool = False
-    # The real providers to offer, written with commas between them.
+    # The real providers to offer, written with commas between them, or "none".
     providers: Annotated[frozenset[str], NoDecode] = Field(default_factory=_default_providers)
 
     @field_validator("providers", mode="before")
@@ -75,10 +75,17 @@ class Settings(BaseSettings):
     @classmethod
     def _providers_are_known(cls, value: frozenset[str]) -> frozenset[str]:
         names = frozenset(name.strip().lower() for name in value) - {""}
+        if names == {"none"}:
+            return frozenset()
+        if "none" in names:
+            raise ValueError("providers: none cannot be combined with other names")
         if not names <= registry.REAL.keys():
             # What was typed is not repeated: it may be anything, also a secret.
-            valid = ", ".join(sorted(registry.REAL)) or "none yet"
-            raise ValueError(f"providers names an unknown provider; the valid names are: {valid}")
+            valid = ", ".join(sorted(registry.REAL))
+            known = f"the valid names are: {valid}; or none for no provider"
+            if not valid:
+                known = "there is no real provider yet; write none, or leave the setting out"
+            raise ValueError(f"providers names an unknown provider; {known}")
         return names
 
     @field_validator("public_url")

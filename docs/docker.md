@@ -55,6 +55,9 @@ Real providers are not ready. Open `compose.yaml` and remove the `#` in front of
 
 Keep the spaces in front of it.
 
+To choose which real providers are offered, add `BILL_COLLECTOR_PROVIDERS` in the same place; a
+commented line is there. [Settings](install.md#settings) says what to write.
+
 ## 4. Start it
 
 ```sh

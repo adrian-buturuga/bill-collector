@@ -96,10 +96,18 @@ def _provider_names(request: Request) -> dict[str, str]:
     return {a.connector: provider_name(request, a.connector) for a in accounts}
 
 
+def _switched_off(request: Request) -> set[str]:
+    """The accounts whose provider is not offered."""
+    registry = request.app.state.services.registry
+    accounts = _repo(request).list_accounts()
+    return {account.id for account in accounts if not registry.offers(account.connector)}
+
+
 def _reasons(request: Request, view: Overview) -> list[str]:
     t = renderer_of(request).translator(request)
     services = request.app.state.services
-    return reasons(t, view, services.scheduler.next_check, services.clock)
+    off = _switched_off(request)
+    return reasons(t, view, services.scheduler.next_check, services.clock, off)
 
 
 # What is shown
@@ -125,6 +133,7 @@ async def overview_page(request: Request, household: str = "") -> Response:
         nothing_text=nothing_text,
         due_text=due_text,
         busy_accounts=busy,
+        switched_off=_switched_off(request),
         last_success=max((a.last_success for a in shown if a.last_success), default=None),
         providers=_provider_names(request),
     )
@@ -201,6 +210,7 @@ async def accounts_page(request: Request) -> Response:
         households=repo.list_households(),
         names={household.id: household.name for household in repo.list_households()},
         busy_accounts=busy,
+        switched_off=_switched_off(request),
         providers=_provider_names(request),
         connectors=request.app.state.services.registry.all(),
         longest_name=_LONGEST_NAME,
@@ -217,6 +227,7 @@ async def health_page(request: Request) -> Response:
         accounts=accounts,
         runs={account.id: _last_run(request, account.id) for account in accounts},
         providers=_provider_names(request),
+        switched_off=_switched_off(request),
         problems={account.id: problem_text(account) for account in accounts},
     )
 
@@ -351,6 +362,8 @@ async def check_now(
     account, services = find_account(request, account_id), request.app.state.services
     if services.scheduler.check_now(account.id):
         notice = "check_started"
+    elif not services.registry.offers(account.connector):
+        notice = "check_off"
     elif account.state in PAUSED:
         notice = "check_paused"
     elif is_busy(request, account.id):

@@ -408,7 +408,7 @@ def _start(tag: str, platform: str) -> None:
             "no-new-privileges:true",
             "--tmpfs=/tmp",
             "--env",
-            "BILL_COLLECTOR_PROVIDERS=",
+            "BILL_COLLECTOR_PROVIDERS=none",
             "--volume",
             f"{key}:/run/secrets/bill_collector_key:ro",
             tag,

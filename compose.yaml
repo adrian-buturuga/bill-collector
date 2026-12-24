@@ -114,6 +114,8 @@ services:
       BILL_COLLECTOR_PUBLISHED_LOCALLY: "true"
       # Invented providers to try the application with:
       # BILL_COLLECTOR_ENABLE_SIMULATED: "true"
+      # The real providers to offer; all of them without this line, and with "none" none:
+      # BILL_COLLECTOR_PROVIDERS: "none"
     secrets:
       - bill_collector_key
     volumes:

@@ -111,11 +111,12 @@
 </li>
 {% endmacro %}
 
-{# What can be done about an account: sign in if it waits for that, otherwise check it. #}
+{# What can be done about an account: sign in if it waits for that, otherwise check it.
+   Without its provider a sign-in is not possible, and the check says why it does not start. #}
 {% macro account_action(id, label, state) %}
 {% if id in busy_accounts %}
 <span class="none">{{ t("live.busy") }}</span>
-{% elif state in paused %}
+{% elif state in paused and id not in switched_off %}
 <a class="button" href="/accounts/{{ id }}/signin">{{ t("account.fix") }}<span class="hidden"> {{ label }}</span></a>
 {% else %}
 <form method="post" action="/accounts/{{ id }}/check" hx-post="/accounts/{{ id }}/check" hx-target="#live" hx-select="#live" hx-swap="outerHTML" hx-disabled-elt="find button">

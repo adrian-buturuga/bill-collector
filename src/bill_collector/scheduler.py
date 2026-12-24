@@ -2,7 +2,8 @@
 
 Too often may get the owner blocked and never means missed bills, so: one check a day at a
 time of the account's own, a few retries after a temporary failure, distance from a provider
-that has refused us, and nothing for an account that waits for its owner.
+that has refused us, and nothing for an account that waits for its owner or whose provider is
+switched off.
 """
 
 import asyncio
@@ -16,7 +17,14 @@ from zoneinfo import ZoneInfo
 from bill_collector.connectors.base import ErrorCategory
 from bill_collector.connectors.registry import Registry
 from bill_collector.logs import SafeLogger
-from bill_collector.runner import PAUSED, AccountPausedError, KeepAlive, Refresh, Runner
+from bill_collector.runner import (
+    PAUSED,
+    AccountPausedError,
+    KeepAlive,
+    ProviderOffError,
+    Refresh,
+    Runner,
+)
 from bill_collector.storage.repo import Account, CheckRun, NotFoundError, Repo, RunOutcome
 
 _log = logging.getLogger(__name__)
@@ -286,7 +294,7 @@ class Scheduler:
         try:
             account = self._account(account_id)
             now = self._clock()
-            if account is None or account.state in PAUSED:
+            if account is None or not self._may_check(account):
                 return False
             runs = self._runs(account_id, now)
             if after_sign_in and self.held_until(account_id) is not None:
@@ -313,9 +321,12 @@ class Scheduler:
         return _cooling_down(account, self._runs(account_id, now), now, after_sign_in=True)
 
     def next_check(self, account_id: str) -> datetime | None:
-        """When the next check is expected, which is now if it is due, or ``None`` if paused."""
+        """When the next check is expected, which is now if it is due.
+
+        ``None`` if the account is paused or its provider is switched off.
+        """
         account = self._account(account_id)
-        if account is None or account.state in PAUSED:
+        if account is None or not self._may_check(account):
             return None
         now = self._clock()
         answer = _trusted(self._answers.get(account_id), now)
@@ -323,6 +334,9 @@ class Scheduler:
 
     def _account(self, account_id: str) -> Account | None:
         return next((a for a in self._repo.list_accounts() if a.id == account_id), None)
+
+    def _may_check(self, account: Account) -> bool:
+        return account.state not in PAUSED and self._registry.offers(account.connector)
 
     def _busy(self, account_id: str) -> bool:
         # The lock also covers what others do with the account, such as a sign-in.
@@ -348,6 +362,8 @@ class Scheduler:
         return until is not None and timedelta() < until - self._clock() <= _HOLD
 
     def _due(self, account: Account) -> Action | None:
+        if not self._registry.offers(account.connector):
+            return None
         try:
             now = self._clock()
             interval = self._interval(account)
@@ -368,11 +384,7 @@ class Scheduler:
             return None
 
     def _interval(self, account: Account) -> timedelta | None:
-        try:
-            return self._registry.get(account.connector).manifest.keep_alive
-        except KeyError:
-            # The check records that the connector is missing.
-            return None
+        return self._registry.get(account.connector).manifest.keep_alive
 
     def _runs(self, account_id: str, now: datetime) -> list[CheckRun]:
         """Enough of the latest runs to count every attempt the limits care about."""
@@ -403,8 +415,8 @@ class Scheduler:
                 result = await self._runner.keep_alive(account.id)
                 if result is not Refresh.SKIPPED:
                     self._answers[account.id] = (self._clock(), result)
-        except (AccountPausedError, NotFoundError):
-            # Paused or deleted since it was found to be due.
+        except (AccountPausedError, ProviderOffError, NotFoundError):
+            # Paused, switched off or deleted since it was found to be due.
             self._events.info("skipped", account=account.short_id, connector=account.connector)
         except Exception as error:
             self._held[account.id] = self._clock() + _HOLD

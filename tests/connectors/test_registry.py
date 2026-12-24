@@ -8,10 +8,9 @@ from pathlib import Path
 import pytest
 
 from bill_collector.connectors import registry
-from bill_collector.connectors.base import ErrorCategory
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector
-from bill_collector.runner import AccountPausedError, Runner
+from bill_collector.runner import ProviderOffError, Runner
 from bill_collector.storage.repo import AccountState, Repo, RunOutcome, open_database
 from bill_collector.vault import Vault
 
@@ -47,7 +46,9 @@ def test_only_the_chosen_real_providers_are_offered(example: Example) -> None:
         Registry(enable_simulated=True, providers=[]).get("example")
 
 
-def test_each_real_provider_is_listed_under_its_id() -> None:
+def test_each_real_provider_is_listed_under_its_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # One that is certainly there, so that this is checked while there is no other.
+    monkeypatch.setitem(registry.REAL, "example", Example)
     assert all(make().manifest.id == name for name, make in registry.REAL.items())
 
 
@@ -77,16 +78,15 @@ def test_a_switched_off_provider_is_not_contacted_and_loses_nothing(
     assert all(kept)
     used = (example.provider.logins, example.provider.refreshes, example.provider.fetches)
 
-    assert check() is RunOutcome.FAILED
+    runs = repo.list_runs(account, 10)
+    with pytest.raises(ProviderOffError):
+        check()
     assert (example.provider.logins, example.provider.refreshes, example.provider.fetches) == used
     assert stored() == kept
-    assert repo.list_runs(account, 1)[0].category == ErrorCategory.ACTION_REQUIRED
-    assert repo.list_accounts()[0].state is AccountState.ACTION_REQUIRED
+    assert repo.list_runs(account, 10) == runs
+    assert repo.list_accounts()[0].state is AccountState.OK
 
-    # Switched on again, it waits for its owner, whose sign-in ends the waiting.
-    with pytest.raises(AccountPausedError):
-        check("example")
-    repo.set_state(account, AccountState.OK)
+    # On again, it is checked without anyone signing in.
     assert check("example") is RunOutcome.OK
     assert vault.load(account, "credentials") == CREDENTIALS
     engine.dispose()

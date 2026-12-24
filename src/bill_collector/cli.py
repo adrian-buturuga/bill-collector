@@ -93,6 +93,15 @@ _NEW_KEY = 'A key file is made with "bill-collector create-key --out PATH".'
 _CONTAINER_STEPS = "The comments in compose.yaml give the steps for Docker."
 
 
+_AS_A_LIST = 'as a list: ["one", "two"].'
+# The settings that hold several values.
+_WRITTEN_AS = {
+    "allowed_hosts": _AS_A_LIST,
+    "trusted_proxies": _AS_A_LIST,
+    "providers": "as names with commas between them, or none.",
+}
+
+
 class Problem(Exception):
     """Something the owner can put right; the text says how and contains no secret."""
 
@@ -579,6 +588,20 @@ def _backup(args: argparse.Namespace) -> None:
 # The command line
 
 
+def _setting_hints(error: ValidationError | SettingsError) -> str:
+    """How to write the settings that are wrong, where that is not obvious."""
+    if isinstance(error, ValidationError):
+        wrong = {str(found["loc"][0]) for found in error.errors() if found["loc"]}
+    else:
+        # It only names the setting in its text.
+        wrong = {name for name in _WRITTEN_AS if f'"{name}"' in str(error)}
+    return "".join(
+        f" BILL_COLLECTOR_{name.upper()} is written {how}"
+        for name, how in _WRITTEN_AS.items()
+        if name in wrong
+    )
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         """Explain without the message, which repeats what was typed: maybe a password."""
@@ -661,8 +684,8 @@ def _run(args: argparse.Namespace) -> int:
         return 130
     except (ValidationError, SettingsError) as error:
         _complain(
-            f"{error}\nSettings are read from BILL_COLLECTOR_* environment variables. "
-            'A list is written as ["one", "two"].'
+            f"{error}\nSettings are read from BILL_COLLECTOR_* environment variables."
+            f"{_setting_hints(error)}"
         )
         return 2
     except VaultError as error:

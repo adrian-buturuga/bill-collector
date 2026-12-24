@@ -1,6 +1,6 @@
 """What the pages say about the data: groups, reasons and notices. No amounts are computed."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -72,6 +72,7 @@ NOTICES = {
     "account_busy": "notice.account_busy",
     "account_deleted": "notice.account_deleted",
     "check_not_now": "notice.check_not_now",
+    "check_off": "notice.check_off",
     "check_paused": "notice.check_paused",
     "check_started": "notice.check_started",
     "check_too_soon": "notice.check_too_soon",
@@ -224,18 +225,24 @@ def reasons(
     view: Overview,
     next_check: Callable[[str], datetime | None],
     clock: Callable[[], datetime],
+    switched_off: Set[str],
 ) -> list[str]:
     """Why the totals may not be the whole truth, in words.
 
     ``next_check`` tells when an account is checked next, or ``None`` if it waits for its owner.
+    ``switched_off`` holds the accounts whose provider is not offered.
     """
     accounts = _accounts(view)
-    refused = [account for account in accounts if account.last_error in REFUSALS]
+    off = [account for account in accounts if account.id in switched_off]
+    on = [account for account in accounts if account.id not in switched_off]
+    refused = [account for account in on if account.last_error in REFUSALS]
     found = _account_reasons(t, accounts) + _location_reasons(t, accounts)
+    if off:
+        found.append(t("reason.switched_off", accounts=_names(off)))
     found += _refusal_reasons(t, refused, next_check, clock)
     if view.unknown_bills:
         found.append(t.count("reason.unknown_bills", view.unknown_bills))
-    known = [account for account in accounts if account.last_success is not None]
+    known = [account for account in on if account.last_success is not None]
     waiting = [account for account in known if account.state is AccountState.NEW]
     fine = (AccountState.NEW, AccountState.OK)
     troubled = [a for a in known if a.state not in fine and a not in refused]
