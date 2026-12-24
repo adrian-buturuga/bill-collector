@@ -56,6 +56,10 @@ PPC and Engie are offered without any change. To try the program without a real 
 
 Keep the spaces in front of it.
 
+**Before you connect a real account, delete the simulated one:** open **Accounts** and choose
+**Delete account** under it. Removing the setting is not enough: the account stays, and its
+invented bills stay in your totals.
+
 To choose which real providers are offered, add `BILL_COLLECTOR_PROVIDERS` in the same place,
 with the same spaces in front, for example:
 
@@ -63,7 +67,8 @@ with the same spaces in front, for example:
       BILL_COLLECTOR_PROVIDERS: "ppc,engie"
 ```
 
-[Settings](install.md#settings) says what to write.
+[Settings](install.md#settings) says what to write. Before you add a real account, read
+[Connect PPC or Engie](connectors.md#connect-ppc-or-engie).
 
 ## 4. Start it
 

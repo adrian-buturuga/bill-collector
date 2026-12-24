@@ -11,7 +11,7 @@ updated as the program grows. It covers the connections to PPC Energie and Engie
 | The encryption key | system keychain or a file of its own | never in the data folder; access check on Linux |
 | Bills, addresses, household names | database | file permissions only; **not encrypted** |
 | The administrator password | database | Argon2 hash |
-| Sessions of the page | database, as hashes; cookie in the browser | `HttpOnly`, `SameSite=Strict`, end at sign-out and at a new password |
+| Sessions of the page | database, as hashes; cookie in the browser | `HttpOnly`, `SameSite=Strict`; end at sign-out, at a new password, after 12 hours without use and after 7 days |
 | Good standing at the providers | outside | limits on checks and sign-ins, no repeated sign-in after a refusal |
 | The published program | repository and image | pinned actions and images, scans, signed image |
 
@@ -142,8 +142,10 @@ gives comes back.
 
 Repeated wrong passwords or too many requests could lock the owner out at the provider.
 
-- One check a day, with a few retries after an outage. A refused or unclear sign-in pauses the
-  account until the owner acts.
+- One check a day. After an outage it is repeated up to three times within about an hour; after an
+  answer that was not understood, or not complete, once, 5 minutes later. A repeat sends the
+  password only if no sign-in still works, so a provider whose sign-in is down gets it four times
+  that morning. A refused or unclear sign-in pauses the account until the owner acts.
 - The password of an account is sent at most 3 times in 15 minutes and 8 times in 24 hours, and
   "Check now" works at most once in 15 minutes. After a provider refuses requests, nothing is
   sent to it automatically for at least 6 hours.

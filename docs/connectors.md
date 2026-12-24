@@ -49,10 +49,18 @@ twice as often, and its bills are counted twice.
 - It checks each account **once a day**, in the morning (06:00 to 09:00 Romanian time, unless you
   [change it](install.md#settings)). The provider's sign-in runs out after a while, so this
   usually means sending the password once a day.
+- **If the computer is off or the program is closed at that time,** the check is made as soon as
+  you start the program again. One check makes up for all the days missed. Nothing is checked
+  while the program is closed.
 - **Check now** does the same when you ask, at most once in 15 minutes.
-- If the provider does not answer, it tries again up to three times in the next hour or so. If
-  signing in is what fails, the password is sent each time: four times that morning. If the
-  provider refuses requests, it waits at least 6 hours.
+- **If the provider does not answer,** it tries again up to three more times within about an
+  hour.
+- **If the answer is not understood, or only part of it can be read,** it tries once more after
+  5 minutes, and then not until the next day.
+- **If the provider refuses requests,** it waits at least 6 hours.
+- On such a further try it sends the password again only if it has no sign-in that still works:
+  because signing in is what failed, or the sign-in ran out meanwhile. So while signing in at a
+  provider does not work, the password is sent four times that morning.
 - It never sends the password of an account more than 3 times in 15 minutes or 8 times in 24
   hours. It forgets this count when you restart it.
 
@@ -80,10 +88,10 @@ Something may be missing from the totals, or an amount is not known. So do not t
 | Reason | What to do |
 | --- | --- |
 | An account was never read in full | Look at **Health**. Sign in if it asks for that; otherwise wait for the next check. |
-| The last check could not read everything | Wait for the next check. If it lasts, compare with the provider's app. |
+| The last check could not read everything | It is tried once more after 5 minutes, then the next day. If it lasts, compare with the provider's app. |
 | No addresses were found | If you expect bills there, look in the provider's app. See [below](#things-to-know). |
 | Neither bills nor a balance for an address | Look in the provider's app. |
-| Some bills have an unknown amount | Look them up in the provider's app. Once one is paid, open its **Details** and choose **Mark as paid**. |
+| Some bills have an unknown amount | For a new PPC bill, [waiting is enough](#things-to-know). Otherwise look it up in the provider's app; once it is paid, open its **Details** and choose **Mark as paid**. |
 | The provider's balance is higher than the known bills | A bill or a fee may be missing. Look in the provider's app. |
 
 ### Old data
@@ -109,8 +117,11 @@ The provider gave a total for an address that does not match its bills. The tota
 
 ## Things to know
 
-- **"Paid" at PPC** means that a bill is no longer on PPC's list of unpaid documents. A bill
-  issued in the last three days that is not on that list shows as **Unknown** for that time.
+- **"Paid" at PPC** means that a bill is no longer on PPC's list of unpaid documents.
+- **"Paid" at Engie** means that Engie says that nothing is left to pay on the bill.
+- **A new PPC bill** that is not on the list of unpaid documents shows as **Unknown** until it
+  is more than three days old, and the totals say **Data incomplete** for those days. You need
+  to do nothing: wait.
 - **Several PPC addresses with the same payment code:** an unpaid document for which there is no
   bill yet may be shown at the wrong one of these addresses. It moves to the right one when its
   bill appears.
@@ -145,6 +156,10 @@ Set `BILL_COLLECTOR_ENABLE_SIMULATED` to `true` before you start the program.
 [Install](install.md#4-turn-on-the-invented-provider-if-you-want-to-try-first) and
 [Docker](docker.md#3-try-it-with-the-invented-provider-if-you-want) show how. The simulated
 providers send nothing anywhere. No bill in them is real.
+
+**Before you connect a real account, delete the simulated one:** open **Accounts** and choose
+**Delete account** under it. Turning the setting off is not enough: the account stays, and its
+invented bills stay in your totals.
 
 When you sign in to it:
 

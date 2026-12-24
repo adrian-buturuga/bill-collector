@@ -90,6 +90,10 @@ export BILL_COLLECTOR_ENABLE_SIMULATED=true
 
 This lasts until you close the terminal.
 
+**Before you connect a real account, delete the simulated one:** open **Accounts** and choose
+**Delete account** under it. Turning the setting off is not enough: the account stays, and its
+invented bills stay in your totals.
+
 ## 5. Start it
 
 Windows and Linux:
@@ -104,7 +108,7 @@ After a few seconds you see:
 Bill Collector is running. Its data is in ...
 Open http://localhost:8080/setup and enter this setup token:
 
-    (32 letters and digits)
+    (32 characters: letters, digits, - and _)
 ```
 
 Leave this window open. The program runs only while it is open.
@@ -116,15 +120,17 @@ Leave this window open. The program runs only while it is open.
 3. Choose **Create administrator**. You see the sign-in page.
 4. Type your new password and choose **Sign in**. You see the overview.
 5. Choose **Add a household**. Type a name, for example `Home`, and choose **Add a household**.
-6. Under **Add an account**, choose **PPC Energie** or **Engie Romania**, your household and a
-   name. Choose **Add and sign in**.
+6. Before you add a real account, read
+   [Connect PPC or Engie](connectors.md#connect-ppc-or-engie): what the program does with your
+   password, and how often it uses it. Then, under **Add an account**, choose **PPC Energie** or
+   **Engie Romania**, your household and a name. Choose **Add and sign in**.
 7. Type the email address and password of your account at that provider. Choose **Sign in**.
-   First read [Connect PPC or Engie](connectors.md#connect-ppc-or-engie).
 
 You see that the sign-in worked and a check was started. The **Overview** then shows your bills.
 
 To try the invented provider instead, choose **Simulated provider**, type any user name and
-password, and leave **Scenario** empty. Never type a real password there.
+password, and leave **Scenario** empty. Never type a real password there. Delete that account
+before you connect a real one, as said in step 4.
 
 ## 7. Stop it
 
