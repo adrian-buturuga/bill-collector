@@ -159,8 +159,8 @@ def _digits(row: Row, name: str) -> str:
     raise format_changed()
 
 
-def _account(row: Row, name: str) -> str:
-    """A contract account; it is a number in one answer and text in another."""
+def _unpadded(row: Row, name: str) -> str:
+    """A contract account or bill number; it may be a number in one answer and text in another."""
     return _digits(row, name).lstrip("0") or "0"
 
 
@@ -193,7 +193,7 @@ def _date(row: Row, name: str) -> date | None:
 
 
 def _bill(row: Row) -> BillFacts:
-    number = _digits(row, "invoice_number")
+    number = _unpadded(row, "invoice_number")
     return BillFacts(
         provider_bill_id=number,
         number=number,
@@ -236,7 +236,7 @@ def _places(data: Any) -> dict[str, _Place]:
         place = found.setdefault(key, _Place(label))
         place.partners.add(partner)
         contracts = _objects(row.get("cont_contract"))
-        place.accounts |= {_account(item, "contract_account_number") for item in contracts}
+        place.accounts |= {_unpadded(item, "contract_account_number") for item in contracts}
     if not found:
         raise format_changed()
     return found
@@ -251,7 +251,7 @@ async def _read_history(client: _Client, key: str, place: _Place, today: date) -
             "pa": partner,
         }
         for group in _objects(await client.read("GET", f"{_HISTORY}/{key}", params=params)):
-            place.accounts.add(_account(group, "contract_account_number"))
+            place.accounts.add(_unpadded(group, "contract_account_number"))
             place.bills += [_bill(row) for row in _objects(group.get("invoices"))]
 
 
@@ -272,7 +272,7 @@ async def _read_balance(client: _Client, places: dict[str, _Place]) -> _Balance:
     if not isinstance(data, dict):
         raise format_changed()
     bills = [
-        (_account(row, "contract_account"), _bill(row))
+        (_unpadded(row, "contract_account"), _bill(row))
         for group in _objects(data.get("invoices"))
         for row in _objects(group.get("invoices"))
     ]
@@ -323,10 +323,14 @@ def _owed(bill: BillFacts) -> bool:
     return bill.remaining is None or bill.remaining.minor > 0
 
 
-def _explains(bills: Iterable[BillFacts], total: Money) -> bool:
-    """Whether the amounts that are known to be unpaid add up to the total."""
+def _covers(bills: Iterable[BillFacts], total: Money) -> bool:
+    """Whether the amounts to pay that the bills name reach the total.
+
+    A lower total is a credit, such as an overpayment or a credit note; only a higher one can
+    hide a debt that no bill names.
+    """
     amounts = (bill.remaining.minor for bill in bills if bill.remaining is not None)
-    return sum(amount for amount in amounts if amount > 0) == total.minor
+    return total.minor <= sum(amount for amount in amounts if amount > 0)
 
 
 def _place_balance(
@@ -348,14 +352,8 @@ def _snapshot(places: dict[str, _Place], balance: _Balance) -> Snapshot:
     homeless = any(homes[key] is None and _owed(bill) for key, bill in bills.items())
     single = len(places) == 1
     complete = not (homeless or balance.pending)
-    complete = complete and (single or _explains(bills.values(), balance.total))
+    complete = complete and (single or _covers(bills.values(), balance.total))
     unknown = any(bill.remaining is None for bill in bills.values())
-    if homeless:
-        # A debt that has no address may be any of these, so none is said to be paid.
-        bills = {
-            key: bill if _owed(bill) else replace(bill, remaining=None)
-            for key, bill in bills.items()
-        }
     found: dict[str, list[BillFacts]] = {key: [] for key in places}
     for key, bill in bills.items():
         home = homes[key]

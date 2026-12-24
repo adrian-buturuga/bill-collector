@@ -241,6 +241,18 @@ def test_parse_json() -> None:
     assert parse_json(httpx.Response(200, content=b"null")) is None
 
 
+@pytest.mark.parametrize(
+    "body",
+    [b'{"private": 1, "private": 1}', b'[{"a": {"unpaid": "private", "unpaid": 0}}]'],
+    ids=["top", "nested"],
+)
+def test_parse_json_refuses_a_key_named_twice(body: bytes) -> None:
+    with pytest.raises(ConnectorError) as caught:
+        parse_json(httpx.Response(200, content=body))
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED
+    assert "private" not in "".join(traceback.format_exception(caught.value))
+
+
 @pytest.mark.parametrize("body", [b"<html>private</html>", b"\xff\xfeprivate", b""])
 def test_parse_json_leaves_the_content_out(body: bytes) -> None:
     with pytest.raises(ConnectorError) as caught:

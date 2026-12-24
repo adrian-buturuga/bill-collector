@@ -22,9 +22,11 @@ from test_engie import (
 
 from bill_collector import runner as runner_module
 from bill_collector.connectors.base import ErrorCategory
+from bill_collector.domain.money import Money
 from bill_collector.overview import Completeness, Dismissal, dismissal_mark, stop_counting
 from bill_collector.runner import AccountPausedError
 from bill_collector.storage.repo import AccountState, Repo, RunOutcome, open_database
+from bill_collector.web.present import due_text
 
 OWED = {"RON": 10_000}
 NOTHING: dict[str, int] = {}
@@ -252,11 +254,74 @@ def test_a_debt_of_no_address_pays_nothing(world: World) -> None:
     world.provider.owe((9999, unpaid(7)))
     for _ in range(3):
         assert world.check() is RunOutcome.PARTIAL
-        assert world.owed() == OWED
-    # The new bill says 0, but it may be the one that has no address.
-    [new] = [item for item in world.repo.list_bills() if item.provider_bill_id == "910002"]
-    assert new.remaining is None
-    assert world.overview().completeness is not Completeness.COMPLETE
+        # Engie says that both bills are paid; the debt that has no address may still be owed.
+        assert world.owed() == NOTHING
+        assert world.overview().completeness is Completeness.INCOMPLETE
+    assert {item.remaining for item in world.repo.list_bills()} == {Money(0, "RON")}
+
+
+@pytest.mark.parametrize("addresses", [1, 2])
+def test_only_paid_bills_beside_a_debt_of_no_address(world: World, addresses: int) -> None:
+    world.provider.addresses = [address(number) for number in range(1, addresses + 1)]
+    world.provider.history = {1: [bill(1)]}
+    step(world, NOTHING)
+    world.provider.history = {1: [bill(1), bill(2)]}
+    world.provider.owe((9999, unpaid(7)))
+    assert world.check() is RunOutcome.PARTIAL
+    overview = world.overview()
+    assert overview.completeness is Completeness.INCOMPLETE
+    assert due_text(overview.total, overview.completeness) != "data.nothing_to_pay"
+    # The bill that is new says 0 like the old one, and nothing about them is unknown.
+    assert {item.remaining for item in world.repo.list_bills()} == {Money(0, "RON")}
+    assert not overview.total.unknown_bills
+    world.provider.owe()
+    step(world, NOTHING)
+
+
+def two_addresses_settled(world: World) -> None:
+    """Both addresses have nothing to pay; the first one has a paid bill."""
+    world.provider.history = {1: [bill(1)]}
+    step(world, NOTHING)
+
+
+def test_an_overpayment_is_no_missing_debt(world: World) -> None:
+    two_addresses_settled(world)
+    world.provider.total = "-50.00"
+    for days_later in (1, 3, 30):
+        step(world, NOTHING, days=days_later)
+    assert world.places()["2"].balance == Money(0, "RON")
+    # A new bill counts in full; the credit is not taken off it.
+    world.provider.history[1] = [bill(1), unpaid(2)]
+    world.provider.owe((8001, unpaid(2)))
+    world.provider.total = "50.00"
+    step(world, OWED)
+
+
+def test_a_listed_credit_note_is_no_missing_debt(world: World) -> None:
+    note = bill(3, total="-50.00", unpaid="-50.00")
+    world.provider.history = {1: [unpaid(1), note]}
+    world.provider.owe((8001, unpaid(1)), (8001, note))
+    for days_later in (1, 3, 30):
+        step(world, OWED, days=days_later)
+    assert world.places()["2"].balance == Money(0, "RON")
+
+
+def test_a_fee_that_no_bill_names_stays_incomplete(world: World) -> None:
+    two_addresses_settled(world)
+    world.provider.total = "12.00"
+    for days_later in (1, 3, 30):
+        assert world.check(days=days_later) is RunOutcome.PARTIAL
+        assert world.owed() == NOTHING
+        assert world.overview().completeness is Completeness.INCOMPLETE
+    world.provider.total = None
+    step(world, NOTHING)
+
+
+def test_a_credit_at_the_very_first_check(world: World) -> None:
+    world.provider.total = "-50.00"
+    for days_later in (1, 1, 30):
+        step(world, NOTHING, days=days_later)
+    assert {view.balance for view in world.places().values()} == {Money(0, "RON")}
 
 
 def test_an_amount_that_is_left_out_is_not_paid(world: World) -> None:
@@ -275,12 +340,12 @@ def test_an_amount_that_is_left_out_is_not_paid(world: World) -> None:
         httpx.Response(500, json={"error": True, "description": "wrong password"}),
         httpx.Response(500, text="wrong password"),
         httpx.Response(500, html="wrong password"),
+        httpx.Response(400, json={"error": True, "description": "wrong password"}),
+        httpx.Response(422, json={"error": True, "description": "wrong password"}),
     ],
-    ids=["json", "text", "labelled text"],
+    ids=["500 json", "500 text", "500 labelled text", "400", "422"],
 )
-def test_a_password_answered_with_500_and_a_message_is_sent_once(
-    world: World, response: httpx.Response
-) -> None:
+def test_a_refused_password_is_sent_once(world: World, response: httpx.Response) -> None:
     world.override = lambda request: response
     assert world.check() is RunOutcome.FAILED
     for _ in range(3):

@@ -245,6 +245,13 @@ async def send(
     return response
 
 
+def _each_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("an object names a key twice")
+    return found
+
+
 def _not_a_number(name: str) -> None:
     raise ValueError("NaN and infinity are not JSON")
 
@@ -252,9 +259,12 @@ def _not_a_number(name: str) -> None:
 def parse_json(response: httpx.Response) -> Any:
     """The body as JSON; anything else means the provider's format changed.
 
-    Fractions are read as :class:`~decimal.Decimal`, so that no amount becomes a float.
+    Fractions are read as :class:`~decimal.Decimal`, so that no amount becomes a float. An
+    object that names a key twice is refused: one of the two values would be lost.
     """
     try:
-        return response.json(parse_float=Decimal, parse_constant=_not_a_number)
+        return response.json(
+            parse_float=Decimal, parse_constant=_not_a_number, object_pairs_hook=_each_once
+        )
     except (ValueError, ArithmeticError, RecursionError):
         raise _unreadable("not_json") from None

@@ -597,8 +597,8 @@ def test_an_unpaid_bill_of_no_address(unpaid: str | None) -> None:
     snapshot = read(change)
     assert not snapshot.complete
     assert "910099" not in bills_of(snapshot)
-    # No bill is said to be paid, and no address to owe nothing.
-    assert {item.remaining for item in bills_of(snapshot).values()} == {None, ron(10005)}
+    # What Engie says of each other bill stays, but no address is said to owe nothing.
+    assert {item.remaining for item in bills_of(snapshot).values()} == {ron(0), ron(10005)}
     assert balances(snapshot) == [None, None]
 
 
@@ -634,8 +634,8 @@ def test_an_address_without_bills_owes_nothing_if_the_total_is_explained() -> No
     assert balances(snapshot) == [None, ron(0)]
 
 
-@pytest.mark.parametrize("total", ["100.06", "100.00", "0.00", "-1.00"])
-def test_a_total_that_the_bills_do_not_add_up_to(total: str) -> None:
+@pytest.mark.parametrize("total", ["100.06", "999.00"])
+def test_a_total_higher_than_the_bills_name(total: str) -> None:
     def change(provider: Provider) -> None:
         provider.history[2] = []
         provider.total = total
@@ -644,6 +644,45 @@ def test_a_total_that_the_bills_do_not_add_up_to(total: str) -> None:
     assert not snapshot.complete
     assert balances(snapshot) == [None, None]
     assert bills_of(snapshot)["910002"].remaining == ron(10005)
+
+
+@pytest.mark.parametrize("total", ["100.05", "100.00", "0.00", "-50.00"])
+def test_a_total_that_hides_no_debt(total: str) -> None:
+    def change(provider: Provider) -> None:
+        provider.history[2] = []
+        provider.total = total
+
+    snapshot = read(change)
+    assert snapshot.complete
+    assert balances(snapshot) == [None, ron(0)]
+
+
+def test_credits_do_not_count_among_the_amounts_named() -> None:
+    def change(provider: Provider) -> None:
+        provider.history = {1: [invoice(1, unpaid="100.00"), invoice(2, unpaid="-50.00")], 2: []}
+        provider.owe()
+        provider.total = "100.01"
+
+    assert not read(change).complete
+
+
+@pytest.mark.parametrize("padded", ["0910001", "000910001"])
+def test_a_bill_number_is_the_same_with_leading_zeros(padded: str) -> None:
+    def change(provider: Provider) -> None:
+        provider.history = {1: [invoice(1, invoice_number=padded)], 2: [invoice(1)]}
+        provider.owe()
+
+    snapshot = read(change)
+    assert placed(snapshot) == [["910001"], []]
+
+
+def test_a_key_named_twice_is_not_read() -> None:
+    body = (
+        '{"error": false, "errors": [], "data": '
+        '{"total": "100.00", "total": "0.00", "invoices": [], "pending": []}}'
+    )
+    response = httpx.Response(200, content=body, headers={"content-type": "application/json"})
+    assert replacing(DETAILS, response)() is ErrorCategory.FORMAT_CHANGED
 
 
 def test_an_unknown_amount_allows_no_balance_of_zero() -> None:
