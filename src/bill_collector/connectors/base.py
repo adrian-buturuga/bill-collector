@@ -36,7 +36,11 @@ class Field:
 
 @dataclass(frozen=True, slots=True)
 class Manifest:
-    """What a connector is, which hosts it may reach and what it needs."""
+    """What a connector is, which hosts it may reach and what it needs.
+
+    ``unique_bill_ids`` says that the provider never gives two bills of an account the same ID,
+    so that a bill named at another address is the same one, moved.
+    """
 
     id: str
     name: str
@@ -44,6 +48,7 @@ class Manifest:
     fields: tuple[Field, ...]
     interactive_login: bool = False
     keep_alive: timedelta | None = None
+    unique_bill_ids: bool = False
 
 
 @dataclass(frozen=True, slots=True)

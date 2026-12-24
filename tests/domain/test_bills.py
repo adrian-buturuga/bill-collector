@@ -487,3 +487,51 @@ def test_a_changed_bill_brings_the_other_unknown_totals_into_the_comparison(
 def test_without_a_changed_bill_unknown_totals_are_not_compared() -> None:
     bills = [(unsaid("a", 250), False), (unsaid("b", 150), False)]
     assert not location_breakdown(bills, Money(100, "RON"), T).amounts.incomplete
+
+
+def owing(bill_id: str, remaining: int, *, currency: str = "RON") -> BillFacts:
+    return replace(bill(remaining, T, currency=currency), provider_bill_id=bill_id)
+
+
+@pytest.mark.parametrize(
+    ("balance", "kept", "unlisted", "mismatch"),
+    [
+        (0, (), (), False),
+        (-5, (), (), False),
+        (299, (), (), False),
+        # One of the amounts is as old as the balance may be.
+        (0, ("a",), (), True),
+        (0, (), ("b",), True),
+        # A higher balance still says that something may be missing.
+        (301, (), (), True),
+    ],
+)
+def test_a_kept_balance_says_nothing_about_newer_amounts(
+    balance: int, kept: tuple[str, ...], unlisted: tuple[str, ...], mismatch: bool
+) -> None:
+    bills = [(owing("a", 100), False), (owing("b", 200), False)]
+    amounts = location_breakdown(
+        bills,
+        Money(balance, "RON"),
+        T,
+        balance_is_kept=True,
+        kept_bills=kept,
+        unlisted_bills=unlisted,
+    )
+    assert amounts.amounts.mismatch is mismatch
+    assert amounts.balance_used is mismatch
+    assert amounts.amounts.due_now == {"RON": 300}
+
+
+def test_a_new_balance_below_the_amounts_is_a_contradiction() -> None:
+    assert location_amounts([(owing("a", 100), False)], Money(0, "RON"), T).mismatch
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_an_old_amount_that_is_not_compared_does_not_matter(marked: bool) -> None:
+    other = owing("b", 50) if marked else owing("b", 50, currency="EUR")
+    bills = [(owing("a", 100), False), (other, marked)]
+    breakdown = location_breakdown(
+        bills, Money(0, "RON"), T, balance_is_kept=True, kept_bills={"b"}
+    )
+    assert not breakdown.amounts.mismatch

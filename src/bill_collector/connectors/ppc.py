@@ -390,6 +390,7 @@ class PpcConnector:
             Field("username", "connector.ppc.username", secret=False),
             Field("password", "connector.ppc.password", secret=True),
         ),
+        unique_bill_ids=True,
     )
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:

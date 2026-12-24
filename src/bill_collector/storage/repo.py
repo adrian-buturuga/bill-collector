@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
@@ -524,6 +525,63 @@ def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now
     )
 
 
+def _claim(row: RowMapping) -> tuple[int, int]:
+    """How much of a debt a stored bill stands for; the higher, the more would be lost."""
+    if row["manual_paid_at"] is not None:
+        return 1, 0
+    remaining = row["remaining_minor"]
+    if remaining is None:
+        return (0, 0) if row["explicitly_paid"] else (2, 0)
+    return (3, remaining) if remaining > 0 else (0, 0)
+
+
+def _move_bills(
+    connection: Connection, account_id: str, placed: Sequence[tuple[str, LocationFacts]]
+) -> None:
+    """Bring every reported bill that is stored elsewhere to the location that names it.
+
+    It stays where the report lists it as well. Of two stored copies one remains: the one that
+    claims most, then the one with the higher total, the later report, or the one there already.
+    """
+    listed: defaultdict[str, set[str]] = defaultdict(set)
+    for location_id, item in placed:
+        for facts in item.bills:
+            listed[facts.provider_bill_id].add(location_id)
+    for location_id, item in placed:
+        for facts in item.bills:
+            key = facts.provider_bill_id
+            _move_bill(connection, account_id, location_id, key, listed[key] - {location_id})
+
+
+def _move_bill(
+    connection: Connection, account_id: str, target: str, provider_bill_id: str, stays: set[str]
+) -> None:
+    query = (
+        select(bill)
+        .join(location)
+        .where(
+            location.c.account_id == account_id,
+            bill.c.provider_bill_id == provider_bill_id,
+            bill.c.location_id.not_in(stays),
+        )
+    )
+    copies = connection.execute(query).mappings().all()
+    if not copies:
+        return
+    kept = max(
+        copies,
+        key=lambda row: (
+            _claim(row),
+            -1 if row["total_minor"] is None else row["total_minor"],
+            row["last_seen"],
+            row["location_id"] == target,
+        ),
+    )
+    others = [row["id"] for row in copies if row["id"] != kept["id"]]
+    connection.execute(delete(bill).where(bill.c.id.in_(others)))
+    connection.execute(update(bill).where(bill.c.id == kept["id"]).values(location_id=target))
+
+
 def _upsert_secret(connection: Connection, record: SecretRecord) -> None:
     _require(connection, account, record.account_id)
     changed = {"sealed": record.sealed, "updated_at": record.updated_at}
@@ -677,12 +735,18 @@ class Repo:
             _change_one(connection, statement, "location")
 
     def save_locations(
-        self, account_id: str, items: Sequence[LocationFacts], now: datetime
+        self,
+        account_id: str,
+        items: Sequence[LocationFacts],
+        now: datetime,
+        *,
+        unique_bill_ids: bool = False,
     ) -> None:
         """Store what a provider reported, all or nothing.
 
         Locations and bills that are not reported keep their last state, and so do the
-        balance, amounts and dates that a report leaves out.
+        balance, amounts and dates that a report leaves out. With ``unique_bill_ids`` a bill
+        named at a location and no longer at the one where it is stored moves there.
         """
         require_aware(now)
         _require_unique((item.provider_location_id for item in items), "location")
@@ -690,8 +754,10 @@ class Repo:
             _require_unique((facts.provider_bill_id for facts in item.bills), "bill")
         with self._writer.begin() as connection:
             _require(connection, account, account_id)
-            for item in items:
-                location_id = _upsert_location(connection, account_id, item, now)
+            placed = [(_upsert_location(connection, account_id, item, now), item) for item in items]
+            if unique_bill_ids:
+                _move_bills(connection, account_id, placed)
+            for location_id, item in placed:
                 for facts in item.bills:
                     _upsert_bill(connection, location_id, facts, now)
 

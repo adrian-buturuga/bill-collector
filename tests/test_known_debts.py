@@ -156,7 +156,29 @@ class Silent:
         return Check(self.after, places, complete=True)
 
 
-type Step = Check | Again | Mark | Stop | CountAgain | Drop | Back | Silent
+@dataclass(frozen=True)
+class Move:
+    """The last answer with the bills of one address listed under the other one."""
+
+    after: timedelta
+    which: int
+    complete: bool
+    remaining: Money | None
+
+    def following(self, last: Check) -> Check:
+        source, target = LOCATIONS[self.which], LOCATIONS[1 - self.which]
+        places = {place.provider_location_id: place for place in last.locations or ()}
+        gone = places.get(source, LocationFacts(source, source, ()))
+        there = places.get(target, LocationFacts(target, target, ()))
+        moved = tuple(replace(item, remaining=self.remaining) for item in gone.bills)
+        names = {item.provider_bill_id for item in moved}
+        others = tuple(item for item in there.bills if item.provider_bill_id not in names)
+        places[source] = replace(gone, bills=())
+        places[target] = replace(there, bills=(*others, *moved))
+        return Check(self.after, tuple(places.values()), self.complete)
+
+
+type Step = Check | Again | Mark | Stop | CountAgain | Drop | Back | Silent | Move
 
 
 type Standing = Money | Literal["paid"] | None
@@ -298,6 +320,23 @@ class LocationHistory:
             history = self.bills.setdefault(item.provider_bill_id, BillHistory())
             history.reports.append(item)
             history.times.append(now)
+
+    @property
+    def says_nothing_of_newer_amounts(self) -> bool:
+        """Whether the balance is below what is owed, and older than every amount in that."""
+        if not self.balances or self.balances[-1][1] == self.reported:
+            return False
+        money = self.balances[-1][0]
+        owing = (
+            item
+            for item in self.open_bills
+            if item.owed and item.owed.minor and item.owed.currency == money.currency
+        )
+        current = all(
+            item.times[-1] == self.reported and item.reports[-1].remaining is not None
+            for item in owing
+        )
+        return current and max(money.minor, 0) < self.owed(money.currency)
 
     @property
     def open_bills(self) -> list[BillHistory]:
@@ -545,6 +584,46 @@ def again(**changes: Money | None) -> Again:
     return Again(DAY, True, changes, paid=False)
 
 
+def claim(history: BillHistory) -> tuple[int, int]:
+    """How much of a debt the stored copy of a bill stands for, for choosing between two."""
+    if history.is_marked:
+        return 1, 0
+    if history.is_unknown:
+        return 2, 0
+    left = history.owed.minor if history.owed else 0
+    return (3, left) if left > 0 else (0, 0)
+
+
+def preference(history: BillHistory, there: bool) -> tuple[tuple[int, int], int, datetime, bool]:
+    """Which of two stored copies remains: see :func:`move_bills`."""
+    total = named_total(history.reports)
+    return claim(history), -1 if total is None else total.minor, history.times[-1], there
+
+
+def move_bills(known: dict[str, LocationHistory], report: Sequence[LocationFacts]) -> None:
+    """A bill named at an address and no longer at its old one is the same bill, moved.
+
+    Of two copies, one remains: the one that claims most, then the one with the higher total,
+    then the one reported last, then the one already there.
+    """
+    listed: dict[str, set[str]] = {}
+    for place in report:
+        for item in place.bills:
+            listed.setdefault(item.provider_bill_id, set()).add(place.provider_location_id)
+    for place in report:
+        target = place.provider_location_id
+        for item in place.bills:
+            key = item.provider_bill_id
+            copies = [
+                (name, known[name].bills.pop(key))
+                for name in sorted(known)
+                if key in known[name].bills and (name == target or name not in listed[key])
+            ]
+            if copies:
+                _, kept = max(copies, key=lambda copy: preference(copy[1], copy[0] == target))
+                known.setdefault(target, LocationHistory()).bills[key] = kept
+
+
 def total_of(view: LocationView, currency: str) -> int:
     amounts = view.amounts
     return amounts.due_now.get(currency, 0) + amounts.upcoming.get(currency, 0)
@@ -568,6 +647,11 @@ def assert_debts_are_told(known: LocationHistory, view: LocationView, account: A
             assert total == owed
     if view.amounts.incomplete:
         assert known.may_be_incomplete()
+    # A balance below what is owed contradicts it, unless all of that was said since.
+    if known.balances:
+        money = known.balances[-1][0]
+        if max(money.minor, 0) < known.owed(money.currency):
+            assert view.amounts.mismatch != known.says_nothing_of_newer_amounts
     # A warning about the balance needs a reason: the marks explain it up to their amounts.
     if view.amounts.mismatch:
         money = known.balances[-1][0]
@@ -603,6 +687,9 @@ def assert_ages_are_told(
     assert view.balance_from == (None if given == known.reported else given)
     if view.balance_from is not None and view.balance_counted is not None:
         counted.append(view.balance_from)
+    # Such a balance does not make anything old either.
+    if known.says_nothing_of_newer_amounts:
+        assert view.old_since == min((at for at in counted if now - at > LIMIT), default=None)
     if any(now - at > LIMIT for at in counted):
         assert account.completeness is not Completeness.COMPLETE
 
@@ -725,6 +812,51 @@ def test_a_debt_leaves_the_totals_only_by_a_dismissal(world: World, sequence: li
     play(world, sequence)
 
 
+moves = st.builds(Move, waits, either, st.booleans(), st.sampled_from(LEFT))
+movements = st.one_of(
+    checks,
+    moves,
+    moves,
+    moves,
+    agains,
+    st.builds(Mark, st.integers(0, 5), st.sampled_from([True, True, False])),
+    st.builds(Silent, waits),
+    st.builds(Drop, waits, either),
+    stops,
+)
+
+
+@settings(deadline=None, max_examples=300)
+# Marked, then named at the other address without what is left of it.
+@example([first(OWES), Mark(0, True), Move(DAY, 0, True, None)])
+# Listed at both, then only at one: a copy that owes and one that is paid.
+@example(
+    [
+        Check(
+            DAY,
+            (
+                LocationFacts("one", "one", (OWES,)),
+                LocationFacts("two", "two", (replace(OWES, remaining=ron(0)),)),
+            ),
+            complete=True,
+        ),
+        Check(
+            DAY,
+            (
+                LocationFacts("one", "one", ()),
+                LocationFacts("two", "two", (replace(OWES, remaining=None),)),
+            ),
+            complete=True,
+        ),
+    ]
+)
+# An address that owed nothing gets a bill, and says nothing of its balance any more.
+@example([first(balance=ron(0)), first(OWES), again(), Again(timedelta(days=3), True, {}, False)])
+@given(sequence=st.lists(movements, min_size=3, max_size=10))
+def test_a_bill_that_moves_is_counted_once(world: World, sequence: list[Step]) -> None:
+    play(world, sequence, unique=True)
+
+
 def decide(world: World, known: dict[str, LocationHistory], step: Stop | CountAgain) -> None:
     """Let the owner stop counting something, or count it again."""
     if not known:
@@ -774,8 +906,12 @@ def assert_shown(
     assert_certainty(counted, bool(known), overview, last_success, world.now)
 
 
-def play(world: World, sequence: list[Step]) -> None:
-    """Go through the steps and compare the overview with the model after each."""
+def play(world: World, sequence: list[Step], *, unique: bool = False) -> None:
+    """Go through the steps and compare the overview with the model after each.
+
+    ``unique`` says that the provider's bill IDs are its own, whatever the address.
+    """
+    world.provider.manifest = replace(Provider.manifest, unique_bill_ids=unique)
     known: dict[str, LocationHistory] = {}
     last_success: datetime | None = None
     last = Check(timedelta(), (), complete=True)
@@ -791,6 +927,8 @@ def play(world: World, sequence: list[Step]) -> None:
                 world.now += check.after
                 world.provider.current = check
                 asyncio.run(world.runner.check(account_id))
+                if unique:
+                    move_bills(known, check.locations or ())
                 for report in check.locations or ():
                     place = known.setdefault(report.provider_location_id, LocationHistory())
                     place.hear(report, world.now)

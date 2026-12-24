@@ -506,6 +506,9 @@ def _location(
         kept_bills={bill.provider_bill_id for bill in bills if bill.remaining_from},
         balance_is_kept=counted.balance_from is not None,
         changed_bills={bill.provider_bill_id for bill in bills if bill.total_changed_at},
+        unlisted_bills={
+            bill.provider_bill_id for bill in bills if bill.last_seen != location.balance_at
+        },
     )
     stale = location.balance_at is None or _is_stale(location.balance_at, now)
     view = LocationView(

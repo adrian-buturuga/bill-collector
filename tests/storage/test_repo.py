@@ -28,6 +28,7 @@ from bill_collector.storage import repo as repo_module
 from bill_collector.storage.repo import (
     Account,
     AccountState,
+    Bill,
     DuplicateIdError,
     HouseholdInUseError,
     NotFoundError,
@@ -1115,3 +1116,93 @@ def test_a_later_check_whose_end_tells_nothing_unproves_it(
         repo.finish_run(run, RunOutcome.FAILED, None, 0, LATER)
     checked(repo, account, LATER + timedelta(hours=1))
     assert repo.read_records().full_reports == {account.id: LATER + timedelta(hours=1)}
+
+
+# --- a bill that the provider now names at another address ---
+
+
+def moved(repo: Repo, account: Account, *items: LocationFacts, now: datetime = LATER) -> None:
+    repo.save_locations(account.id, items, now, unique_bill_ids=True)
+
+
+def held(repo: Repo) -> dict[tuple[str, str], Bill]:
+    places = {item.id: item.provider_location_id for item in repo.list_locations()}
+    return {(places[item.location_id], item.provider_bill_id): item for item in repo.list_bills()}
+
+
+def test_a_moved_bill_keeps_its_history_and_mark(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(bill(remaining=ron(100))), at(location="loc2"), now=NOW)
+    before = held(repo)["loc1", "b1"]
+    repo.set_manual_paid(before.id, True, NOW)
+    moved(repo, account, at(), at(bill(remaining=ron(100)), location="loc2"))
+    assert list(held(repo)) == [("loc2", "b1")]
+    after = held(repo)["loc2", "b1"]
+    assert (after.id, after.first_seen, after.last_seen) == (before.id, NOW, LATER)
+    assert after.manual_paid_at == NOW
+
+
+def test_the_usual_rules_apply_to_a_moved_bill(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(bill(remaining=ron(100))), now=NOW)
+    moved(repo, account, at(bill(remaining=None), location="loc2"))
+    kept = held(repo)["loc2", "b1"]
+    assert (kept.remaining, kept.remaining_from) == (ron(100), NOW)
+    raised = replace(bill(remaining=None), total=ron(20_000))
+    moved(repo, account, at(raised), now=LATER + timedelta(days=1))
+    back = held(repo)["loc1", "b1"]
+    assert (back.remaining, back.total_changed_at) == (None, LATER + timedelta(days=1))
+
+
+def test_a_bill_also_listed_at_its_old_address_stays(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(bill()), now=NOW)
+    moved(repo, account, at(bill()), at(bill(), location="loc2"))
+    assert sorted(held(repo)) == [("loc1", "b1"), ("loc2", "b1")]
+
+
+def test_without_unique_ids_nothing_moves(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at(bill())], NOW)
+    repo.save_locations(account.id, [at(), at(bill(), location="loc2")], LATER)
+    assert sorted(held(repo)) == [("loc1", "b1"), ("loc2", "b1")]
+
+
+def test_a_bill_of_another_account_does_not_move(repo: Repo, account: Account) -> None:
+    other = repo.add_account(account.household_id, "simulated", "Other")
+    moved(repo, other, at(bill()), now=NOW)
+    moved(repo, account, at(bill(), location="loc2"))
+    assert sorted(held(repo)) == [("loc1", "b1"), ("loc2", "b1")]
+
+
+OPEN, NOTHING, UNSAID = ron(100), ron(0), None
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "marked", "left"),
+    [
+        # Nothing is said this time, so what is stored decides.
+        (OPEN, NOTHING, None, (ron(100), False)),
+        (NOTHING, OPEN, None, (ron(100), False)),
+        (ron(50), OPEN, None, (ron(100), False)),
+        (OPEN, UNSAID, None, (ron(100), False)),
+        (UNSAID, NOTHING, None, (None, False)),
+        (OPEN, NOTHING, "loc1", (ron(100), True)),
+        (OPEN, OPEN, "loc1", (ron(100), False)),
+        (OPEN, OPEN, "loc2", (ron(100), False)),
+        (UNSAID, OPEN, "loc2", (None, False)),
+    ],
+)
+def test_of_two_stored_copies_the_one_that_claims_most_remains(
+    repo: Repo,
+    account: Account,
+    first: Money | None,
+    second: Money | None,
+    marked: str | None,
+    left: tuple[Money | None, bool],
+) -> None:
+    """Two copies exist only from before the IDs were known to be unique."""
+    items = [at(bill(remaining=first)), at(bill(remaining=second), location="loc2")]
+    repo.save_locations(account.id, items, NOW)
+    if marked:
+        repo.set_manual_paid(held(repo)[marked, "b1"].id, True, NOW)
+    moved(repo, account, at(), at(bill(), location="loc2"))
+    [(where, stored)] = held(repo).items()
+    assert where == ("loc2", "b1")
+    assert (stored.remaining, stored.manual_paid_at is not None) == left

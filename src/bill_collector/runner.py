@@ -304,7 +304,7 @@ class Runner:
         """Fetch and store, turning every failure into what to record."""
         try:
             snapshot = await self._fetch(account, connector, ctx)
-            return self._store(account.id, snapshot)
+            return self._store(account.id, connector, snapshot)
         except ConnectorError as error:
             return _failed(category_of(error))
         except _LoginLimitError:
@@ -387,8 +387,11 @@ class Runner:
             self._attempts.succeed(account_id)
         return result
 
-    def _store(self, account_id: str, snapshot: Snapshot) -> _Result:
-        self._repo.save_locations(account_id, snapshot.locations, self._clock())
+    def _store(self, account_id: str, connector: Connector, snapshot: Snapshot) -> _Result:
+        unique = connector.manifest.unique_bill_ids
+        self._repo.save_locations(
+            account_id, snapshot.locations, self._clock(), unique_bill_ids=unique
+        )
         bills = sum(len(location.bills) for location in snapshot.locations)
         # No address at all is more likely the provider's trouble, or ours, than the truth.
         if not snapshot.locations or not snapshot.complete:
