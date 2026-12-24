@@ -1,8 +1,9 @@
 """Whatever happens during the checks, a debt the provider has reported is never lost.
 
 Random sequences of checks go through the runner and the database. The test keeps nothing but
-the raw reports and the owner's marks. What is known is worked out from all of them each time,
-without a state that is carried along as in the database, and the overview is compared with it.
+the raw reports, the owner's marks and what the owner asked to stop counting. What is known is
+worked out from all of them each time, without a state that is carried along as in the database,
+and the overview is compared with it.
 """
 
 import asyncio
@@ -37,12 +38,15 @@ from bill_collector.domain.money import Money
 from bill_collector.overview import (
     AccountView,
     Completeness,
+    Dismissal,
     LocationView,
     Overview,
     build_overview,
+    dismissal_mark,
+    stop_counting,
 )
 from bill_collector.runner import Runner
-from bill_collector.storage.repo import Repo, open_database
+from bill_collector.storage.repo import Dismissed, Repo, open_database
 from bill_collector.vault import Vault
 from bill_collector.web.present import due_text
 
@@ -68,6 +72,21 @@ class Mark:
 
     which: int
     paid: bool
+
+
+@dataclass(frozen=True)
+class Stop:
+    """The owner asks to stop counting a known address or its balance, allowed or not."""
+
+    which: int
+    what: Dismissed
+
+
+@dataclass(frozen=True)
+class CountAgain:
+    """The owner takes that back."""
+
+    which: int
 
 
 @dataclass(frozen=True)
@@ -99,7 +118,45 @@ class Again:
         return Check(self.after, locations, self.complete)
 
 
-type Step = Check | Again | Mark
+@dataclass(frozen=True)
+class Drop:
+    """A check that reads everything and no longer finds one of the addresses."""
+
+    after: timedelta
+    which: int
+
+    def following(self, last: Check) -> Check:
+        name, other = LOCATIONS[self.which], LOCATIONS[1 - self.which]
+        kept = tuple(p for p in last.locations or () if p.provider_location_id != name)
+        return Check(self.after, kept or (LocationFacts(other, other, ()),), complete=True)
+
+
+@dataclass(frozen=True)
+class Back:
+    """The last answer with one address reported as given here."""
+
+    after: timedelta
+    place: LocationFacts
+    complete: bool
+
+    def following(self, last: Check) -> Check:
+        name = self.place.provider_location_id
+        others = tuple(p for p in last.locations or () if p.provider_location_id != name)
+        return Check(self.after, (*others, self.place), self.complete)
+
+
+@dataclass(frozen=True)
+class Silent:
+    """The last answer without any balance."""
+
+    after: timedelta
+
+    def following(self, last: Check) -> Check:
+        places = tuple(replace(place, balance=None) for place in last.locations or ())
+        return Check(self.after, places, complete=True)
+
+
+type Step = Check | Again | Mark | Stop | CountAgain | Drop | Back | Silent
 
 
 type Standing = Money | Literal["paid"] | None
@@ -212,9 +269,29 @@ class LocationHistory:
     bills: dict[str, BillHistory] = field(default_factory=dict)
     balances: list[tuple[Money, datetime]] = field(default_factory=list)
     reported: datetime = START
+    # Whether a check that read everything has left it out since it was last reported.
+    missed: bool = False
+    dismissed: Dismissed | None = None
+
+    def may_stop(self, what: Dismissed) -> bool:
+        """Only what the provider dropped: the address, or the balance of its last report."""
+        if self.dismissed == "location":
+            return False
+        if what == "location":
+            return self.missed
+        kept = bool(self.balances) and self.balances[-1][1] != self.reported
+        return self.dismissed is None and kept
+
+    @property
+    def as_counted(self) -> "LocationHistory":
+        """What the totals go by: without the balance, if the owner dismissed that."""
+        return replace(self, balances=[]) if self.dismissed == "balance" else self
 
     def hear(self, facts: LocationFacts, now: datetime) -> None:
-        self.reported = now
+        self.reported, self.missed = now, False
+        # What is given again counts again: the address by any report, a balance by one.
+        if facts.balance is not None or self.dismissed == "location":
+            self.dismissed = None
         if facts.balance is not None:
             self.balances.append((facts.balance, now))
         for item in facts.bills:
@@ -338,6 +415,18 @@ class World:
         finally:
             self.repo.delete_account(account_id)
 
+    def stop(self, location: str, what: Dismissed) -> Dismissal:
+        """Ask as the page does, with what it would show."""
+        [household] = build_overview(self.repo, self.now).households
+        views = [view for account in household.accounts for view in account.locations]
+        view = next(view for view in views if view.label == location)
+        return stop_counting(self.repo, view.id, what, dismissal_mark(view, what), self.now)
+
+    def count_again(self, location: str) -> None:
+        for item in self.repo.list_locations():
+            if item.provider_location_id == location:
+                self.repo.set_dismissed(item.id, None)
+
     def mark(self, location: str, name: str, paid: bool) -> None:
         places = {item.id: item.provider_location_id for item in self.repo.list_locations()}
         for item in self.repo.list_bills():
@@ -409,6 +498,37 @@ steps = st.one_of(
     agains,
     agains,
     st.builds(Mark, st.integers(0, 5), st.sampled_from([True, True, False])),
+)
+
+# Stories in which addresses and balances come and go, and the owner dismisses them.
+either = st.integers(0, 1)
+
+
+def with_a_balance(name: str) -> st.SearchStrategy[LocationFacts]:
+    given = st.sampled_from([item for item in BALANCES if item is not None])
+    return st.builds(replace, places(name), balance=given)
+
+
+both = st.tuples(*(with_a_balance(name) for name in LOCATIONS))
+openings = st.builds(Check, waits, both, st.just(True))
+stops = st.builds(Stop, either, st.sampled_from(["location", "balance"]))
+comings_and_goings = st.one_of(
+    stops,
+    stops,
+    stops,
+    st.builds(Drop, waits, either),
+    st.builds(Back, waits, st.sampled_from(LOCATIONS).flatmap(places), st.booleans()),
+    st.builds(Silent, waits),
+    st.builds(Silent, waits),
+    st.builds(CountAgain, either),
+    st.builds(Mark, st.integers(0, 5), st.just(True)),
+    st.builds(Check, waits, st.none(), st.just(True)),
+    agains,
+)
+dismissals = st.builds(
+    lambda opening, rest: [opening, *rest],
+    openings,
+    st.lists(comings_and_goings, min_size=4, max_size=10),
 )
 
 
@@ -487,8 +607,27 @@ def assert_ages_are_told(
         assert account.completeness is not Completeness.COMPLETE
 
 
+def assert_not_counted(view: LocationView, account: AccountView) -> None:
+    """A dismissed address adds nothing and calls for nothing."""
+    amounts = view.amounts
+    assert not (amounts.due_now or amounts.upcoming or amounts.unknown_bills)
+    assert not (amounts.incomplete or amounts.mismatch or view.stale or view.old_since)
+    assert not (view.nothing_known or view.balance_unexplained or view.balance_counted)
+    assert all(row.counted is None and row.not_counted for row in view.bills)
+
+
+def assert_totals_add_up(views: Iterable[LocationView], overview: Overview) -> None:
+    """Nothing but the dismissed addresses is left out of the whole."""
+    counted = [view for view in views if view.dismissed != "location"]
+    for currency in CURRENCIES:
+        total = overview.total.due_now.get(currency, 0) + overview.total.upcoming.get(currency, 0)
+        assert total == sum(total_of(view, currency) for view in counted)
+    assert overview.unknown_bills == sum(view.amounts.unknown_bills for view in counted)
+
+
 def assert_certainty(
     known: dict[str, LocationHistory],
+    any_known: bool,
     overview: Overview,
     last_success: datetime | None,
     now: datetime,
@@ -501,7 +640,7 @@ def assert_certainty(
     if text == "data.nothing_to_pay" and not overview.total.due_now:
         assert overview.completeness is Completeness.COMPLETE
         assert last_success is not None and now - last_success <= LIMIT
-        assert known
+        assert any_known
         for place in known.values():
             assert not any(item.grew_silently for item in place.bills.values())
             upcoming = [item for item in place.open_bills if item.owed and item.owed.minor]
@@ -557,22 +696,96 @@ def assert_certainty(
 )
 @given(sequence=st.lists(steps, min_size=4, max_size=10))
 def test_a_reported_debt_is_never_lost(world: World, sequence: list[Step]) -> None:
+    play(world, sequence)
+
+
+@settings(deadline=None, max_examples=200)
+# A dropped address is dismissed, and then reported again without its balance.
+@example(
+    [
+        first(OWES, balance=ron(100)),
+        Check(DAY, (LocationFacts("two", "two", (), ron(0)),), complete=True),
+        Stop(0, "location"),
+        again(balance=None),
+        first(OWES),
+    ]
+)
+# A dropped balance is dismissed, stays so while it is left out, and counts once given.
+@example(
+    [
+        first(OWES, replace(OWES, provider_bill_id="b", remaining=None), balance=ron(250)),
+        again(balance=None),
+        Stop(0, "balance"),
+        again(balance=None),
+        again(balance=ron(250)),
+    ]
+)
+@given(sequence=dismissals)
+def test_a_debt_leaves_the_totals_only_by_a_dismissal(world: World, sequence: list[Step]) -> None:
+    play(world, sequence)
+
+
+def decide(world: World, known: dict[str, LocationHistory], step: Stop | CountAgain) -> None:
+    """Let the owner stop counting something, or count it again."""
+    if not known:
+        return
+    name = sorted(known)[step.which % len(known)]
+    if isinstance(step, CountAgain):
+        world.count_again(name)
+        known[name].dismissed = None
+        return
+    allowed = known[name].may_stop(step.what)
+    assert (world.stop(name, step.what) is Dismissal.DONE) == allowed
+    if allowed:
+        known[name].dismissed = step.what
+
+
+def mark_one(world: World, known: dict[str, LocationHistory], step: Mark) -> None:
+    """Let the owner mark one of the known bills, or take that back."""
+    bills = [(name, bill) for name in sorted(known) for bill in sorted(known[name].bills)]
+    if bills:
+        name, bill = bills[step.which % len(bills)]
+        world.mark(name, bill, step.paid)
+        history = known[name].bills[bill]
+        history.marked_after = len(history.reports) if step.paid else None
+
+
+def assert_shown(
+    world: World, known: dict[str, LocationHistory], last_success: datetime | None
+) -> None:
+    """Compare the overview with what is known."""
+    overview = build_overview(world.repo, world.now)
+    [account] = overview.households[0].accounts
+    views = {view.label: view for view in account.locations}
+    names = {item.id: item.provider_bill_id for item in world.repo.list_bills()}
+    assert views.keys() == known.keys()
+    counted = {}
+    for name, place in known.items():
+        view = views[name]
+        assert (view.vanished, view.dismissed) == (place.missed, place.dismissed)
+        assert_ages_are_told(place, view, names, account, world.now)
+        if place.dismissed == "location":
+            assert_not_counted(view, account)
+        else:
+            counted[name] = place.as_counted
+            assert_debts_are_told(counted[name], view, account)
+    assert_totals_add_up(views.values(), overview)
+    assert_certainty(counted, bool(known), overview, last_success, world.now)
+
+
+def play(world: World, sequence: list[Step]) -> None:
+    """Go through the steps and compare the overview with the model after each."""
     known: dict[str, LocationHistory] = {}
     last_success: datetime | None = None
     last = Check(timedelta(), (), complete=True)
     with world.account() as account_id:
         for step in sequence:
-            if isinstance(step, Mark):
-                bills = [
-                    (name, bill) for name in sorted(known) for bill in sorted(known[name].bills)
-                ]
-                if bills:
-                    name, bill = bills[step.which % len(bills)]
-                    world.mark(name, bill, step.paid)
-                    history = known[name].bills[bill]
-                    history.marked_after = len(history.reports) if step.paid else None
+            if isinstance(step, Stop | CountAgain):
+                decide(world, known, step)
+            elif isinstance(step, Mark):
+                mark_one(world, known, step)
             else:
-                check = step.following(last) if isinstance(step, Again) else step
+                check = step if isinstance(step, Check) else step.following(last)
                 last = check if check.locations else last
                 world.now += check.after
                 world.provider.current = check
@@ -582,12 +795,7 @@ def test_a_reported_debt_is_never_lost(world: World, sequence: list[Step]) -> No
                     place.hear(report, world.now)
                 if check.locations and check.complete:
                     last_success = world.now
-            overview = build_overview(world.repo, world.now)
-            [account] = overview.households[0].accounts
-            views = {view.label: view for view in account.locations}
-            names = {item.id: item.provider_bill_id for item in world.repo.list_bills()}
-            assert views.keys() == known.keys()
-            for name, place in known.items():
-                assert_debts_are_told(place, views[name], account)
-                assert_ages_are_told(place, views[name], names, account, world.now)
-            assert_certainty(known, overview, last_success, world.now)
+                    given = {report.provider_location_id for report in check.locations}
+                    for name in known.keys() - given:
+                        known[name].missed = True
+            assert_shown(world, known, last_success)

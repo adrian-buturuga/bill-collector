@@ -13,14 +13,19 @@ from bill_collector.domain.money import Money
 from bill_collector.overview import (
     BillRow,
     Completeness,
+    Dismissal,
     HouseholdOverview,
+    LocationView,
     NextStep,
     build_overview,
+    dismissal_mark,
     month_view,
+    stop_counting,
 )
 from bill_collector.storage.repo import (
     Account,
     AccountState,
+    Dismissed,
     NotFoundError,
     Repo,
     RunOutcome,
@@ -813,3 +818,185 @@ def test_a_check_finishing_meanwhile_does_not_mix_into_the_totals(
     assert not pending
     assert during.total.due_now == {"RON": 100}
     assert build_overview(repo, NOW).total.due_now == {"RON": 1000}
+
+
+# Addresses and balances the owner no longer wants counted
+
+
+def seen(
+    repo: Repo,
+    account: Account,
+    ago: timedelta,
+    *places: LocationFacts,
+    outcome: RunOutcome = RunOutcome.OK,
+) -> None:
+    """A check that long ago which reported these addresses."""
+    repo.save_locations(account.id, places, NOW - ago)
+    run(repo, account, ago, outcome)
+
+
+def view_of(repo: Repo, label: str, now: datetime = NOW) -> LocationView:
+    return next(
+        location
+        for household in build_overview(repo, now).households
+        for account in household.accounts
+        for location in account.locations
+        if location.label == label
+    )
+
+
+def stop(repo: Repo, label: str, what: Dismissed, now: datetime = NOW) -> Dismissal:
+    view = view_of(repo, label, now)
+    return stop_counting(repo, view.id, what, dismissal_mark(view, what), now)
+
+
+DAY = timedelta(days=1)
+OLD = place("old", fact("1", ron(100)), fact("2", None))
+NEW = place("new", fact("1", ron(100)))
+
+
+def moved(repo: Repo) -> Account:
+    """An address whose ID the provider changed."""
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    seen(repo, account, 3 * DAY, OLD)
+    seen(repo, account, DAY, NEW)
+    return account
+
+
+def test_an_address_has_vanished_once_a_later_full_check_left_it_out(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    seen(repo, account, 3 * DAY, OLD, NEW)
+    assert not view_of(repo, "old").vanished
+    # Neither a check that failed, one that only read part, nor one under way tells.
+    run(repo, account, 2 * DAY, RunOutcome.FAILED)
+    run(repo, account, 2 * DAY, RunOutcome.INTERRUPTED)
+    seen(repo, account, 2 * DAY, NEW, outcome=RunOutcome.PARTIAL)
+    repo.start_run(account.id, NOW - DAY)
+    assert not view_of(repo, "old").vanished
+    seen(repo, account, DAY, NEW)
+    assert view_of(repo, "old").vanished
+    assert not view_of(repo, "new").vanished
+    seen(repo, account, timedelta(hours=1), OLD, outcome=RunOutcome.PARTIAL)
+    assert not view_of(repo, "old").vanished
+
+
+def test_a_full_check_dated_ahead_makes_nothing_vanish(repo: Repo) -> None:
+    moved(repo)
+    assert not view_of(repo, "old", NOW - 2 * DAY).vanished
+    assert view_of(repo, "old", NOW).vanished
+
+
+def test_a_clock_set_back_during_a_check_makes_nothing_vanish(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    started = repo.start_run(account.id, NOW)
+    repo.save_locations(account.id, [OLD], NOW - timedelta(minutes=1))
+    repo.finish_run(started, RunOutcome.OK, None, 0, NOW + timedelta(seconds=1))
+    assert not view_of(repo, "old").vanished
+
+
+def test_only_what_the_provider_dropped_can_be_dismissed(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    seen(repo, account, 2 * DAY, place("a", fact("1", ron(100)), balance=ron(100)))
+    assert stop(repo, "a", "location") is Dismissal.REFUSED
+    assert stop(repo, "a", "balance") is Dismissal.REFUSED
+    seen(repo, account, DAY, place("a", fact("1", ron(100))))
+    assert stop(repo, "a", "location") is Dismissal.REFUSED
+    assert stop(repo, "a", "balance") is Dismissal.DONE
+    assert stop(repo, "a", "balance") is Dismissal.REFUSED
+    with pytest.raises(NotFoundError):
+        stop_counting(repo, "nothing", "location", "", NOW)
+
+
+def test_what_changed_since_it_was_shown_is_not_dismissed(repo: Repo) -> None:
+    account = moved(repo)
+    view = view_of(repo, "old")
+    mark = dismissal_mark(view, "location")
+    raised = place("old", fact("1", ron(900)))
+    seen(repo, account, timedelta(hours=2), raised, outcome=RunOutcome.PARTIAL)
+    seen(repo, account, timedelta(hours=1), NEW)
+    assert stop_counting(repo, view.id, "location", mark, NOW) is Dismissal.CHANGED
+    assert view_of(repo, "old").dismissed is None
+
+
+def test_an_address_reported_again_meanwhile_is_not_dismissed(repo: Repo) -> None:
+    account = moved(repo)
+    view = view_of(repo, "old")
+    mark = dismissal_mark(view, "location")
+    seen(repo, account, timedelta(hours=1), OLD, outcome=RunOutcome.PARTIAL)
+    assert stop_counting(repo, view.id, "location", mark, NOW) is Dismissal.REFUSED
+
+
+def test_a_debt_is_counted_once_after_the_old_address_is_dismissed(repo: Repo) -> None:
+    moved(repo)
+    before = build_overview(repo, NOW)
+    assert before.total.due_now == {"RON": 200}
+    assert before.unknown_bills == 1
+    assert before.completeness is Completeness.INCOMPLETE
+    assert stop(repo, "old", "location") is Dismissal.DONE
+
+    after = build_overview(repo, NOW)
+    assert after.total.due_now == {"RON": 100}
+    assert after.unknown_bills == 0
+    assert after.completeness is Completeness.COMPLETE
+    [household] = after.households
+    assert household.amounts.due_now == {"RON": 100}
+    assert household.unknown_bills == 0
+    assert household.accounts[0].amounts.due_now == {"RON": 100}
+    assert [row.location_label for row in household.bills] == ["new"]
+    view = view_of(repo, "old")
+    assert view.dismissed == "location"
+    assert [(row.counted, row.not_counted) for row in view.bills] == [(None, True)] * 2
+    assert {row.not_counted for row in month_view(repo, 2026, 12, None, now=NOW)} == {True, False}
+
+    repo.set_dismissed(view.id, None)
+    assert build_overview(repo, NOW).total.due_now == {"RON": 200}
+
+
+def test_an_address_that_is_no_longer_counted_needs_no_attention(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    # Disagreeing, unexplained and long gone; the other never gave anything.
+    old = place("old", fact("1", ron(100)), balance=ron(900))
+    seen(repo, account, 5 * DAY, old, place("empty"))
+    seen(repo, account, timedelta(), NEW)
+    assert stop(repo, "old", "location") is Dismissal.DONE
+    assert stop(repo, "empty", "location") is Dismissal.DONE
+    view = view_of(repo, "old")
+    assert not (view.stale or view.nothing_known or view.balance_unexplained or view.old_since)
+    assert not (view.amounts.mismatch or view.amounts.incomplete)
+    assert build_overview(repo, NOW).completeness is Completeness.COMPLETE
+
+
+def test_a_dismissed_balance_leaves_the_bills(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    bills = (fact("1", ron(100)), fact("2", None))
+    seen(repo, account, DAY, place("a", *bills, balance=ron(900)))
+    seen(repo, account, timedelta(), place("a", *bills))
+    assert build_overview(repo, NOW).total.due_now == {"RON": 900}
+    assert stop(repo, "a", "balance") is Dismissal.DONE
+
+    after = build_overview(repo, NOW)
+    assert after.total.due_now == {"RON": 100}
+    assert after.unknown_bills == 1
+    assert after.completeness is Completeness.INCOMPLETE
+    view = view_of(repo, "a")
+    assert (view.dismissed, view.balance, view.balance_counted) == ("balance", ron(900), None)
+
+
+def test_an_address_with_a_dismissed_balance_and_no_bills_is_not_paid(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    seen(repo, account, DAY, place("a", balance=ron(900)))
+    seen(repo, account, timedelta(), place("a"))
+    assert stop(repo, "a", "balance") is Dismissal.DONE
+    assert view_of(repo, "a").nothing_known
+    assert build_overview(repo, NOW).completeness is Completeness.INCOMPLETE

@@ -265,6 +265,8 @@ class Records:
     last_category: dict[str, str | None]
     # Accounts being checked right now.
     running: frozenset[str]
+    # Per account: when its last OK run started, unless the clock was set back since then.
+    full_reports: dict[str, datetime]
 
 
 def _new_id() -> str:
@@ -348,6 +350,52 @@ def _last_runs(connection: Connection, *outcomes: RunOutcome) -> Sequence[RowMap
     return connection.execute(select(check_run).where(rowid.in_(newest))).mappings().all()
 
 
+def _full_reports(connection: Connection, runs: Sequence[RowMapping]) -> dict[str, datetime]:
+    """When these OK runs started, except where the clock was set back during or after one."""
+    later = check_run.alias("later")
+    rowid: ColumnClause[int] = literal_column("check_run.rowid")
+    later_rowid: ColumnClause[int] = literal_column("later.rowid")
+    set_back = (
+        select(later.c.id)
+        .where(
+            later.c.account_id == check_run.c.account_id,
+            later_rowid > rowid,
+            later.c.started_at < check_run.c.started_at,
+        )
+        .exists()
+    )
+    query = select(check_run.c.id).where(check_run.c.id.in_([run["id"] for run in runs]), ~set_back)
+    held = set(connection.execute(query).scalars())
+    return {
+        run["account_id"]: run["started_at"]
+        for run in runs
+        if run["id"] in held and run["finished_at"] >= run["started_at"]
+    }
+
+
+def _read_records(connection: Connection) -> Records:
+    def rows(query: Select[Any]) -> Sequence[RowMapping]:
+        return connection.execute(query).mappings().all()
+
+    answered = (RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED)
+    finished = _last_runs(connection, *answered, RunOutcome.INTERRUPTED)
+    running = select(check_run.c.account_id).where(check_run.c.outcome == RunOutcome.RUNNING)
+    succeeded = _last_runs(connection, RunOutcome.OK)
+    return Records(
+        households=[Household(**row) for row in rows(_household_query())],
+        accounts=[_account(row) for row in rows(_account_query())],
+        locations=[_location(row) for row in rows(_location_query())],
+        bills=[_bill(row) for row in rows(_bill_query())],
+        last_success={row["account_id"]: row["finished_at"] for row in succeeded},
+        last_outcome={row["account_id"]: RunOutcome(row["outcome"]) for row in finished},
+        last_category={
+            row["account_id"]: row["category"] for row in _last_runs(connection, *answered)
+        },
+        running=frozenset(connection.execute(running).scalars()),
+        full_reports=_full_reports(connection, succeeded),
+    )
+
+
 def _require(connection: Connection, table: Table, row_id: str) -> None:
     query = select(table.c.id).where(table.c.id == row_id)
     if connection.execute(query).first() is None:
@@ -365,8 +413,10 @@ def _upsert_location(
     """Store a location, leaving a chosen household alone, and return its ID.
 
     No balance means that the provider did not say, so the last one is kept with its time.
+    What the owner dismissed counts again once it is reported: the location by any report of
+    it, its balance only by one that gives a balance.
     """
-    reported = {"label": item.label, "balance_at": now}
+    reported: dict[str, Any] = {"label": item.label, "balance_at": now}
     if item.balance is not None:
         reported |= {**_money_columns("balance", item.balance), "balance_given_at": now}
     statement = (
@@ -379,7 +429,12 @@ def _upsert_location(
         )
         .on_conflict_do_update(
             index_elements=[location.c.account_id, location.c.provider_location_id],
-            set_=reported,
+            set_=reported
+            | {
+                "dismissed": None
+                if item.balance is not None
+                else case((location.c.dismissed == "balance", location.c.dismissed))
+            },
         )
         .returning(location.c.id)
     )
@@ -510,30 +565,7 @@ class Repo:
     def read_records(self) -> Records:
         """Everything the outputs show, in one transaction, so that nothing is half new."""
         with self._engine.connect() as connection:
-
-            def rows(query: Select[Any]) -> Sequence[RowMapping]:
-                return connection.execute(query).mappings().all()
-
-            answered = (RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED)
-            finished = _last_runs(connection, *answered, RunOutcome.INTERRUPTED)
-            running = select(check_run.c.account_id).where(
-                check_run.c.outcome == RunOutcome.RUNNING
-            )
-            return Records(
-                households=[Household(**row) for row in rows(_household_query())],
-                accounts=[_account(row) for row in rows(_account_query())],
-                locations=[_location(row) for row in rows(_location_query())],
-                bills=[_bill(row) for row in rows(_bill_query())],
-                last_success={
-                    row["account_id"]: row["finished_at"]
-                    for row in _last_runs(connection, RunOutcome.OK)
-                },
-                last_outcome={row["account_id"]: RunOutcome(row["outcome"]) for row in finished},
-                last_category={
-                    row["account_id"]: row["category"] for row in _last_runs(connection, *answered)
-                },
-                running=frozenset(connection.execute(running).scalars()),
-            )
+            return _read_records(connection)
 
     # Households
 
@@ -648,6 +680,25 @@ class Repo:
                 location_id = _upsert_location(connection, account_id, item, now)
                 for facts in item.bills:
                     _upsert_bill(connection, location_id, facts, now)
+
+    def set_dismissed(
+        self,
+        location_id: str,
+        what: Dismissed | None,
+        allowed: Callable[[Records], bool] | None = None,
+    ) -> bool:
+        """Stop counting a location or its balance, or with ``None`` count both again.
+
+        ``allowed`` judges what is stored at the moment of the write, so that no check can
+        come between. ``False``, changing nothing, if it says no.
+        """
+        statement = update(location).where(location.c.id == location_id).values(dismissed=what)
+        with self._writer.begin() as connection:
+            _require(connection, location, location_id)
+            if allowed is not None and not allowed(_read_records(connection)):
+                return False
+            connection.execute(statement)
+        return True
 
     def set_manual_paid(self, bill_id: str, paid: bool, now: datetime) -> None:
         """Set or remove the owner's own "paid" mark on a bill."""

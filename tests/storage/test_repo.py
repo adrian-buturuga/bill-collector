@@ -989,3 +989,96 @@ def test_opening_does_not_wait_forever(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(repo_module, "_LET_GO_SECONDS", 0.3)
     with pytest.raises(OperationalError, match="disk I/O error"):
         open_database(tmp_path / "data")
+
+
+# What the owner no longer wants counted
+
+
+def dismissed(repo: Repo) -> dict[str, str | None]:
+    return {place.provider_location_id: place.dismissed for place in repo.list_locations()}
+
+
+def checked(
+    repo: Repo, account: Account, at_: datetime, outcome: RunOutcome = RunOutcome.OK
+) -> None:
+    run = repo.start_run(account.id, at_)
+    repo.finish_run(run, outcome, None, 0, at_)
+
+
+def test_the_owner_can_stop_counting_and_count_again(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at()], NOW)
+    location_id = repo.list_locations()[0].id
+    assert repo.set_dismissed(location_id, "location")
+    assert dismissed(repo) == {"loc1": "location"}
+    assert repo.set_dismissed(location_id, None)
+    assert dismissed(repo) == {"loc1": None}
+    with pytest.raises(NotFoundError):
+        repo.set_dismissed("nothing", None)
+
+
+def test_what_is_refused_is_not_changed_and_is_judged_under_the_write_lock(
+    tmp_path: Path, repo: Repo, account: Account
+) -> None:
+    repo.save_locations(account.id, [at()], NOW)
+    location_id = repo.list_locations()[0].id
+    seen = []
+
+    def refuse(records: repo_module.Records) -> bool:
+        seen.extend(records.locations)
+        database = tmp_path / "data" / "bill-collector.db"
+        with (
+            closing(sqlite3.connect(database, timeout=0)) as other,
+            pytest.raises(sqlite3.OperationalError, match="locked"),
+        ):
+            other.execute("BEGIN IMMEDIATE")
+        return False
+
+    assert not repo.set_dismissed(location_id, "location", refuse)
+    assert [place.id for place in seen] == [location_id]
+    assert dismissed(repo) == {"loc1": None}
+
+
+@pytest.mark.parametrize(
+    ("what", "report", "left"),
+    [
+        ("location", at(), None),
+        ("location", at(balance=ron(1)), None),
+        ("location", at(location="other"), "location"),
+        ("balance", at(), "balance"),
+        ("balance", at(balance=ron(0)), None),
+        ("balance", at(location="other", balance=ron(1)), "balance"),
+    ],
+)
+def test_a_report_ends_a_dismissal_of_what_it_gives_again(
+    repo: Repo, account: Account, what: repo_module.Dismissed, report: LocationFacts, left: str
+) -> None:
+    repo.save_locations(account.id, [at(balance=ron(500))], NOW)
+    repo.set_dismissed(repo.list_locations()[0].id, what)
+    repo.save_locations(account.id, [report], LATER)
+    assert dismissed(repo)["loc1"] == left
+
+
+def test_the_last_full_report_is_the_last_check_that_ended_ok(repo: Repo, account: Account) -> None:
+    assert repo.read_records().full_reports == {}
+    checked(repo, account, NOW)
+    for later, outcome in enumerate(RunOutcome, start=1):
+        if outcome not in (RunOutcome.OK, RunOutcome.RUNNING):
+            checked(repo, account, NOW + timedelta(hours=later), outcome)
+    repo.start_run(account.id, LATER)
+    assert repo.read_records().full_reports == {account.id: NOW}
+
+
+@pytest.mark.parametrize("outcome", [RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED])
+def test_a_check_from_before_the_clock_was_set_back_proves_nothing(
+    repo: Repo, account: Account, outcome: RunOutcome
+) -> None:
+    checked(repo, account, LATER)
+    checked(repo, account, NOW, outcome)
+    expected = {account.id: NOW} if outcome is RunOutcome.OK else {}
+    assert repo.read_records().full_reports == expected
+
+
+def test_a_check_that_ended_before_it_began_proves_nothing(repo: Repo, account: Account) -> None:
+    run = repo.start_run(account.id, LATER)
+    repo.finish_run(run, RunOutcome.OK, None, 0, NOW)
+    assert repo.read_records().full_reports == {}

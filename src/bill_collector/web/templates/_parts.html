@@ -65,6 +65,24 @@
 {% endif %}
 {% endmacro %}
 
+{# Counting again can only add a debt, so nothing is asked first. #}
+{% macro count_again(account_id, location) %}
+<form method="post" action="/accounts/{{ account_id }}/locations/{{ location.id }}/count">
+  {{ csrf() }}
+  <input type="hidden" name="next" value="{{ here }}">
+  <button class="quiet">{{ t("dismiss.count_again") }}<span class="hidden"> {{ location.label|clean }}</span></button>
+</form>
+{% endmacro %}
+
+{# What the owner dismissed stays in sight. #}
+{% macro not_counted(location) %}
+{% if location.dismissed == "location" %}
+<span class="note warn">{{ t("dismiss.not_counted") }}</span>
+{% else %}
+<span class="note warn">{% if location.balance %}{{ t("dismiss.balance_not_counted", amount=t.amount(location.balance.minor, location.balance.currency)) }}{% else %}{{ t("dismiss.not_counted") }}{% endif %}</span>
+{% endif %}
+{% endmacro %}
+
 {# What is still to pay, or for a paid bill what it came to. #}
 {% macro bill_amount(row) %}
 {% if row.status == "paid" %}
@@ -81,16 +99,21 @@
 
 {% macro bill_line(row) %}
 <li class="bill" id="bill-{{ row.bill_id }}">
+  {# A bill that is not counted says so instead of how urgent it is. #}
+  {% if row.not_counted %}
+  <span class="status">{{ t("dismiss.not_counted") }}</span>
+  {% else %}
   <span class="status {{ row.status }}">{{ t("status.by_hand") if row.manually_paid else t(statuses[row.status]) }}</span>
+  {% endif %}
   <span class="what">
     <strong>{{ row.account_label }}</strong> <bdi>{{ row.location_label|clean }}</bdi>
-    {% if row.no_longer_listed %}
+    {% if row.no_longer_listed and not row.not_counted %}
     <span class="note warn">{{ t("bill.not_listed") }}</span>
     {% endif %}
-    {% if row.remaining_from %}
+    {% if row.remaining_from and not row.not_counted %}
     <span class="note warn">{{ t("bill.amount_kept", moment=t.moment(row.remaining_from)) }}</span>
     {% endif %}
-    {% if row.status != "paid" and row.remaining and row.counted is none %}
+    {% if row.status != "paid" and row.remaining and row.counted is none and not row.not_counted %}
     <span class="note">{{ t("bill.in_balance") }}</span>
     {% endif %}
     {% if row.status == "partial" %}

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_parts.html" import account_action, badge, bill_line, household_filter, money, notice_line, reason_list, waiting_line with context %}
+{% from "_parts.html" import account_action, badge, bill_line, count_again, household_filter, money, not_counted, notice_line, reason_list, waiting_line with context %}
 {% block title %}{{ t("overview.title") }}{% endblock %}
 {% macro address(slug) %}{{ "/?household=" ~ slug if slug else "/" }}{% endmacro %}
 {% block content %}
@@ -104,6 +104,25 @@
     {% else %}
     <p class="hint">{{ t("overview.no_open_bills") }}</p>
     {% endfor %}
+    {% set left_out = [] %}
+    {% for account in household.accounts %}
+    {% for location in account.locations if location.dismissed %}{% set _ = left_out.append((account, location)) %}{% endfor %}
+    {% endfor %}
+    {% if left_out %}
+    <div id="{{ household.slug }}-not-counted">
+      <h3>{{ t("dismiss.not_counted") }}</h3>
+      <ul class="accounts">
+        {% for account, location in left_out %}
+        <li>
+          <span class="what"><strong>{{ account.label }}</strong> <bdi>{{ location.label|clean }}</bdi>
+            {{ not_counted(location) }}
+          </span>
+          {{ count_again(account.id, location) }}
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
     <h3>{{ t("accounts.title") }}</h3>
     <ul class="accounts">
       {% for account in household.accounts %}

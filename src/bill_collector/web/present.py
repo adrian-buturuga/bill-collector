@@ -83,6 +83,9 @@ NOTICES = {
     "check_paused": "notice.check_paused",
     "check_started": "notice.check_started",
     "check_too_soon": "notice.check_too_soon",
+    "counted_again": "notice.counted_again",
+    "dismiss_refused": "notice.dismiss_refused",
+    "dismissed": "notice.dismissed",
     "household_added": "notice.household_added",
     "household_deleted": "notice.household_deleted",
     "household_in_use": "notice.household_in_use",
@@ -184,7 +187,8 @@ def _location_reason(t: Translator, account: AccountView, location: LocationView
     """What is missing about one address of an account that is up to date."""
     names = {"account": clean(account.label), "location": clean(location.label)}
     if location.nothing_known:
-        return t("reason.nothing_given", **names)
+        dismissed = location.dismissed == "balance"
+        return t("reason.balance_dismissed" if dismissed else "reason.nothing_given", **names)
     if location.stale and owes(location.amounts):
         if location.last_reported_at is None:
             return t("reason.location_never", **names)

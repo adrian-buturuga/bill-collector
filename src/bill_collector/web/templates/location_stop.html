@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% from "_parts.html" import csrf, money with context %}
+{% set title = t("dismiss.stop" if what == "location" else "dismiss.stop_balance") %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<h1>{{ title }}: <bdi>{{ location.label|clean }}</bdi></h1>
+<p>{{ account.label }}</p>
+{% if changed %}
+<p class="error" role="alert">{{ t("dismiss.changed") }}</p>
+{% endif %}
+{% if what == "location" %}
+<p>{{ t("dismiss.location_explained") }}</p>
+<p><strong>{{ t("dismiss.stops") }}</strong></p>
+{% else %}
+<p>{{ t("dismiss.balance_explained", amount=t.amount(location.balance.minor, location.balance.currency), moment=t.moment(location.balance_from)) }}</p>
+<p><strong>{{ t("dismiss.then") }}</strong></p>
+{% endif %}
+<p>
+  {% if amounts or not unsure %}{{ money(amounts, t("dismiss.no_amount")) }}{% endif %}
+  {% if unsure %}<span class="note warn">{{ t("dismiss.unknown") }}</span>{% endif %}
+</p>
+<form method="post">
+  {{ csrf() }}
+  <input type="hidden" name="shown" value="{{ mark }}">
+  <button class="danger">{{ title }}</button>
+  <a href="/accounts">{{ t("dismiss.cancel") }}</a>
+</form>
+{% endblock %}

@@ -14,13 +14,28 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from bill_collector.config import Settings
 from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import today_in_bucharest
-from bill_collector.overview import AccountView, Overview, build_overview, month_view
+from bill_collector.overview import (
+    AccountView,
+    Dismissal,
+    LocationView,
+    Overview,
+    build_overview,
+    counted_amounts,
+    dismissal_mark,
+    dismissible,
+    location_view,
+    month_view,
+    stop_counting,
+    unsure,
+    without,
+)
 from bill_collector.runner import PAUSED
 from bill_collector.storage.repo import (
     Account,
     AccountState,
     Bill,
     CheckRun,
+    Dismissed,
     HouseholdInUseError,
     NotFoundError,
     Repo,
@@ -255,6 +270,9 @@ async def accounts_page(request: Request) -> Response:
     """Households, accounts and addresses, and the forms that change them."""
     repo, busy = _repo(request), _busy(request)
     view = _overview(request, "")
+    views = {
+        location.id: location for account in _all_accounts(view) for location in account.locations
+    }
     return live_page(
         request,
         "accounts.html",
@@ -263,6 +281,8 @@ async def accounts_page(request: Request) -> Response:
         waits=_waits(request, _once(view)),
         records={account.id: account for account in repo.list_accounts()},
         locations={a.id: repo.list_locations(a.id) for a in repo.list_accounts()},
+        views=views,
+        dismissible=dismissible,
         runs={a.id: _last_run(request, a.id) for a in repo.list_accounts()},
         households=repo.list_households(),
         names={household.id: household.name for household in repo.list_households()},
@@ -394,6 +414,14 @@ async def delete_account(
     return _back_to("/accounts", "account_deleted")
 
 
+def _find_location(request: Request, account_id: str, location_id: str) -> Account:
+    """The account of an address; anything else is an address that does not exist."""
+    account = find_account(request, account_id)
+    if all(location.id != location_id for location in _repo(request).list_locations(account.id)):
+        raise HTTPException(404)
+    return account
+
+
 @router.post("/accounts/{account_id}/locations/{location_id}")
 async def assign_location(
     request: Request,
@@ -402,14 +430,92 @@ async def assign_location(
     household: Annotated[str, Form()] = "",
 ) -> Response:
     """Count an address towards another household, or towards that of its account again."""
-    account, repo = find_account(request, account_id), _repo(request)
-    if all(location.id != location_id for location in repo.list_locations(account.id)):
-        raise HTTPException(404)
+    _find_location(request, account_id, location_id)
+    repo = _repo(request)
     try:
         repo.assign_location(location_id, household or None)
     except NotFoundError:
         raise HTTPException(404) from None
     return _back_to("/accounts", "location_moved")
+
+
+# Not counting what the provider dropped
+
+
+def _what(text: str) -> Dismissed:
+    if text == "location":
+        return "location"
+    if text == "balance":
+        return "balance"
+    raise HTTPException(404)
+
+
+def _refused() -> Response:
+    return _back_to("/accounts", "dismiss_refused")
+
+
+def _stop_page(
+    request: Request, account: Account, location_id: str, what: Dismissed, *, changed: bool = False
+) -> Response:
+    """Say what would stop counting and ask to confirm it."""
+    records, now = _repo(request).read_records(), request.app.state.services.clock()
+    view: LocationView = location_view(records, location_id, now)
+    if not dismissible(view, what):
+        return _refused()
+    after = location_view(without(records, location_id, what), location_id, now)
+    # A dismissed address leaves all it counts; without its balance it may still count bills.
+    shown = view if what == "location" else after
+    return page(
+        request,
+        "location_stop.html",
+        status=409 if changed else 200,
+        account=account,
+        location=view,
+        what=what,
+        amounts=counted_amounts(shown),
+        unsure=unsure(shown),
+        mark=dismissal_mark(view, what),
+        changed=changed,
+    )
+
+
+@router.get("/accounts/{account_id}/locations/{location_id}/stop/{what}")
+async def stop_counting_form(
+    request: Request, account_id: str, location_id: str, what: str
+) -> Response:
+    """Ask before an address or its balance is left out of the totals."""
+    account = _find_location(request, account_id, location_id)
+    return _stop_page(request, account, location_id, _what(what))
+
+
+@router.post("/accounts/{account_id}/locations/{location_id}/stop/{what}")
+async def stop_counting_location(
+    request: Request,
+    account_id: str,
+    location_id: str,
+    what: str,
+    shown: Annotated[str, Form()] = "",
+) -> Response:
+    """Leave an address or its balance out, if the provider really dropped it."""
+    account = _find_location(request, account_id, location_id)
+    wanted, now = _what(what), request.app.state.services.clock()
+    outcome = stop_counting(_repo(request), location_id, wanted, shown, now)
+    if outcome is Dismissal.CHANGED:
+        return _stop_page(request, account, location_id, wanted, changed=True)
+    return _back_to("/accounts", "dismissed") if outcome is Dismissal.DONE else _refused()
+
+
+@router.post("/accounts/{account_id}/locations/{location_id}/count")
+async def count_again(
+    request: Request,
+    account_id: str,
+    location_id: str,
+    target: Annotated[str, Form(alias="next")] = "/accounts",
+) -> Response:
+    """Count an address and its balance again. This can only add a debt, so nothing is asked."""
+    _find_location(request, account_id, location_id)
+    _repo(request).set_dismissed(location_id, None)
+    return _back_to(target, "counted_again")
 
 
 def _start_check(request: Request, account: Account, *, anyway: bool) -> str:

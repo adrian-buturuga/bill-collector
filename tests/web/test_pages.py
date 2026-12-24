@@ -972,7 +972,14 @@ def test_provider_text_keeps_its_words_apart(text: str, shown: str) -> None:
 def test_every_page_with_a_form_names_this_site_as_its_referrer(
     site: Site, home: Home, browser: Browser
 ) -> None:
-    account = home.account(home.household(), "Digi", place("Main", OVERDUE, UNKNOWN, PAID))
+    account, location = gone(home)
+    params = {"{account_id}": account, "{location_id}": location, "{what}": "location"}
+
+    def filled(path: str) -> str:
+        for name, value in params.items():
+            path = path.replace(name, value)
+        return path
+
     seen = set()
     visitor = site.browser()
     for route in iter_route_contexts(site.app.routes):
@@ -980,8 +987,8 @@ def test_every_page_with_a_form_names_this_site_as_its_referrer(
         if not route.methods or "GET" not in route.methods or path == "/healthz":
             continue
         who = visitor if path in ("/signin", "/setup") else browser
-        page = who.get(path.replace("{account_id}", account))
-        assert "{" not in path.replace("{account_id}", ""), "give this route its parameters"
+        page = who.get(filled(path))
+        assert "{" not in filled(path), "give this route its parameters"
         if page.status_code == 303:
             assert path == "/setup"
             continue
@@ -993,11 +1000,12 @@ def test_every_page_with_a_form_names_this_site_as_its_referrer(
         # Nothing the content security policy forbids, and nothing from elsewhere.
         assert not re.search(r"<style|\sstyle=|\son\w+=|hx-on|<script(?! src=\"/static)", page.text)
         assert not re.search(r'(?:src|href|action)="(?:https?:)?//', page.text), path
-        romanian = who.get(path.replace("{account_id}", account) + "?lang=ro")
+        romanian = who.get(filled(path) + "?lang=ro")
         assert '<html lang="ro">' in romanian.text
         who.get("/signin?lang=en")
     assert {"/", "/accounts", "/bills", "/settings", "/health", "/signin"} <= seen
     assert {"/accounts/{account_id}/signin", "/accounts/{account_id}/delete"} <= seen
+    assert "/accounts/{account_id}/locations/{location_id}/stop/{what}" in seen
 
 
 def test_every_form_works_without_scripts(site: Site, home: Home, browser: Browser) -> None:
@@ -1366,3 +1374,171 @@ def test_check_anyway_while_limited_says_from_when(
     assert "10:35" in part(browser.follow(answer), "notice")
     for about in ("", "&about=x"):
         assert 'id="notice"' not in browser.get(f"/?notice=check_limited{about}").text
+
+
+# Addresses and balances the owner no longer wants counted
+
+HOUR = timedelta(hours=1)
+NEW_ID = place("Flat", OVERDUE)
+
+
+def gone(home: Home, *old: BillFacts, balance: Money | None = None) -> tuple[str, str]:
+    """An account with an address that the latest check no longer reported."""
+    account = home.account(
+        home.household(),
+        "Digi",
+        place("Gone", *(old or (THIS_MONTH, UNKNOWN)), balance=balance),
+        checked=NOW - 2 * HOUR,
+    )
+    home.check(account, NOW - HOUR, NEW_ID)
+    return account, home.location(account, "Gone")
+
+
+def stop_page(account: str, location: str, what: str = "location") -> str:
+    return f"/accounts/{account}/locations/{location}/stop/{what}"
+
+
+def stop_form(browser: Browser, path: str) -> dict[str, str]:
+    page = browser.get(path)
+    assert page.status_code == 200, path
+    return dict(re.findall(r'name="(shown|csrf_token)" value="([^"]*)"', page.text))
+
+
+def test_stop_counting_is_offered_only_for_what_the_provider_dropped(
+    home: Home, browser: Browser
+) -> None:
+    account, location = gone(home)
+    page = browser.get("/accounts")
+    assert f'href="{stop_page(account, location)}"' in page.text
+    kept = home.location(account, "Flat")
+    assert stop_page(account, kept) not in page.text
+    assert stop_page(account, location, "balance") not in page.text
+    refused = browser.get(stop_page(account, kept))
+    assert refused.headers["location"] == "/accounts?notice=dismiss_refused"
+    answer = submit(browser, "/settings", stop_page(account, kept), shown="")
+    assert answer.headers["location"] == "/accounts?notice=dismiss_refused"
+    assert home.repo.list_locations(account)[0].dismissed is None
+
+
+def test_an_old_address_is_dismissed_after_a_confirmation_and_counted_again(
+    home: Home, browser: Browser
+) -> None:
+    account, location = gone(home)
+    asked = browser.get(stop_page(account, location))
+    assert "1,234.56 RON" in words(asked)
+    assert "amount that is not known" in words(asked)
+    assert "Gone Street" in words(asked)
+    assert "Total due now 1,323.56 RON" in part(browser.get("/"), "totals")
+
+    path = stop_page(account, location)
+    answer = browser.post(path, **stop_form(browser, path))
+    assert answer.headers["location"] == "/accounts?notice=dismissed"
+    assert "no longer counted" in part(browser.follow(answer), "notice")
+    overview = browser.get("/")
+    totals = part(overview, "totals")
+    assert "Total due now 89.00 RON" in totals and "Data complete" in totals
+    assert "unknown" not in totals
+    left_out = part(overview, "home-not-counted")
+    assert "Gone Street" in left_out and "Not counted" in left_out and "Count again" in left_out
+    assert "Gone Street" not in part(overview, "home-overdue")
+    assert "Not counted" in part(browser.get("/bills?month=2026-12"), "bills")
+    listed = browser.get("/accounts")
+    assert stop_page(account, location) not in listed.text
+    assert "Not counted" in words(listed)
+
+    path = f"/accounts/{account}/locations/{location}/count"
+    answer = submit(browser, "/", path, next="/")
+    assert answer.headers["location"] == "/?notice=counted_again"
+    assert "1,323.56 RON" in part(browser.follow(answer), "totals")
+
+
+def test_what_changed_since_the_confirmation_is_shown_again(home: Home, browser: Browser) -> None:
+    account, location = gone(home)
+    form = stop_form(browser, stop_page(account, location))
+    raised = bill("now", date(2026, 12, 28), ron(200000))
+    home.check(account, NOW, place("Gone", raised), outcome=RunOutcome.PARTIAL)
+    home.check(account, NOW + timedelta(seconds=30), NEW_ID)
+    home.site.wait(minutes=1)
+    answer = browser.post(stop_page(account, location), **form)
+    assert answer.status_code == 409
+    assert "2,000.00 RON" in words(answer) and "has changed" in words(answer)
+    assert home.repo.list_locations(account)[1].dismissed is None
+    again = dict(re.findall(r'name="(shown|csrf_token)" value="([^"]*)"', answer.text))
+    assert browser.post(stop_page(account, location), **again).status_code == 303
+
+
+def test_a_balance_is_dismissed_after_a_confirmation(home: Home, browser: Browser) -> None:
+    account = home.account(
+        home.household(),
+        "Digi",
+        place("Main", OVERDUE, UNKNOWN, balance=ron(50000)),
+        checked=NOW - 2 * HOUR,
+    )
+    home.check(account, NOW - HOUR, place("Main", OVERDUE, UNKNOWN))
+    location = home.location(account, "Main")
+    path = stop_page(account, location, "balance")
+    assert f'href="{path}"' in browser.get("/accounts").text
+    asked = words(browser.get(path))
+    assert "500.00 RON" in asked and "89.00 RON" in asked and "not known" in asked
+    answer = browser.post(path, **stop_form(browser, path))
+    assert answer.headers["location"] == "/accounts?notice=dismissed"
+    overview = browser.get("/")
+    assert "89.00 RON" in part(overview, "totals") and "500.00" not in part(overview, "totals")
+    left_out = part(overview, "home-not-counted")
+    assert "500.00 RON" in left_out and "Count again" in left_out
+
+
+@pytest.mark.parametrize("language", ["en", "ro"])
+def test_the_confirmation_is_in_both_languages(home: Home, browser: Browser, language: str) -> None:
+    account, location = gone(home, balance=ron(700))
+    page = browser.get(f"{stop_page(account, location)}?lang={language}")
+    assert f'<html lang="{language}">' in page.text
+    assert ("1,234.56 RON" if language == "en" else "1.234,56 RON") in words(page)
+
+
+def test_dismissing_needs_the_token_and_things_that_exist(home: Home, browser: Browser) -> None:
+    account, location = gone(home)
+    other = home.account(home.household("Else"), "Other", place("Other", UPCOMING))
+    foreign = home.location(other, "Other")
+    for path in (stop_page(account, location), f"/accounts/{account}/locations/{location}/count"):
+        assert browser.post(path, shown="").status_code == 403
+    for path in (
+        stop_page("x", location),
+        stop_page(account, "x"),
+        stop_page(account, foreign),
+        stop_page(account, location, "bills"),
+    ):
+        assert browser.get(path).status_code == 404, path
+        assert submit(browser, "/settings", path, shown="").status_code == 404, path
+    unknown = (f"{account}/locations/x", f"x/locations/{location}")
+    for path in (f"/accounts/{ids}/count" for ids in unknown):
+        assert submit(browser, "/settings", path).status_code == 404, path
+
+
+def test_an_address_left_without_anything_by_a_dismissal_says_why(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Main", balance=ron(500)), checked=NOW - 2 * HOUR
+    )
+    home.check(account, NOW - HOUR, place("Main"))
+    path = stop_page(account, home.location(account, "Main"), "balance")
+    browser.post(path, **stop_form(browser, path))
+    reasons = part(browser.get("/"), "reasons")
+    assert "its balance is not counted" in reasons and "neither bills nor" not in reasons
+
+
+def test_a_bill_that_is_not_counted_asks_for_no_attention(home: Home, browser: Browser) -> None:
+    late = place("Gone", bill("left", date(2026, 12, 15), ron(5500)))
+    account = home.account(home.household(), "Digi", late, checked=NOW - 3 * HOUR)
+    # The address was last reported without the bill, and then not at all.
+    home.check(account, NOW - 2 * HOUR, place("Gone"))
+    home.check(account, NOW - HOUR, NEW_ID)
+    location = home.location(account, "Gone")
+    before = part(browser.get("/bills?month=2026-12"), f"bill-{home.bill('left')}")
+    assert "Overdue" in before and "please check" in before
+    path = stop_page(account, location)
+    browser.post(path, **stop_form(browser, path))
+    after = part(browser.get("/bills?month=2026-12"), f"bill-{home.bill('left')}")
+    assert "Not counted" in after and "55.00 RON" in after
+    assert "Overdue" not in after and "please check" not in after
