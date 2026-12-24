@@ -55,6 +55,7 @@ from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
 from bill_collector.storage.backup import BackupError, back_up
 from bill_collector.storage.engine import IMMEDIATE, sqlite_engine
+from bill_collector.storage.schema import migration_config as migration_config
 from bill_collector.storage.tables import (
     UTCDateTime,
     account,
@@ -1151,13 +1152,6 @@ def _private_database_file(data_dir: Path) -> Path:
         with suppress(FileNotFoundError):
             path.with_name(_DATABASE + suffix).chmod(0o600)
     return path
-
-
-def migration_config() -> Config:
-    """Where the revisions are, wherever the package is installed."""
-    config = Config()
-    config.set_main_option("script_location", "bill_collector.storage:migrations")
-    return config
 
 
 def require_known_revision(database: Path) -> None:

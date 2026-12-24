@@ -15,6 +15,7 @@ from itertools import count
 from pathlib import Path, PurePath
 
 from bill_collector.files import give_name
+from bill_collector.storage.schema import holds_only_own, known_revisions
 
 
 class BackupError(Exception):
@@ -40,6 +41,10 @@ class UnfinishedError(BackupError):
 
 
 _DAMAGED = "it is damaged, or not a database"
+_NOT_OURS = "it is not a database of Bill Collector"
+# A trigger there would run on the restored data, and could sign a browser in.
+_FOREIGN = "it holds a trigger, view, table or index that Bill Collector does not create"
+_NEWER = "it was made by a newer version of Bill Collector"
 _NOT_COPIED = (
     "it could not be copied into the data folder; check that the file can be read, and that "
     "the folder can be written and has enough space"
@@ -226,11 +231,23 @@ def _require_a_source(given: Path, source: Path, database: Path) -> None:
         raise RefusedError("that is the database that is in use")
 
 
+def _revision(database: sqlite3.Connection) -> str:
+    table = database.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'alembic_version' AND type = 'table'"
+    )
+    found = []
+    if table.fetchone() is not None:
+        found = database.execute("SELECT version_num FROM alembic_version").fetchall()
+    if len(found) != 1:
+        raise RefusedError(_NOT_OURS)
+    return str(found[0][0])
+
+
 def _require_ours(database: sqlite3.Connection) -> None:
-    table = database.execute("SELECT 1 FROM sqlite_master WHERE name = 'alembic_version'")
-    ours = table.fetchone() is not None
-    if not ours or len(database.execute("SELECT version_num FROM alembic_version").fetchall()) != 1:
-        raise RefusedError("it is not a database of Bill Collector")
+    revision = _revision(database)
+    # What a later version creates is unknown here; it is refused for its revision.
+    if revision in known_revisions() and not holds_only_own(database, revision):
+        raise RefusedError(_FOREIGN)
 
 
 def _take(source: Path, staged: Path) -> None:
@@ -241,10 +258,11 @@ def _take(source: Path, staged: Path) -> None:
         if _beside(source, suffix).is_file():
             shutil.copyfile(_beside(source, suffix), _beside(staged, suffix))
     with closing(sqlite3.connect(staged, isolation_level=None)) as copy:
+        # First, so that nothing of a changed database is run.
+        _require_ours(copy)
         copy.execute("PRAGMA journal_mode=DELETE").fetchall()
         if not _is_sound(copy):
             raise RefusedError(_DAMAGED)
-        _require_ours(copy)
         # Some damage to the header only shows when something is to be written.
         copy.execute("BEGIN IMMEDIATE")
         copy.execute("DELETE FROM alembic_version")
@@ -306,6 +324,12 @@ def _staged(given: Path, database: Path) -> Iterator[Path]:
             _remove_with_sidecars(staged)
 
 
+def _require_known_revision(copy: Path) -> None:
+    with closing(sqlite3.connect(copy)) as database:
+        if _revision(database) not in known_revisions():
+            raise RefusedError(_NEWER)
+
+
 def _finish(copy: Path) -> None:
     """End the web sessions of the copy and see it on disk.
 
@@ -316,6 +340,8 @@ def _finish(copy: Path) -> None:
             database.execute("PRAGMA journal_mode=DELETE").fetchall()
             with database:
                 database.execute("DELETE FROM web_session")
+                if database.execute("SELECT 1 FROM web_session").fetchone() is not None:
+                    raise RefusedError("a browser would stay signed in")
         _flush(copy)
     except (OSError, sqlite3.Error) as error:
         raise RefusedError(_NOT_COPIED) from error
@@ -487,5 +513,7 @@ def restore(
     with _staged(source, database) as staged:
         if judge is not None:
             judge(staged)
+        # After the judge, which may have more to say about a later version.
+        _require_known_revision(staged)
         _finish(staged)
         return _replace(staged, database)

@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
+from alembic import command
+from sqlalchemy import URL
 
 from bill_collector.storage import backup
 from bill_collector.storage.backup import (
@@ -19,7 +21,9 @@ from bill_collector.storage.backup import (
     back_up,
     restore,
 )
+from bill_collector.storage.engine import sqlite_engine
 from bill_collector.storage.repo import Repo, WebSession, database_path, open_database
+from bill_collector.storage.schema import migration_config
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 
@@ -733,3 +737,132 @@ def test_the_judge_may_change_the_copy(source: Path, backup_file: Path) -> None:
 
     restore(backup_file, source, judge=judge)
     assert names(source) == ["judged"] and names(backup_file) == ["restored"]
+
+
+# What a restored database may hold
+
+REVISIONS = ["0001", "0002", "0003", "0004"]
+A_SESSION = (
+    "INSERT INTO web_session VALUES ('planted', 'csrf', '2026-12-23 08:00:00.000000', "
+    "'2026-12-23 08:00:00.000000')"
+)
+
+
+def change(database: Path, *statements: str) -> None:
+    with closing(sqlite3.connect(database)) as raw, raw:
+        for statement in statements:
+            raw.execute(statement)
+
+
+def database_at(folder: Path, revision: str) -> Path:
+    """A database as the revisions up to this one leave it."""
+    folder.mkdir()
+    database = database_path(folder)
+    engine = sqlite_engine(URL.create("sqlite", database=str(database)))
+    config = migration_config()
+    with engine.connect() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, revision)
+    engine.dispose()
+    return database
+
+
+def restored_into(source: Path, tmp_path: Path) -> Path:
+    target = tmp_path / "restored"
+    target.mkdir()
+    restore(source, database_path(target))
+    return database_path(target)
+
+
+@pytest.mark.parametrize("revision", REVISIONS)
+def test_every_revision_is_restored_with_what_sqlite_adds(tmp_path: Path, revision: str) -> None:
+    source = database_at(tmp_path / "old", revision)
+    change(
+        source,
+        "INSERT INTO household (id, name, slug) VALUES ('h', 'Home', 'home')",
+        "ANALYZE",
+        # The table of row numbers stays after the table that caused it.
+        "CREATE TABLE numbered (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+        "DROP TABLE numbered",
+    )
+    assert names(restored_into(source, tmp_path)) == ["Home"]
+
+
+def test_a_database_upgraded_revision_by_revision_is_restored(tmp_path: Path) -> None:
+    database_at(tmp_path / "old", "0001")
+    open_database(tmp_path / "old").dispose()
+    restored_into(database_path(tmp_path / "old"), tmp_path)
+
+
+FOREIGN = {
+    "a trigger that plants a session": [
+        "CREATE TRIGGER t AFTER DELETE ON web_session BEGIN " + A_SESSION + "; END",
+        A_SESSION,
+    ],
+    "a trigger on the administrator": [
+        "CREATE TRIGGER t AFTER UPDATE ON admin BEGIN DELETE FROM household; END"
+    ],
+    "a view": ["CREATE VIEW v AS SELECT * FROM household"],
+    "a view in the place of a table": [
+        "ALTER TABLE web_session RENAME TO hidden",
+        "CREATE VIEW web_session AS SELECT * FROM hidden",
+    ],
+    "another table": ["CREATE TABLE evil (value)"],
+    "another index": ["CREATE INDEX evil ON bill (number)"],
+    "a virtual table": ["CREATE VIRTUAL TABLE evil USING fts5 (value)"],
+    "a virtual table with one of our names": [
+        "DROP TABLE meta",
+        "CREATE VIRTUAL TABLE meta USING fts5 (key, value)",
+    ],
+    "a table that only a later revision has, as an index": [
+        "CREATE INDEX web_session_csrf ON web_session (csrf_token)"
+    ],
+}
+
+
+@pytest.mark.parametrize("what", FOREIGN)
+def test_a_database_that_holds_something_else_is_refused(
+    source: Path, backup_file: Path, what: str
+) -> None:
+    change(backup_file, *FOREIGN[what])
+    before = data_files(source.parent)
+    with pytest.raises(RefusedError, match="Bill Collector does not create"):
+        restore(backup_file, source)
+    assert data_files(source.parent) == before
+
+
+def test_nothing_of_a_foreign_database_is_run(
+    source: Path, backup_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    change(backup_file, *FOREIGN["a trigger on the administrator"])
+    run: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection: sqlite3.Connection = connect(*args, **kwargs)  # type: ignore[call-overload]
+        if ".restore-" in str(args[0]):
+            connection.set_trace_callback(run.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    with pytest.raises(RefusedError):
+        restore(backup_file, source, judge=lambda copy: run.append("judged"))
+    assert all(statement.startswith("SELECT") for statement in run), run
+
+
+def test_a_newer_revision_is_refused_without_a_judge_too(source: Path, backup_file: Path) -> None:
+    change(backup_file, "UPDATE alembic_version SET version_num = '9999'")
+    with pytest.raises(RefusedError, match="newer version"):
+        restore(backup_file, source)
+
+
+def test_a_session_that_outlives_the_deletion_stops_the_restore(
+    source: Path, backup_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    change(backup_file, *FOREIGN["a trigger that plants a session"])
+    # Were such a trigger ever let through, the session must still not be restored.
+    monkeypatch.setattr(backup, "holds_only_own", lambda database, revision: True)
+    before = data_files(source.parent)
+    with pytest.raises(RefusedError, match="signed in"):
+        restore(backup_file, source)
+    assert data_files(source.parent) == before
