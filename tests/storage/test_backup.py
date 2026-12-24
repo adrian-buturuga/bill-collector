@@ -1,16 +1,21 @@
 import errno
 import os
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
 
 from bill_collector.storage import backup
-from bill_collector.storage.backup import BackupError, back_up
-from bill_collector.storage.repo import Repo, database_path, open_database
+from bill_collector.storage.backup import BackupError, RefusedError, back_up, restore
+from bill_collector.storage.repo import Repo, WebSession, database_path, open_database
+
+NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -183,7 +188,15 @@ def test_the_folder_is_synced_once_the_copy_has_its_name(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot sync a folder")
-@pytest.mark.parametrize(("code", "accepted"), [(errno.EINVAL, True), (errno.EIO, False)])
+@pytest.mark.parametrize(
+    ("code", "accepted"),
+    [
+        (errno.EINVAL, True),
+        (errno.ENOTSUP, True),
+        (errno.ENOSYS, True),
+        (errno.EIO, False),
+    ],
+)
 def test_a_folder_that_cannot_be_synced(
     source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, accepted: bool
 ) -> None:
@@ -214,3 +227,316 @@ def test_no_second_copy_of_the_same_state(source: Path, tmp_path: Path) -> None:
         raw.execute("UPDATE household SET name = 'Flat'")
     assert back_up(source, tmp_path / "second.db", unless_in=[first]) == tmp_path / "second.db"
     assert names(tmp_path / "second.db") == ["Flat"]
+
+
+# Restoring
+
+
+SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def data_files(folder: Path) -> dict[str, bytes]:
+    found = (path for path in folder.rglob("*") if path.is_file())
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in found}
+
+
+def left_with_a_log(database: Path, name: str) -> None:
+    """A database as a killed process leaves it: the last change is only in the log."""
+    script = (
+        "import os, sqlite3, sys\n"
+        "raw = sqlite3.connect(sys.argv[1])\n"
+        "raw.execute('PRAGMA journal_mode=WAL')\n"
+        "raw.execute('UPDATE household SET name = ?', (sys.argv[2],))\n"
+        "raw.commit()\n"
+        "os._exit(1)\n"
+    )
+    command = [sys.executable, "-c", script, str(database), name]
+    subprocess.run(command, check=False, timeout=60)
+    assert database.with_name(database.name + "-wal").stat().st_size > 0
+
+
+def seen(database: Path, scratch: Path) -> list[str]:
+    """The households in a database and its log, read from a copy so that nothing changes."""
+    shutil.rmtree(scratch, ignore_errors=True)
+    scratch.mkdir()
+    for suffix in ("", "-wal", "-journal"):
+        part = database.with_name(database.name + suffix)
+        if part.exists():
+            shutil.copyfile(part, scratch / part.name)
+    return names(scratch / database.name)
+
+
+@pytest.fixture
+def backup_file(source: Path, tmp_path: Path) -> Path:
+    """A backup that holds "restored", while the database itself has moved on."""
+    with closing(sqlite3.connect(source)) as raw, raw:
+        raw.execute("UPDATE household SET name = 'restored'")
+    target = back_up(source, tmp_path / "backup.db")
+    left_with_a_log(source, "current")
+    return target
+
+
+def test_restore_keeps_the_replaced_database(
+    source: Path, backup_file: Path, tmp_path: Path
+) -> None:
+    given = backup_file.read_bytes()
+
+    kept = restore(backup_file, source)
+
+    assert kept is not None and kept.parent == source.parent
+    assert kept.name.startswith("bill-collector.before-restore-") and kept.suffix == ".db"
+    # Complete by itself, with what was only in the log.
+    assert names(kept) == ["current"] and kept.read_bytes()[18:20] == b"\x01\x01"
+    assert names(source) == ["restored"]
+    assert {path.name for path in source.parent.iterdir()} == {source.name, kept.name}
+    assert backup_file.read_bytes() == given
+
+
+def test_restore_into_nothing(backup_file: Path, tmp_path: Path) -> None:
+    database = tmp_path / "new" / "bill-collector.db"
+    database.parent.mkdir()
+    assert restore(backup_file, database) is None
+    assert names(database) == ["restored"]
+    assert [path.name for path in database.parent.iterdir()] == [database.name]
+
+
+def test_restore_ends_the_sessions_of_the_backup(source: Path, tmp_path: Path) -> None:
+    engine = open_database(source.parent)
+    repo = Repo(engine)
+    repo.create_admin("hash", NOW)
+    assert repo.add_session(WebSession("token", "csrf", NOW, NOW), "hash")
+    engine.dispose()
+    copy = back_up(source, tmp_path / "backup.db")
+
+    restore(copy, source)
+
+    with closing(sqlite3.connect(source)) as raw:
+        assert raw.execute("SELECT count(*) FROM web_session").fetchone() == (0,)
+        assert raw.execute("SELECT password_hash FROM admin").fetchone() == ("hash",)
+
+
+def test_restore_reads_the_log_of_the_source_and_leaves_it(source: Path, tmp_path: Path) -> None:
+    """A database that somebody copied by hand, with its log."""
+    left_with_a_log(source, "logged")
+    database = tmp_path / "new" / "bill-collector.db"
+    database.parent.mkdir()
+    before = data_files(source.parent)
+
+    restore(source, database)
+
+    assert names(database) == ["logged"] and data_files(source.parent) == before
+
+
+def test_a_read_only_source_in_a_read_only_folder(
+    source: Path, backup_file: Path, tmp_path: Path
+) -> None:
+    folder = tmp_path / "medium"
+    folder.mkdir()
+    backup_file.rename(folder / "backup.db")
+    (folder / "backup.db").chmod(0o400)
+    folder.chmod(0o500)
+    try:
+        restore(folder / "backup.db", source)
+    finally:
+        folder.chmod(0o700)
+        (folder / "backup.db").chmod(0o600)
+    assert names(source) == ["restored"]
+    with source.open("rb+"):
+        pass
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"this is not a database at all" * 100, None],
+    ids=["empty", "garbage", "cut short"],
+)
+def test_a_useless_source_is_refused(
+    source: Path, backup_file: Path, content: bytes | None
+) -> None:
+    whole = backup_file.read_bytes()
+    backup_file.write_bytes(whole[: len(whole) // 2] if content is None else content)
+    before = data_files(source.parent)
+    with pytest.raises(RefusedError):
+        restore(backup_file, source)
+    assert data_files(source.parent) == before
+
+
+@pytest.mark.parametrize("what", ["nothing", "folder", "itself"])
+def test_a_source_that_is_none_is_refused(source: Path, tmp_path: Path, what: str) -> None:
+    given = {"nothing": tmp_path / "none", "folder": tmp_path, "itself": source}[what]
+    before = data_files(source.parent)
+    with pytest.raises(RefusedError):
+        restore(given, source)
+    assert data_files(source.parent) == before
+
+
+def test_what_the_judge_refuses_is_not_restored(source: Path, backup_file: Path) -> None:
+    before = data_files(source.parent)
+
+    def judge(copy: Path) -> None:
+        # What will be put in place, not the source, which may change meanwhile.
+        assert copy != backup_file and names(copy) == ["restored"]
+        raise LookupError("no")
+
+    with pytest.raises(LookupError):
+        restore(backup_file, source, judge=judge)
+    assert data_files(source.parent) == before
+
+
+@pytest.mark.parametrize("holding", ["a connection", "a file"])
+def test_a_database_in_use_is_left_alone(source: Path, backup_file: Path, holding: str) -> None:
+    if holding == "a file" and sys.platform != "win32":
+        pytest.skip("only Windows cannot replace an open file")
+    with closing(sqlite3.connect(source)) as other, source.open("rb") as file:
+        other.execute("SELECT * FROM household").fetchall()
+        if holding == "a file":
+            other.close()
+        else:
+            file.close()
+        before = sorted(path.name for path in source.parent.iterdir())
+        with pytest.raises(RefusedError, match="in use"):
+            restore(backup_file, source)
+        assert sorted(path.name for path in source.parent.iterdir()) == before
+    assert names(source) == ["current"]
+
+
+@pytest.mark.parametrize("main", [b"no database" * 1000, None], ids=["damaged", "missing"])
+def test_the_files_of_a_broken_database_are_kept(
+    source: Path, backup_file: Path, main: bytes | None
+) -> None:
+    """Nothing can be made of them here, and they must not meet the restored one."""
+    log = source.with_name(source.name + "-wal")
+    logged = log.read_bytes()
+    if main is None:
+        source.unlink()
+    else:
+        source.write_bytes(main)
+
+    kept = restore(backup_file, source)
+
+    assert kept is not None and kept.is_dir() and kept.name.endswith("-files")
+    expected = {log.name: logged} | ({} if main is None else {source.name: main})
+    assert data_files(kept) == expected
+    assert names(source) == ["restored"]
+    assert {path.name for path in source.parent.iterdir()} == {source.name, kept.name}
+
+
+def test_restoring_twice_keeps_both(source: Path, backup_file: Path) -> None:
+    first = restore(backup_file, source)
+    second = restore(backup_file, source)
+    assert first is not None and second is not None and first != second
+    assert names(first) == ["current"] and names(second) == ["restored"]
+
+
+def test_leftovers_of_a_killed_restore_are_removed(source: Path, backup_file: Path) -> None:
+    (source.parent / ".bill-collector.restore-abc.tmp").write_bytes(b"half")
+    folder = source.parent / ".bill-collector.restore-def.tmp"
+    folder.mkdir()
+    (folder / "bill-collector.db").write_bytes(b"half")
+    restore(backup_file, source)
+    assert not list(source.parent.glob(".bill-collector.*"))
+
+
+def test_the_restored_file_is_as_private_as_a_new_one(
+    source: Path, backup_file: Path, tmp_path: Path
+) -> None:
+    def rights(path: Path) -> str:
+        if sys.platform != "win32":
+            return oct(stat.S_IMODE(path.stat().st_mode))
+        command = ["icacls", str(path)]
+        done = subprocess.run(command, capture_output=True, text=True, check=True)
+        return done.stdout.replace(str(path), "")
+
+    new = rights(source)
+    # However open the backup is.
+    backup_file.chmod(0o666)
+    previous = os.umask(0)
+    try:
+        restore(backup_file, source)
+    finally:
+        os.umask(previous)
+    assert rights(source) == new
+
+
+# Ends itself before the file operation or SQL statement with the given number.
+KILLED = """
+import os, sqlite3, sys
+from pathlib import Path
+from bill_collector.storage.backup import restore
+
+left = int(sys.argv[3])
+
+def step(*_):
+    global left
+    left -= 1
+    if left == 0:
+        os._exit(9)
+
+connect = sqlite3.connect
+
+def traced(*args, **kwargs):
+    connection = connect(*args, **kwargs)
+    connection.set_trace_callback(step)
+    return connection
+
+sqlite3.connect = traced
+WATCHED = {"open", "shutil.copyfile", "shutil.rmtree", "sqlite3.connect"}
+sys.addaudithook(
+    lambda event, args: step() if event in WATCHED or event.startswith("os.") else None
+)
+restore(Path(sys.argv[1]), Path(sys.argv[2]))
+"""
+
+
+@pytest.mark.parametrize("state", ["healthy", "damaged"])
+def test_a_kill_at_any_step(source: Path, backup_file: Path, tmp_path: Path, state: str) -> None:
+    """The name always holds the old database or the restored one, and nothing is lost."""
+    log = source.with_name(source.name + "-wal")
+    if state == "damaged":
+        source.write_bytes(b"no database" * 1000)
+    old = {source.name: source.read_bytes(), log.name: log.read_bytes()}
+    saved = tmp_path / "saved"
+    shutil.copytree(source.parent, saved)
+    for number in range(1, 500):
+        shutil.rmtree(source.parent)
+        shutil.copytree(saved, source.parent)
+        command = [sys.executable, "-c", KILLED, str(backup_file), str(source), str(number)]
+        code = subprocess.run(command, check=False, timeout=60).returncode
+        if code == 0:
+            break
+        assert code == 9
+        assert_old_or_restored(source, old, tmp_path / "scratch", state)
+        # The next try works, whatever the killed one left behind.
+        restore(backup_file, source)
+        assert names(source) == ["restored"]
+    assert number > 20 and names(source) == ["restored"]
+
+
+def assert_old_or_restored(source: Path, old: dict[str, bytes], scratch: Path, state: str) -> None:
+    assert source.is_file()
+    folders = [path for path in source.parent.glob("*.before-restore-*-files") if path.is_dir()]
+    if state == "damaged":
+        # The old files are still where they were, or a whole copy of them is beside.
+        in_place = all(
+            (source.parent / name).exists() and (source.parent / name).read_bytes() == content
+            for name, content in old.items()
+        )
+        if not in_place:
+            assert any(data_files(folder) == old for folder in folders)
+        if source.read_bytes() != old[source.name]:
+            assert seen(source, scratch) == ["restored"]
+        return
+    found = seen(source, scratch)
+    assert found in (["current"], ["restored"])
+    if found == ["restored"]:
+        kept = list(source.parent.glob("*.before-restore-*Z.db"))
+        assert [names(path) for path in kept] == [["current"]]
+
+
+def test_the_kept_database_has_the_date_of_its_last_change(source: Path, backup_file: Path) -> None:
+    """The owner tells the copies apart by it."""
+    then = datetime(2026, 11, 5, 14, 30, tzinfo=UTC).timestamp()
+    for path in source.parent.iterdir():
+        os.utime(path, (then, then))
+    kept = restore(backup_file, source)
+    assert kept is not None and kept.stat().st_mtime == then

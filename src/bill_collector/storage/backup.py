@@ -1,14 +1,17 @@
-"""A copy of the database, also while the application is using it."""
+"""Copies of the database: a backup, also while the application is using it, and its restore."""
 
 import errno
 import filecmp
 import glob
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager, suppress
+from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path, PurePath
 
 from bill_collector.files import give_name
@@ -16,6 +19,17 @@ from bill_collector.files import give_name
 
 class BackupError(Exception):
     """The copy could not be made or is not sound; there is no backup."""
+
+
+class RefusedError(BackupError):
+    """There is no restore, and the data is as it was; the text says why."""
+
+
+_DAMAGED = "it is damaged, or not a database"
+_IN_USE = (
+    "a file of the database is in use by another program; close it, also a database viewer "
+    "or a running backup, and try again"
+)
 
 
 def _read_only_uri(source: PurePath) -> str:
@@ -27,6 +41,12 @@ def _read_only_uri(source: PurePath) -> str:
     return f"{address}?mode=ro"
 
 
+def _is_sound(database: sqlite3.Connection) -> bool:
+    if database.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        return False
+    return database.execute("PRAGMA foreign_key_check").fetchone() is None
+
+
 def _copy(source: Path, target: Path) -> None:
     """Copy one moment of the database into a single file and check that it is sound."""
     with (
@@ -36,8 +56,7 @@ def _copy(source: Path, target: Path) -> None:
         original.backup(copy)
         # Otherwise whoever opens the copy would find it split into several files again.
         copy.execute("PRAGMA journal_mode=DELETE").fetchall()
-        sound = copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        if not sound or copy.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        if not _is_sound(copy):
             raise BackupError("the copy is damaged, and so probably is the database")
 
 
@@ -59,7 +78,7 @@ def _sync_folder(folder: Path) -> None:
         os.fsync(descriptor)
     except OSError as error:
         # Some file systems cannot sync a folder at all.
-        if error.errno != errno.EINVAL:
+        if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
             raise
     finally:
         os.close(descriptor)
@@ -115,3 +134,228 @@ def back_up(source: Path, target: Path, *, unless_in: Sequence[Path] = ()) -> Pa
     finally:
         for suffix in ("", "-journal", "-wal", "-shm"):
             Path(name + suffix).unlink(missing_ok=True)
+
+
+# Restoring
+#
+# The database keeps its name all the time: the copy that takes its place is prepared beside it
+# and renamed over it in one step. Before that step, the old one is copied under a new name, and
+# its log is merged into it, so that nothing of it can meet the restored one.
+
+
+def _beside(database: Path, suffix: str) -> Path:
+    return database.with_name(database.name + suffix)
+
+
+def _temporary_prefix(database: Path) -> str:
+    return f".{database.stem}.restore-"
+
+
+def _temporary(database: Path) -> Path:
+    """A new empty file for its owner only, hidden beside the database."""
+    descriptor, name = tempfile.mkstemp(
+        dir=database.parent, prefix=_temporary_prefix(database), suffix=".tmp"
+    )
+    os.close(descriptor)
+    path = Path(name)
+    path.chmod(0o600)
+    return path
+
+
+def _remove_with_sidecars(path: Path) -> None:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        _beside(path, suffix).unlink(missing_ok=True)
+
+
+def _remove_leftovers(database: Path, source: Path) -> None:
+    """What a killed restore left; copies only. No other restore runs at the same time."""
+    for path in database.parent.glob(f"{_temporary_prefix(database)}*"):
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        elif path != source.resolve():
+            with suppress(OSError):
+                path.unlink()
+
+
+def _require_a_source(source: Path, database: Path) -> None:
+    if not source.is_file():
+        raise RefusedError("there is no such file")
+    if database.exists() and source.samefile(database):
+        raise RefusedError("that is the database that is in use")
+
+
+def _require_ours(database: sqlite3.Connection) -> None:
+    table = database.execute("SELECT 1 FROM sqlite_master WHERE name = 'alembic_version'")
+    ours = table.fetchone() is not None
+    if not ours or len(database.execute("SELECT version_num FROM alembic_version").fetchall()) != 1:
+        raise RefusedError("it is not a database of Bill Collector")
+
+
+def _take(source: Path, staged: Path) -> None:
+    """Make one complete and sound file of the source, which is only read."""
+    # Byte by byte: opened as a database, a source with a log would be written beside.
+    shutil.copyfile(source, staged)
+    for suffix in ("-wal", "-journal"):
+        if _beside(source, suffix).is_file():
+            shutil.copyfile(_beside(source, suffix), _beside(staged, suffix))
+    with closing(sqlite3.connect(staged)) as copy:
+        copy.execute("PRAGMA journal_mode=DELETE").fetchall()
+        if not _is_sound(copy):
+            raise RefusedError(_DAMAGED)
+        _require_ours(copy)
+
+
+@contextmanager
+def _staged(source: Path, database: Path) -> Iterator[Path]:
+    """The copy that will be put in place, gone again if it was not. This one gets checked."""
+    _require_a_source(source, database)
+    staged = _temporary(database)
+    try:
+        try:
+            _take(source, staged)
+        except (OSError, sqlite3.OperationalError) as error:
+            raise RefusedError(
+                "it could not be copied into the data folder; check that the file can be read, "
+                "and that the folder can be written and has enough space"
+            ) from error
+        except sqlite3.DatabaseError:
+            raise RefusedError(_DAMAGED) from None
+        yield staged
+    finally:
+        _remove_with_sidecars(staged)
+
+
+def _end_sessions(copy: Path) -> None:
+    """A backup must not sign in again a browser that was signed out since."""
+    with closing(sqlite3.connect(copy)) as database:
+        database.execute("PRAGMA journal_mode=DELETE").fetchall()
+        with database:
+            database.execute("DELETE FROM web_session")
+
+
+def _require_unused(paths: Sequence[Path]) -> None:
+    """Windows cannot replace a file that is open; find that out before anything changes."""
+    if sys.platform != "win32":
+        return
+    for path in paths:
+        try:
+            # Renaming a file to its own name fails like replacing it, and changes nothing.
+            os.replace(path, path)
+        except PermissionError:
+            raise RefusedError(_IN_USE) from None
+
+
+def _merge_log(database: Path) -> bool:
+    """Put everything into the main file; whether that file alone is now sound.
+
+    Also how a program that has the database open is noticed, on every system.
+    """
+    try:
+        with closing(sqlite3.connect(database, timeout=0, isolation_level=None)) as old:
+            old.execute("PRAGMA locking_mode=EXCLUSIVE")
+            if old.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise RefusedError(_IN_USE)
+            return _is_sound(old)
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorname.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+            raise RefusedError(_IN_USE) from None
+        raise
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _new_name(database: Path) -> str:
+    """The start of a name for the replaced database that neither form of it has yet."""
+    stem = f"{database.stem}.before-restore-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    for number in count(1):
+        name = stem if number == 1 else f"{stem}-{number}"
+        taken = (f"{name}.db", f"{name}-files")
+        if not any(os.path.lexists(database.parent / other) for other in taken):
+            break
+    return name
+
+
+def _keep_files(database: Path) -> Path:
+    """Copy the database and its logs as they are into a new folder, complete once it is there."""
+    temporary = Path(
+        tempfile.mkdtemp(dir=database.parent, prefix=_temporary_prefix(database), suffix=".tmp")
+    )
+    for part in (database, _beside(database, "-wal"), _beside(database, "-journal")):
+        if part.is_file():
+            shutil.copyfile(part, temporary / part.name)
+            (temporary / part.name).chmod(0o600)
+            _flush(temporary / part.name)
+    _sync_folder(temporary)
+    folder = database.parent / f"{_new_name(database)}-files"
+    temporary.rename(folder)
+    _sync_folder(database.parent)
+    return folder
+
+
+def _keep(database: Path) -> Path:
+    """Copy the database that is about to be replaced; one file if it is sound.
+
+    Its files are copied first, because SQLite may drop a log that it cannot make sense of.
+    """
+    parts = (database, _beside(database, "-wal"))
+    changed = max((part.stat().st_mtime for part in parts if part.is_file()), default=None)
+    files = _keep_files(database)
+    try:
+        sound = database.is_file() and _merge_log(database)
+    except RefusedError:
+        shutil.rmtree(files)
+        raise
+    if not sound:
+        return files
+    target = database.parent / f"{files.name.removesuffix('-files')}.db"
+    temporary = _temporary(database)
+    shutil.copyfile(database, temporary)
+    if changed is not None:
+        os.utime(temporary, (changed, changed))
+    _flush(temporary)
+    _publish(temporary, target)
+    shutil.rmtree(files)
+    return target
+
+
+def _retire(database: Path) -> Path | None:
+    """Keep the database and leave nothing beside it; where it was kept, if there was one."""
+    sidecars = [_beside(database, suffix) for suffix in ("-wal", "-shm", "-journal")]
+    found = [path for path in (database, *sidecars) if path.is_file()]
+    _require_unused(found)
+    # The shared memory file holds no data.
+    holds_data = any(path.stat().st_size for path in found if not path.name.endswith("-shm"))
+    kept = _keep(database) if holds_data else None
+    # Merged and kept, the log is gone; data in one now was written just now.
+    log = sidecars[0]
+    if kept is not None and kept.is_file() and log.is_file() and log.stat().st_size:
+        raise RefusedError(_IN_USE)
+    for path in sidecars:
+        path.unlink(missing_ok=True)
+    _sync_folder(database.parent)
+    return kept
+
+
+def restore(
+    source: Path, database: Path, *, judge: Callable[[Path], None] | None = None
+) -> Path | None:
+    """Put a copy of ``source`` in the place of ``database``; where the replaced one went.
+
+    ``judge`` sees the copy before anything is changed and refuses it by raising. The caller
+    makes sure that the application does not run; the folder of the database must exist. Web
+    sessions are not restored. Whenever the process ends, the name holds either the old database
+    or the restored one.
+
+    Raises :class:`RefusedError` with the data as it was, and :class:`OSError` or
+    :class:`sqlite3.Error` if it did not finish.
+    """
+    _remove_leftovers(database, source)
+    with _staged(source, database) as staged:
+        if judge is not None:
+            judge(staged)
+        _end_sessions(staged)
+        _flush(staged)
+        kept = _retire(database)
+        os.replace(staged, database)
+        _sync_folder(database.parent)
+    return kept

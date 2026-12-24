@@ -8,11 +8,12 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from enum import StrEnum, auto
@@ -113,6 +114,10 @@ class HouseholdInUseError(ValueError):
 
 class UpgradeBackupError(Exception):
     """The database could not be copied, so it was not upgraded."""
+
+
+class NewerDatabaseError(Exception):
+    """A database of a later version, which this one cannot open."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1022,6 +1027,15 @@ def migration_config() -> Config:
     config = Config()
     config.set_main_option("script_location", "bill_collector.storage:migrations")
     return config
+
+
+def require_known_revision(database: Path) -> None:
+    """Raise :class:`NewerDatabaseError` if this version could not open the database."""
+    with closing(sqlite3.connect(database)) as raw:
+        found = raw.execute("SELECT version_num FROM alembic_version").fetchone()
+    scripts = ScriptDirectory.from_config(migration_config())
+    if found[0] not in {script.revision for script in scripts.walk_revisions()}:
+        raise NewerDatabaseError
 
 
 def _connect_first(engine: Engine) -> None:

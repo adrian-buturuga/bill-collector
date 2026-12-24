@@ -8,10 +8,12 @@ import argparse
 import io
 import logging
 import os
+import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
+from functools import partial
 from importlib.metadata import version
 from ipaddress import ip_address
 from pathlib import Path
@@ -22,6 +24,7 @@ from alembic.util import CommandError
 from filelock import FileLock, Timeout
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
+from sqlalchemy import URL
 from sqlalchemy.exc import DatabaseError
 
 import asyncio
@@ -39,20 +42,30 @@ from bill_collector.serving import (
     StopSignals,
     serve_together,
 )
-from bill_collector.storage.backup import BackupError, back_up, partial_files
+from bill_collector.storage.backup import (
+    BackupError,
+    RefusedError,
+    back_up,
+    partial_files,
+    restore,
+)
+from bill_collector.storage.engine import sqlite_engine
 from bill_collector.storage.repo import (
     VAULT_MARKER,
+    NewerDatabaseError,
     Repo,
     UpgradeBackupError,
     database_path,
     open_database,
     partial_upgrade_copies,
     private_folder,
+    require_known_revision,
 )
 from bill_collector.vault import (
     KeychainError,
     Vault,
     VaultError,
+    check_key,
     check_keychain,
     current_user,
     decode_key,
@@ -91,6 +104,14 @@ Copy the database, also while the application runs. The key is not in the copy.
 
 A backup that is killed half way can leave a hidden, partial file beside the target, named like
 it with a dot in front and .tmp at the end. It holds bill data, so delete it.
+"""
+_RESTORE_HELP = """\
+Put a backup, or another copy of the database, in the place of the database. The application
+must be stopped.
+
+The database that is replaced is kept beside it under a new name. Every browser is signed out,
+and the password for the page is the one from the backup. The key is not changed: it must be the
+one that opens the saved passwords in the backup.
 """
 _NEW_KEY = 'A key file is made with "bill-collector create-key --out PATH".'
 _CONTAINER_STEPS = "The comments in compose.yaml give the steps for Docker."
@@ -149,6 +170,13 @@ def _confirm(args: argparse.Namespace, explanation: str, phrase: str = "yes") ->
 def _database(settings: Settings, *, create: bool = False) -> Iterator[Repo]:
     """The database, up to date and with no other process allowed to change it."""
     _require_database(settings, create)
+    with _locked(settings), _engine(settings) as repo:
+        yield repo
+
+
+@contextmanager
+def _locked(settings: Settings) -> Iterator[None]:
+    """The data folder, made if needed, with no other process allowed to change it."""
     try:
         folder = private_folder(settings.data_dir)
         lock = FileLock(
@@ -161,13 +189,12 @@ def _database(settings: Settings, *, create: bool = False) -> Iterator[Repo]:
         lock.acquire()
     except Timeout:
         raise Problem(
-            "bill-collector is already running with this data folder. Stop it first."
+            f"bill-collector is already running with this data folder. Stop it first. {_UNCHANGED}"
         ) from None
     except (OSError, NotImplementedError) as error:
         raise _unusable_folder(settings, error) from error
     try:
-        with _engine(settings) as repo:
-            yield repo
+        yield
     finally:
         lock.release()
 
@@ -578,7 +605,8 @@ def _reset_admin(args: argparse.Namespace) -> None:
 def _backup(args: argparse.Namespace) -> None:
     settings = Settings()
     _require_database(settings, create=False)
-    source, target = database_path(settings.data_dir), args.out.absolute()
+    # The real folder: behind the letter of a mapped drive SQLite cannot write.
+    source, target = database_path(settings.data_dir), args.out.parent.resolve() / args.out.name
     if target.name.startswith(source.name) and settings.in_data_dir(target):
         raise Problem("That name belongs to the database itself. Choose another one.")
     try:
@@ -603,6 +631,114 @@ def _backup(args: argparse.Namespace) -> None:
             f"Note: {path} was left by an interrupted backup and holds bill data. Unless another "
             "backup is running at the moment, delete it."
         )
+
+
+# Restore
+
+
+def _changed(path: Path) -> str:
+    """When a database was last written, its log included."""
+    parts = (path, path.with_name(f"{path.name}-wal"))
+    newest = max(part.stat().st_mtime for part in parts if part.is_file())
+    return f"{datetime.fromtimestamp(newest, UTC):%Y-%m-%d %H:%M} UTC"
+
+
+def _what_is_replaced(settings: Settings, source: Path) -> str:
+    database = database_path(settings.data_dir)
+    start = f"The copy to restore is {source}, last changed {_changed(source)}."
+    after = "Every browser is signed out, and the password for the page is the one from the copy."
+    if not database.is_file():
+        return f"{start}\nThere is no database in {settings.data_dir} yet. {after}"
+    return (
+        f"{start}\nIt replaces the database in {settings.data_dir}, last changed "
+        f"{_changed(database)}, which is kept beside it under a new name.\n{after}"
+    )
+
+
+def _other_key(settings: Settings, error: VaultError) -> str:
+    """What the owner can do about a copy that the key in use does not open."""
+    if isinstance(error, KeychainError):
+        return "Try again when the system keychain can be used."
+    if settings.key_file is None:
+        way = (
+            "A key in the system keychain is deleted when it is replaced, and cannot be moved "
+            "to another computer. Take a newer backup."
+        )
+    else:
+        way = (
+            "If you replaced the key since the backup was made, set BILL_COLLECTOR_KEY_FILE to "
+            "the old key file (with Docker, name it at the end of compose.yaml) and try again."
+        )
+    return (
+        f'{way} If that key is gone, see "A backup whose key is gone" in docs/backup.md: the '
+        "bills come back, and you sign in to the providers again."
+    )
+
+
+def _require_restorable(settings: Settings, source: Path, copy: Path) -> None:
+    try:
+        require_known_revision(copy)
+    except NewerDatabaseError:
+        raise Problem(
+            f"{source} was made by a newer version of bill-collector. Install that version, or "
+            f"a later one, and restore again. {_UNCHANGED}"
+        ) from None
+    engine = sqlite_engine(URL.create("sqlite", database=str(copy)))
+    try:
+        check_key(settings, Repo(engine))
+    except VaultError as error:
+        raise Problem(
+            f"Problem with the key: {error}, so {source} was not restored. {_UNCHANGED}\n"
+            f"{_other_key(settings, error)}"
+        ) from None
+    finally:
+        engine.dispose()
+
+
+def _judge_restore(args: argparse.Namespace, settings: Settings, copy: Path) -> None:
+    """Everything that can refuse, before anything is changed."""
+    _require_restorable(settings, args.file, copy)
+    _confirm(args, _what_is_replaced(settings, args.file))
+
+
+def _say_restored(kept: Path | None) -> None:
+    _say("Restored.")
+    if kept is not None and kept.is_dir():
+        _say(f"The database from before was damaged. Its files are kept in {kept}")
+    elif kept is not None:
+        _say(
+            f"The database from before is in {kept}\n"
+            "It holds bill data. To go back to it, restore that file; delete it when you no "
+            "longer need it."
+        )
+    _say(
+        "Now start the application. Every browser has to sign in again, with the password from "
+        "the backup: a newer one no longer works. Change it under Settings."
+    )
+
+
+def _restore(args: argparse.Namespace) -> None:
+    settings = Settings()
+    unfinished = (
+        "The database is complete: it is either still the one from before or already the "
+        "restored one. Run the same command again."
+    )
+    with _locked(settings):
+        database = database_path(settings.data_dir)
+        try:
+            kept = restore(args.file, database, judge=partial(_judge_restore, args, settings))
+        except RefusedError as error:
+            text = f"{args.file} was not restored: {error}. {_UNCHANGED}"
+            raise Problem(text) from error.__cause__
+        except (OSError, sqlite3.Error) as error:
+            raise Problem(
+                f"The restore did not finish ({type(error).__name__}). Check that the data "
+                f"folder can be written and has enough space. {unfinished}"
+            ) from error
+        except KeyboardInterrupt:
+            _complain(unfinished)
+            raise
+    _say_restored(kept)
 
 
 # The command line
@@ -686,6 +822,10 @@ def _parser() -> argparse.ArgumentParser:
         "backup", _backup, "copy the database, also while the application runs", _BACKUP_HELP
     )
     backup.add_argument("--out", type=Path, required=True, metavar="PATH", help="the new file")
+    restored = asks(
+        command("restore", _restore, "put a backup in the place of the database", _RESTORE_HELP)
+    )
+    restored.add_argument("file", type=Path, metavar="FILE", help="the backup")
     return parser
 
 

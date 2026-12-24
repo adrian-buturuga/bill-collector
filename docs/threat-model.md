@@ -94,9 +94,10 @@ updated at every milestone. This version is for milestone M1, which knows only i
 
 *Wants* to get back in, or to get code or false data into the program.
 
-- **An old backup** brings back its password, also one that was changed because somebody knew it. It
-  can bring back sessions that were ended. [After a restore](backup.md#after-a-restore), change the
-  password. The program does not do this by itself yet.
+- **An old backup** brings back its password, also one that was changed because somebody knew it.
+  `restore` ends every web session, also those in the backup; a file that is copied into place by
+  hand brings them back. [After a restore](backup.md#after-a-restore), change the password if
+  somebody else may know it.
 - **A changed backup** cannot hold secrets that the key does not open, and a saved secret cannot be
   moved to another account. All text in it is escaped like that of a provider.
 - **What remains:** nothing shows that a backup was changed. It can hold a password that the

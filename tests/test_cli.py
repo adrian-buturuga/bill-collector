@@ -4,6 +4,7 @@ import io
 import os
 import pkgutil
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -172,6 +173,7 @@ def test_help_lists_every_command(home: Home) -> None:
     code, text = home.run("--help")
     assert code == 0
     commands = ["serve", "create-key", "rotate-key", "reset-admin", "reset-credentials", "backup"]
+    commands.append("restore")
     assert all(command in text for command in commands)
 
 
@@ -894,6 +896,243 @@ def test_backup_refuses_a_useless_place(with_file: Home, out: str) -> None:
     code, _ = with_file.run("backup", "--out", with_file.folder / out)
     assert code == 2
     assert not (with_file.folder / out).exists()
+
+
+# restore
+
+
+def data_files(home: Home) -> dict[str, bytes]:
+    found = (path for path in home.data.rglob("*") if path.is_file())
+    return {
+        path.relative_to(home.data).as_posix(): path.read_bytes()
+        for path in found
+        if path.name != "bill-collector.lock"
+    }
+
+
+def households(home: Home) -> list[str]:
+    return home.use(lambda repo: sorted(found.name for found in repo.list_households()))
+
+
+def backed_up(home: Home) -> Path:
+    """A backup of the installation as it is, which then changes."""
+    out = home.folder / "backup.db"
+    assert home.run("backup", "--out", out)[0] == 0
+    home.use(lambda repo: repo.add_household("Later"))
+    return out
+
+
+def restored_from(home: Home, backup_file: Path) -> str:
+    code, text = home.run("restore", backup_file, "--yes")
+    assert code == 0, text
+    assert "Restored." in text
+    return text
+
+
+def assert_refused(home: Home, backup_file: Path) -> str:
+    before = data_files(home)
+    code, text = home.run("restore", backup_file, "--yes")
+    assert code == 2, text
+    assert "Nothing was changed" in text and "Restored." not in text
+    assert data_files(home) == before
+    return text
+
+
+def test_restore(with_file: Home) -> None:
+    out = backed_up(with_file)
+
+    text = restored_from(with_file, out)
+
+    assert households(with_file) == ["Home"]
+    assert with_file.use(lambda repo: repo.get_session("token-hash")) is None
+    assert with_file.use(Repo.admin_password_hash) == "hash"
+    assert with_file.opens_with(read_key_file(with_file.key))
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    assert str(kept.resolve()) in text
+    assert "password from the backup" in text and "sign in again" in text
+    assert "Example Street" not in text
+
+
+def test_the_data_from_before_can_be_restored_again(with_file: Home) -> None:
+    restored_from(with_file, backed_up(with_file))
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    restored_from(with_file, kept)
+    assert households(with_file) == ["Home", "Later"]
+
+
+def test_restore_into_an_empty_data_folder(with_file: Home) -> None:
+    out = backed_up(with_file)
+    shutil.rmtree(with_file.data)
+
+    text = restored_from(with_file, out)
+
+    assert households(with_file) == ["Home"]
+    assert "no database" in text and "before-restore" not in text
+
+
+@pytest.mark.parametrize("answer", ["yes", "no", None])
+def test_restore_asks_first_and_names_both_dates(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch, answer: str | None
+) -> None:
+    out = backed_up(with_file)
+    made = datetime(2026, 11, 5, 14, 30, tzinfo=UTC).timestamp()
+    os.utime(out, (made, made))
+    used = datetime(2026, 12, 20, 9, 15, tzinfo=UTC).timestamp()
+    for path in with_file.data.glob("bill-collector.db*"):
+        os.utime(path, (used, used))
+    before = data_files(with_file)
+    if answer is None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
+    else:
+        typing(monkeypatch, f"{answer}\n")
+
+    code, text = with_file.run("restore", out)
+
+    assert "2026-11-05 14:30 UTC" in text and "2026-12-20 09:15 UTC" in text
+    assert str(out) in text and str(with_file.data) in text
+    if answer == "yes":
+        assert code == 0 and households(with_file) == ["Home"]
+    else:
+        assert code == 2 and "Nothing was changed" in text
+        assert data_files(with_file) == before
+    assert not list(with_file.data.glob(".*.tmp"))
+
+
+def test_restore_is_refused_while_the_application_runs(with_file: Home) -> None:
+    out = backed_up(with_file)
+    with FileLock(with_file.data / "bill-collector.lock"):
+        assert "Stop it first" in assert_refused(with_file, out)
+
+
+def test_restore_is_refused_while_a_file_is_in_use(with_file: Home) -> None:
+    out = backed_up(with_file)
+    with closing(sqlite3.connect(with_file.data / "bill-collector.db")) as viewer:
+        viewer.execute("SELECT * FROM household").fetchall()
+        assert "in use" in assert_refused(with_file, out)
+
+
+def altered(path: Path, statement: str) -> None:
+    with closing(sqlite3.connect(path)) as raw, raw:
+        raw.execute(statement)
+
+
+def test_restore_refuses_a_damaged_file(with_file: Home) -> None:
+    out = backed_up(with_file)
+    out.write_bytes(out.read_bytes()[:5000])
+    assert "damaged" in assert_refused(with_file, out)
+
+
+def test_restore_refuses_a_file_from_a_newer_version(with_file: Home) -> None:
+    out = backed_up(with_file)
+    altered(out, "UPDATE alembic_version SET version_num = 'from-the-future'")
+    assert "newer version" in assert_refused(with_file, out)
+
+
+@pytest.mark.parametrize("statement", ["CREATE TABLE other (value)", None], ids=["other", "empty"])
+def test_restore_refuses_another_database(with_file: Home, statement: str | None) -> None:
+    out = with_file.folder / "other.db"
+    if statement is None:
+        out.touch()
+    else:
+        altered(out, statement)
+    assert "not a database of Bill Collector" in assert_refused(with_file, out)
+
+
+def test_restore_refuses_a_missing_file(with_file: Home) -> None:
+    assert "no such file" in assert_refused(with_file, with_file.folder / "none.db")
+
+
+def test_restore_takes_an_older_layout_without_upgrading_it(home: Home) -> None:
+    out = home.folder / "old.db"
+    config = Config()
+    config.set_main_option("script_location", "bill_collector.storage:migrations")
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{out.as_posix()}")
+    command.upgrade(config, "0003")
+
+    restored_from(home, out)
+
+    with closing(sqlite3.connect(home.data / "bill-collector.db")) as raw:
+        assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == ("0003",)
+    assert not list(home.data.glob("*.before-0003*"))
+
+
+def test_restore_refuses_a_backup_from_before_a_new_key_file(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = backed_up(with_file)
+    assert with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")[0] == 0
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.new))
+    keys = with_file.key.read_bytes(), with_file.new.read_bytes()
+
+    text = assert_refused(with_file, out)
+
+    assert "does not match" in text and "old key file" in text and "docs/backup.md" in text
+    assert (with_file.key.read_bytes(), with_file.new.read_bytes()) == keys
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.key))
+    restored_from(with_file, out)
+
+
+def test_restore_without_the_key_file_creates_none(with_file: Home) -> None:
+    out = backed_up(with_file)
+    with_file.key.unlink()
+    assert "missing" in assert_refused(with_file, out)
+    assert not with_file.key.exists()
+
+
+def test_restore_needs_no_key_for_a_backup_without_saved_passwords(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home.use(lambda repo: repo.add_household("Home"))
+    out = home.folder / "backup.db"
+    assert home.run("backup", "--out", out)[0] == 0
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(home.key))
+    restored_from(home, out)
+    assert not home.key.exists()
+
+
+def test_restore_refuses_a_backup_from_before_a_new_key_in_the_keychain(
+    with_keychain: Home, keychain: Keychain
+) -> None:
+    out = backed_up(with_keychain)
+    assert with_keychain.run("rotate-key", "--yes")[0] == 0
+    before = dict(keychain)
+
+    text = assert_refused(with_keychain, out)
+
+    assert "keychain" in text and "docs/backup.md" in text
+    assert keychain == before
+
+
+def test_restore_never_changes_the_keychain(with_keychain: Home, keychain: Keychain) -> None:
+    """Also not to finish a rotation that was cut short, as the start would."""
+    out = backed_up(with_keychain)
+    [(current, user)] = list(keychain)
+    pending = current.replace("bill-collector:", "bill-collector-pending:")
+    keychain[pending, user] = keychain.pop((current, user))
+    keychain[current, user] = encode_key(generate_key())
+    before = dict(keychain)
+
+    restored_from(with_keychain, out)
+
+    assert keychain == before
+
+
+def test_backup_to_a_linked_folder_uses_the_real_one(with_file: Home) -> None:
+    """A mapped drive is such a link, and SQLite cannot use one there."""
+    real = with_file.folder / "real"
+    real.mkdir()
+    link = with_file.folder / "link"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        link.symlink_to(real)
+
+    code, text = with_file.run("backup", "--out", link / "copy.db")
+
+    assert code == 0
+    assert str(real.resolve() / "copy.db") in text and (real / "copy.db").is_file()
 
 
 # serve, up to where the server starts
