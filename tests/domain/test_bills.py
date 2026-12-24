@@ -462,3 +462,28 @@ def test_a_marked_total_explains_a_balance_above_kept_amounts(balance: int, used
     breakdown = location_breakdown(bills, Money(balance, "RON"), T, kept_bills={"a"})
     assert (breakdown.balance is not None) is used
     assert not breakdown.amounts.mismatch
+
+
+def unsaid(bill_id: str, total: int, *, currency: str = "RON") -> BillFacts:
+    """A bill whose amount was never given."""
+    return replace(bill(None, T, total, currency=currency), provider_bill_id=bill_id)
+
+
+@pytest.mark.parametrize("balance,incomplete", [(250, True), (399, True), (400, False)])
+def test_a_changed_bill_brings_the_other_unknown_totals_into_the_comparison(
+    balance: int, incomplete: bool
+) -> None:
+    bills = [
+        (changed("a", 250), False),
+        (unsaid("b", 150), False),
+        # Neither marked nor paid bills, nor other currencies, are expected in the balance.
+        (unsaid("c", 1000), True),
+        (replace(bill(None, T, 1000, explicitly_paid=True), provider_bill_id="d"), False),
+    ]
+    a = location_breakdown(bills, Money(balance, "RON"), T, changed_bills={"a"}).amounts
+    assert a.incomplete is incomplete
+
+
+def test_without_a_changed_bill_unknown_totals_are_not_compared() -> None:
+    bills = [(unsaid("a", 250), False), (unsaid("b", 150), False)]
+    assert not location_breakdown(bills, Money(100, "RON"), T).amounts.incomplete

@@ -304,6 +304,65 @@ def test_a_marked_bill_of_unknown_amount_explains_a_balance_up_to_its_total(
     )
 
 
+def told(repo: Repo, *reports: LocationFacts) -> HouseholdOverview:
+    """What is shown after these reports of one place, one after the other."""
+    account = connected(repo, repo.add_household("Home").id, reports[0])
+    for report in reports[1:]:
+        repo.save_locations(account.id, [report], NOW)
+    return only(repo)
+
+
+def billed(
+    total: int, remaining: int | None = None, *, name: str = "a", paid: bool = False
+) -> BillFacts:
+    amount = None if remaining is None else ron(remaining)
+    return replace(fact(name, amount), total=ron(total), explicitly_paid=paid)
+
+
+def test_a_bill_never_given_with_a_total_above_the_balance_is_complete(repo: Repo) -> None:
+    household = told(repo, place("a", billed(250), balance=ron(100)))
+
+    assert not household.amounts.incomplete
+    assert household.completeness is Completeness.COMPLETE
+
+
+def test_a_raised_bill_is_not_hidden_by_another_one(repo: Repo) -> None:
+    other = billed(150, name="b")
+    household = told(
+        repo,
+        place("a", billed(100), other, balance=ron(250)),
+        place("a", billed(250), other, balance=ron(250)),
+    )
+
+    assert household.amounts.due_now == {"RON": 250}
+    assert household.completeness is Completeness.INCOMPLETE
+
+
+@pytest.mark.parametrize(
+    "reports",
+    [
+        # Raised as it is called paid, and "paid" is taken back.
+        [(billed(100, 100), 100), (billed(250, paid=True), 100), (billed(250), 100)],
+        # Raised, then called paid, and "paid" is taken back.
+        [(billed(100, 0), 0), (billed(250), 0), (billed(250, paid=True), 0), (billed(250), 0)],
+    ],
+    ids=["raised as paid", "paid after the raise"],
+)
+def test_the_warning_returns_when_paid_is_taken_back(
+    repo: Repo, reports: list[tuple[BillFacts, int]]
+) -> None:
+    facts = [place("a", bill, balance=ron(balance)) for bill, balance in reports]
+    account = connected(repo, repo.add_household("Home").id, facts[0])
+    for report in facts[1:]:
+        repo.save_locations(account.id, [report], NOW)
+        # Nothing is flagged because of a bill that is paid.
+        if report.bills[0].explicitly_paid:
+            assert not only(repo).amounts.incomplete
+
+    assert only(repo).amounts.incomplete
+    assert only(repo).completeness is Completeness.INCOMPLETE
+
+
 def vanished_and_current(repo: Repo, vanished: LocationFacts) -> None:
     """One account, checked just now, that last reported one of its places 60 days ago."""
     home = repo.add_household("Home")

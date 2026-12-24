@@ -400,7 +400,7 @@ def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now
 
     Except that with another total the owner's mark no longer holds, and without a remaining
     amount neither does the last one: how much is left is unknown until the provider says so.
-    When that happened is kept until it does.
+    When that happened is kept until a remaining amount arrives.
     """
     said: dict[str, Any] = {
         "number": facts.number,
@@ -444,10 +444,9 @@ def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now
         if not facts.explicitly_paid:
             kept += ["remaining_minor", "remaining_currency", "remaining_given_at"]
         reported |= {name: case((new_total, None), else_=bill.c[name]) for name in kept}
-        reported["total_changed_at"] = (
-            None
-            if facts.explicitly_paid
-            else case((new_total, literal(now, UTCDateTime)), else_=bill.c.total_changed_at)
+        # Also when the bill is called paid, which the provider may take back.
+        reported["total_changed_at"] = case(
+            (new_total, literal(now, UTCDateTime)), else_=bill.c.total_changed_at
         )
     connection.execute(
         statement.on_conflict_do_update(

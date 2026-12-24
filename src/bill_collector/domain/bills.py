@@ -196,15 +196,22 @@ def _disagrees(
     return floor < known or floor > known + _explained_by_marks(paid, balance.currency, today)
 
 
-def _lags(balance: Money, open_bills: Sequence[BillFacts], changed: Sequence[BillFacts]) -> bool:
-    """Tell whether a balance may not have caught up with bills whose total changed.
+def _lags(
+    balance: Money,
+    open_bills: Sequence[BillFacts],
+    unknown: Sequence[BillFacts],
+    changed_bills: Collection[str],
+) -> bool:
+    """Tell whether a balance may not have caught up with a bill whose total changed.
 
-    What is left of them is unknown, so the balance is expected to reach their new totals on
-    top of the known open amounts.
+    Once there is such a bill, what is left of none of the unknown bills can be told apart in
+    the balance, so it is expected to reach all their totals on top of the known open amounts.
     """
-    totals = _sum(bill.total for bill in changed if bill.total is not None)
-    new = totals.get(balance.currency, 0)
-    return new > 0 and max(balance.minor, 0) < _owed(open_bills, balance.currency) + new
+    if not any(bill.provider_bill_id in changed_bills for bill in unknown):
+        return False
+    totals = _sum(bill.total for bill in unknown if bill.total is not None)
+    needed = _owed(open_bills, balance.currency) + totals.get(balance.currency, 0)
+    return max(balance.minor, 0) < needed
 
 
 def _covers(balance: Money, bill: BillFacts) -> bool:
@@ -263,8 +270,9 @@ def location_breakdown(
     about bills of unknown amount, so the total is then incomplete.
 
     ``changed_bills`` are the provider's IDs of the bills whose total changed without the
-    provider saying what is left. A balance below what they would then add up to stands in,
-    but the total is incomplete.
+    provider saying what is left. While one of them is open and unknown, a balance below the
+    totals of all unknown bills plus the known open amounts stands in, but the total is
+    incomplete.
 
     No bills and no balance give empty, unflagged totals: the caller has to say that nothing
     is known.
@@ -279,8 +287,7 @@ def location_breakdown(
         if balance is not None:
             mismatch = _disagrees(balance, open_bills, paid, today)
     else:
-        changed = [bill for bill in unknown if bill.provider_bill_id in changed_bills]
-        incomplete = _lags(stand_in, open_bills, changed) or any(
+        incomplete = _lags(stand_in, open_bills, unknown, changed_bills) or any(
             balance_is_kept or not _covers(stand_in, bill) for bill in unknown
         )
     lines = tuple(None if manual else _counted(bill, stand_in, today) for bill, manual in bills)

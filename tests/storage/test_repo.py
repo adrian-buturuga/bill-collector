@@ -262,13 +262,8 @@ def test_a_first_total_for_a_bill_without_amounts_is_no_change(
     assert (stored.manual_paid_at, stored.total_changed_at) == (NOW, None)
 
 
-@pytest.mark.parametrize(
-    "ending",
-    [bill(remaining=ron(12_000)), replace(bill(), explicitly_paid=True)],
-    ids=["amount", "says paid"],
-)
-def test_when_a_total_changed_is_kept_until_the_provider_says_what_is_left(
-    repo: Repo, account: Account, ending: BillFacts
+def test_when_a_total_changed_is_kept_until_the_provider_gives_an_amount(
+    repo: Repo, account: Account
 ) -> None:
     def changed_at() -> datetime | None:
         return repo.list_bills()[0].total_changed_at
@@ -280,11 +275,16 @@ def test_when_a_total_changed_is_kept_until_the_provider_says_what_is_left(
     for total in (ron(12_000), None):
         repo.save_locations(account.id, [at(replace(bill(), total=total))], LATER + timedelta(1))
         assert changed_at() == LATER
-    repo.save_locations(account.id, [at(ending)], LATER + timedelta(2))
+    # "Paid" may be taken back, so it does not end this.
+    for says_paid in (True, False):
+        facts = replace(bill(), total=None, explicitly_paid=says_paid)
+        repo.save_locations(account.id, [at(facts)], LATER + timedelta(2))
+        assert changed_at() == LATER
+    repo.save_locations(account.id, [at(bill(remaining=ron(12_000)))], LATER + timedelta(3))
     assert changed_at() is None
 
 
-def test_a_total_that_changes_as_the_bill_is_called_paid_is_not_remembered(
+def test_a_total_that_changes_as_the_bill_is_called_paid_is_remembered(
     repo: Repo, account: Account
 ) -> None:
     repo.save_locations(account.id, [at(bill())], NOW)
@@ -292,7 +292,7 @@ def test_a_total_that_changes_as_the_bill_is_called_paid_is_not_remembered(
         account.id, [at(replace(bill(), total=ron(12_000), explicitly_paid=True))], LATER
     )
 
-    assert repo.list_bills()[0].total_changed_at is None
+    assert repo.list_bills()[0].total_changed_at == LATER
 
 
 def test_a_bill_called_paid_has_no_amount_left(repo: Repo, account: Account) -> None:
@@ -572,16 +572,17 @@ def test_secrets_are_stored_per_account_and_kind(repo: Repo, account: Account) -
 
     repo.put_secret(account.id, "session", b"one", NOW)
     repo.put_secret(account.id, "credentials", b"cred", NOW)
-    repo.put_secret(account.id, "session", b"two", LATER)
+    # Random IDs cannot contain a space or "!", so the check below cannot fail by chance.
+    repo.put_secret(account.id, "session", b"sealed value!", LATER)
 
-    assert repo.get_secret(account.id, "session") == b"two"
+    assert repo.get_secret(account.id, "session") == b"sealed value!"
     assert repo.get_secret(account.id, "credentials") == b"cred"
     assert repo.secret_updated_at(account.id, "session") == LATER
     assert [(s.account_id, s.kind, s.sealed, s.updated_at) for s in repo.list_secrets()] == [
         (account.id, "credentials", b"cred", NOW),
-        (account.id, "session", b"two", LATER),
+        (account.id, "session", b"sealed value!", LATER),
     ]
-    assert "two" not in repr(repo.list_secrets())
+    assert "sealed value!" not in repr(repo.list_secrets())
 
 
 def test_replace_secrets_writes_secrets_and_meta_together(repo: Repo, account: Account) -> None:

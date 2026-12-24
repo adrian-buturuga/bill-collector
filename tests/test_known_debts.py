@@ -162,7 +162,7 @@ class BillHistory:
         """The total, if it changed and what is left of it has not been said since."""
         changed = False
         for index, item in enumerate(self.reports):
-            if item.remaining is not None or item.explicitly_paid:
+            if item.remaining is not None:
                 changed = False
             elif self._grows(index):
                 changed = True
@@ -239,9 +239,34 @@ class LocationHistory:
         marked = (item for item in self.bills.values() if item.is_marked)
         return self._sum((item.explained for item in marked), currency)
 
-    def new_totals(self, currency: str) -> int:
-        """The totals of open bills that changed without saying what is left."""
-        return self._sum((item.new_total for item in self.open_bills), currency)
+    @property
+    def has_raised_bill(self) -> bool:
+        """Whether an open bill of unknown amount got another total since an amount was given."""
+        return any(item.is_unknown and item.new_total is not None for item in self.open_bills)
+
+    def unknown_totals(self, currency: str) -> int:
+        """What the open bills of unknown amount add up to, as far as their totals are known."""
+        unknown = (item for item in self.open_bills if item.is_unknown)
+        return self._sum((named_total(item.reports) for item in unknown), currency)
+
+    def may_lag(self, currency: str) -> bool:
+        """Whether a balance in this currency may not have caught up with a raised bill."""
+        if not self.balances or self.balances[-1][0].currency != currency:
+            return False
+        needed = self.owed(currency) + self.unknown_totals(currency)
+        return self.has_raised_bill and self.balance(currency) < needed
+
+    def may_be_incomplete(self) -> bool:
+        """Whether there is any reason to doubt the total of the location."""
+        unknown = [item for item in self.open_bills if item.is_unknown]
+        if not unknown or not self.balances:
+            return bool(unknown)
+        money, given = self.balances[-1]
+        if max(money.minor, 0) < self.owed(money.currency) or given != self.reported:
+            return True
+        totals = [named_total(item.reports) for item in unknown]
+        foreign = any(total and total.currency != money.currency for total in totals)
+        return foreign or self.may_lag(money.currency)
 
     def balance(self, currency: str) -> int:
         """The last balance given, if it was in this currency."""
@@ -415,10 +440,14 @@ def assert_debts_are_told(known: LocationHistory, view: LocationView, account: A
         if known.is_unexplained(currency) and total < balance:
             assert view.amounts.mismatch
             assert account.completeness is Completeness.INCOMPLETE
-        # A balance that has not reached changed totals may not have caught up with them.
-        changed = known.new_totals(currency)
-        if changed and balance < owed + changed:
+        # A balance that has not reached the totals beside a raised bill may lag behind it.
+        if known.may_lag(currency):
             assert view.amounts.incomplete
+        # Without an unknown bill, a balance that the marks explain leaves the bills to count.
+        if known.bills and not view.amounts.unknown_bills and not known.is_unexplained(currency):
+            assert total == owed
+    if view.amounts.incomplete:
+        assert known.may_be_incomplete()
     # A warning about the balance needs a reason: the marks explain it up to their amounts.
     if view.amounts.mismatch:
         money = known.balances[-1][0]
@@ -488,6 +517,44 @@ def assert_certainty(
 @example([first(OWES, balance=ron(100)), again(total=ron(150), remaining=None)])
 @example([first(OWES), Mark(0, True), again(total=ron(150), remaining=ron(100))])
 @example([first(replace(OWES, remaining=None), balance=ron(100)), Mark(0, True)])
+# A kept amount, a marked bill of unknown amount and a new balance that the two explain.
+@example(
+    [
+        first(OWES, replace(OWES, provider_bill_id="b", total=ron(150), remaining=None)),
+        Mark(1, True),
+        again(remaining=None, balance=ron(250)),
+    ]
+)
+# A raised bill beside another one of unknown amount.
+@example(
+    [
+        first(
+            replace(OWES, remaining=None),
+            replace(OWES, provider_bill_id="b", total=ron(150), remaining=None),
+            balance=ron(250),
+        ),
+        Check(
+            DAY,
+            (
+                LocationFacts(
+                    "one",
+                    "one",
+                    (replace(OWES, total=ron(150), remaining=None),),
+                    ron(250),
+                ),
+            ),
+            complete=True,
+        ),
+    ]
+)
+# "Paid" is taken back after the total was raised.
+@example(
+    [
+        first(OWES, balance=ron(100)),
+        Again(DAY, True, {"total": ron(150), "remaining": None}, paid=True),
+        again(remaining=None),
+    ]
+)
 @given(sequence=st.lists(steps, min_size=4, max_size=10))
 def test_a_reported_debt_is_never_lost(world: World, sequence: list[Step]) -> None:
     known: dict[str, LocationHistory] = {}
