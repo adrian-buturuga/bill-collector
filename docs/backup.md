@@ -251,6 +251,44 @@ Docker:
 2. Run `docker compose create`. It makes the empty data volume and starts nothing.
 3. Restore as above.
 
+## Upgrading
+
+A new version may have to change how the database is laid out. Before it does, it writes a copy
+of the database as it was into the data folder:
+
+```
+bill-collector.before-0003.db
+```
+
+The number says which layout the copy has. If a file of that name exists, the date and time (UTC)
+are added to the new one. The program never replaces or deletes these copies. In Docker they are
+in the data volume.
+
+If the copy cannot be made, the start fails with a message, and the database is not changed. Free
+some disk space, check that the data folder can be written, and start again.
+
+**Treat the copy like a backup.** It holds your bills and addresses not encrypted, and your saved
+passwords (encrypted). It also keeps what you delete later, such as an account.
+
+### Back to the version before
+
+The older version cannot open the upgraded database. What was recorded after the upgrade is lost
+by going back.
+
+1. Stop the program.
+2. Docker only: fetch the copy first, while the container still exists:
+   `docker compose cp bill-collector:/data/bill-collector.before-0003.db .`
+3. Install the older version again. In Docker, build its image.
+4. [Restore](#restore), with the copy as the backup: put its file name, or its whole path, in
+   place of `backup-2026-01-31.db`. In Docker, put only its file name there.
+
+Use the oldest copy with that number unless you want the data of a later attempt.
+
+### When to delete it
+
+Delete it when the new version has worked for a while, your bills look right and you have a
+backup of your own. Delete all copies if your key leaked.
+
 ## Make a new key (rotation)
 
 Do this if you want to replace the key. The program must be stopped.
@@ -383,6 +421,10 @@ If a command that writes a key is killed (power cut, closed window), a hidden fi
 
 - It is always safe to delete it.
 - When you destroy a leaked or retired key, you **must** delete these files too.
+
+A start that is killed while it copies the database before an upgrade leaves such a file in the
+data folder, named like `.bill-collector.before-0003.db.xxxx.tmp`. It holds bill data and saved
+passwords (encrypted). Delete it.
 
 A killed restore can leave `restore.tmp`, a copy of the backup, in the data folder. Delete it.
 

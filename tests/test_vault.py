@@ -86,7 +86,7 @@ def settings(data_dir: Path) -> Settings:
 @pytest.fixture
 def accounts(repo: Repo) -> list[Account]:
     home = repo.add_household("Home")
-    return [repo.add_account(home.id, "simulated", name, {}) for name in ("A", "B")]
+    return [repo.add_account(home.id, "simulated", name) for name in ("A", "B")]
 
 
 @pytest.fixture
@@ -950,7 +950,7 @@ def test_databases_of_one_user_rotate_independently(
     try:
         other = Repo(engine)
         home = other.add_household("Home")
-        other_account = other.add_account(home.id, "simulated", "A", {}).id
+        other_account = other.add_account(home.id, "simulated", "A").id
         other_key = load_or_create_key(settings, other)
         Vault(other, other_key, clock).store(other_account, "credentials", VALUE)
         assert other_key != old_key
@@ -994,7 +994,7 @@ def test_fresh_key_after_a_reset(
 
 def test_a_sign_in_is_stored_as_a_whole(repo: Repo) -> None:
     home = repo.add_household("Home")
-    account = repo.add_account(home.id, "simulated", "Main", {})
+    account = repo.add_account(home.id, "simulated", "Main")
     vault = Vault(repo, KEY, clock)
     vault.store_sign_in(account.id, {"password": HIDDEN}, {"token": "t"})
     assert vault.load(account.id, "credentials") == {"password": HIDDEN}

@@ -64,7 +64,7 @@ SETTLED = place("a", balance=ron(0))
 
 
 def add_account(repo: Repo, household_id: str, label: str = "Engie") -> Account:
-    return repo.add_account(household_id, "simulated", label, {})
+    return repo.add_account(household_id, "simulated", label)
 
 
 def run(

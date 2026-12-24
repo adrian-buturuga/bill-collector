@@ -138,6 +138,9 @@ Start it again with step 5. Your data is still there.
 `BILL_COLLECTOR_DATA_DIR` chooses another folder. See [Backup and keys](backup.md) before you
 rely on it.
 
+After an update, the first start may copy the database to `bill-collector.before-<number>.db` in
+this folder before changing it. See [Upgrading](backup.md#upgrading).
+
 ## Settings
 
 Set these as environment variables before you start the program.

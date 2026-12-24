@@ -140,7 +140,7 @@ def add_account(
     state: AccountState = AccountState.ACTION_REQUIRED,
 ) -> str:
     households = site.repo.list_households() or [site.repo.add_household("Home")]
-    account = site.repo.add_account(households[0].id, connector, "Digi", {})
+    account = site.repo.add_account(households[0].id, connector, "Digi")
     if saved:
         site.services.vault.store(account.id, "credentials", OLD)
         site.services.vault.store(account.id, "session", {"token": "old"})

@@ -85,7 +85,7 @@ class Home:
         state: AccountState = AccountState.OK,
         connector: str = "simulated",
     ) -> str:
-        account_id = self.repo.add_account(household, connector, label, {}).id
+        account_id = self.repo.add_account(household, connector, label).id
         if checked is not None:
             self.check(account_id, checked, *locations)
         self.repo.set_state(account_id, state)
@@ -626,7 +626,7 @@ def test_repeated_spaces_in_names_do_not_count(site: Site, browser: Browser) -> 
     [account] = site.repo.list_accounts()
     assert account.label == "Digi at home"
     # An account from before that may still have several.
-    other = site.repo.add_account(household.id, "simulated", "Digi  two", {})
+    other = site.repo.add_account(household.id, "simulated", "Digi  two")
     for account_id, typed in ((account.id, "Digi   at home"), (other.id, "Digi two")):
         path = f"/accounts/{account_id}/delete"
         assert submit(browser, path, path, label=typed).status_code == 303

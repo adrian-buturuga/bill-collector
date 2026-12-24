@@ -42,6 +42,7 @@ from bill_collector.storage.backup import BackupError, back_up, partial_files
 from bill_collector.storage.repo import (
     VAULT_MARKER,
     Repo,
+    UpgradeBackupError,
     database_path,
     open_database,
     private_folder,
@@ -196,6 +197,13 @@ def _engine(settings: Settings) -> Iterator[Repo]:
         raise Problem(
             "The database was made by a newer version of bill-collector. "
             "Install that version again, or a later one."
+        ) from error
+    except UpgradeBackupError as error:
+        raise Problem(
+            f"The database in {settings.data_dir} was not updated, because a copy of it could "
+            f"not be made first. {_UNCHANGED} Free some disk space, check that the folder can be "
+            "written, and start again. If that does not help, the database may be damaged and "
+            "needs a backup."
         ) from error
     except OSError as error:
         raise _unusable_folder(settings, error) from error

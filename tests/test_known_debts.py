@@ -273,7 +273,7 @@ class World:
     @contextmanager
     def account(self) -> Iterator[str]:
         self.now = START
-        account_id = self.repo.add_account(self.household, "scripted", "Account", {}).id
+        account_id = self.repo.add_account(self.household, "scripted", "Account").id
         self.vault.store(account_id, "session", {"token": "x"})
         try:
             yield account_id

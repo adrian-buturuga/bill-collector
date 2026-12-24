@@ -138,7 +138,7 @@ class World:
         session: Session | None = None,
         scenario: str | None = "normal",
     ) -> str:
-        account_id = self.repo.add_account(self.household, connector, "Account", {}).id
+        account_id = self.repo.add_account(self.household, connector, "Account").id
         if scenario is not None:
             self.credentials(account_id, scenario)
         if session is not None:

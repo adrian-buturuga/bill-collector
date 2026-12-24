@@ -84,6 +84,10 @@ Then follow [step 6 of Install](install.md#6-set-it-up-in-the-browser).
 
 Backup, restore, a new key and a lost key are in [Backup and keys](backup.md).
 
+After an update, the first start may copy the database before changing it. The copy,
+`bill-collector.before-<number>.db`, lands in the data volume and holds the saved passwords
+(encrypted). See [Upgrading](backup.md#upgrading).
+
 ## If it does not start
 
 Run `docker compose logs`. The message says what to do.

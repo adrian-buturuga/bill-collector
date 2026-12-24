@@ -50,7 +50,7 @@ HOME = Snapshot(locations=(LocationFacts("home", "Home", ()),), complete=True)
 
 
 def account(state: AccountState = AccountState.OK, signed_in: datetime | None = None) -> Account:
-    return Account("account", "short", "household", "scripted", "Label", {}, state, signed_in)
+    return Account("account", "short", "household", "scripted", "Label", state, signed_in)
 
 
 def run(
@@ -549,7 +549,7 @@ class World:
         self.stop = asyncio.Event()
 
     def account(self, name: str, connector: str = "scripted") -> str:
-        account_id = self.repo.add_account(self.household, connector, name, {}).id
+        account_id = self.repo.add_account(self.household, connector, name).id
         self.vault.store(account_id, "session", {"token": name})
         return account_id
 

@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import io
 import os
 import pkgutil
@@ -21,6 +22,7 @@ from filelock import FileLock
 from bill_collector import cli, serving
 from bill_collector.config import Settings
 from bill_collector.domain.bills import LocationFacts
+from bill_collector.storage import backup
 from bill_collector.storage.repo import AccountState, Repo, WebSession, open_database
 from bill_collector.vault import (
     Vault,
@@ -83,7 +85,7 @@ class Home:
 
         def write(repo: Repo) -> None:
             home = repo.add_household("Home")
-            account = repo.add_account(home.id, "simulated", "Power", {})
+            account = repo.add_account(home.id, "simulated", "Power")
             repo.save_locations(account.id, [LocationFacts("place", "1 Example Street", ())], NOW)
             repo.set_state(account.id, AccountState.OK)
             vault = Vault(repo, key, clock)
@@ -984,6 +986,23 @@ def test_a_database_of_a_newer_version_is_refused(with_file: Home) -> None:
     code, text = with_file.run("serve")
     assert code == 2
     assert "newer version" in text
+
+
+def test_an_upgrade_without_a_copy_is_refused(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(path: Path) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    database = with_file.data / "bill-collector.db"
+    with closing(sqlite3.connect(database)) as raw, raw:
+        # As the version before left it, as far as the start can tell before it copies.
+        raw.execute("UPDATE alembic_version SET version_num = '0003'")
+    monkeypatch.setattr(backup, "_flush", fail)
+    code, text = with_file.run("serve")
+    assert code == 2
+    assert "copy of it could not be made" in text
+    assert "Nothing was changed" in text and "disk space" in text
 
 
 def test_a_damaged_database_is_not_touched(home: Home) -> None:

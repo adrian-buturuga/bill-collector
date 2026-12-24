@@ -292,7 +292,7 @@ async def add_account(
         return _back_to("/accounts", "name_invalid")
     repo = _repo(request)
     try:
-        account = repo.add_account(household, connector, wanted, {})
+        account = repo.add_account(household, connector, wanted)
     except NotFoundError:
         raise HTTPException(404) from None
     # Otherwise the scheduler would try to check it before there is a password.

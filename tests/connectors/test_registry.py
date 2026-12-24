@@ -58,7 +58,7 @@ def test_a_switched_off_provider_is_not_contacted_and_loses_nothing(
     engine = open_database(tmp_path)
     repo = Repo(engine)
     vault = Vault(repo, bytes(32), lambda: NOW)
-    account = repo.add_account(repo.add_household("Home").id, "example", "Flat", {}).id
+    account = repo.add_account(repo.add_household("Home").id, "example", "Flat").id
     vault.store(account, "credentials", CREDENTIALS)
 
     def check(*providers: str) -> RunOutcome:

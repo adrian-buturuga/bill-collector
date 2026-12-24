@@ -53,6 +53,7 @@
   "category.blocked": "The provider refuses our requests for now. Wait at least a few hours before trying again.",
   "category.format_changed": "The provider's answer was different from what is expected.",
   "category.invalid_credentials": "The provider did not accept the sign-in details.",
+  "category.login_limit": "Signing in was tried too often. Wait before trying again.",
   "category.provider_unavailable": "The provider is not available at the moment.",
   "category.rate_limited": "The provider received too many requests. Wait at least a few hours before trying again.",
   "connect.answer_invalid": "That cannot be the answer, so nothing was sent. Please check it.",

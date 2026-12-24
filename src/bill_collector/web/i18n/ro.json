@@ -53,6 +53,7 @@
   "category.blocked": "Furnizorul ne refuză cererile deocamdată. Așteptați cel puțin câteva ore înainte de a încerca din nou.",
   "category.format_changed": "Răspunsul furnizorului a fost diferit de cel așteptat.",
   "category.invalid_credentials": "Furnizorul nu a acceptat datele de conectare.",
+  "category.login_limit": "Autentificarea a fost încercată prea des. Așteptați înainte de a încerca din nou.",
   "category.provider_unavailable": "Furnizorul nu este disponibil momentan.",
   "category.rate_limited": "Furnizorul a primit prea multe cereri. Așteptați cel puțin câteva ore înainte de a încerca din nou.",
   "connect.answer_invalid": "Acesta nu poate fi răspunsul, așa că nu s-a trimis nimic. Vă rugăm să verificați.",

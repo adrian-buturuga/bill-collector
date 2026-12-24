@@ -59,7 +59,7 @@ class World:
         self.provider = Scripted()
         site.services.registry._connectors["scripted"] = self.provider
         household = site.repo.add_household("Home")
-        self.account = site.repo.add_account(household.id, "scripted", "Digi", {}).id
+        self.account = site.repo.add_account(household.id, "scripted", "Digi").id
         site.services.vault.store(self.account, "session", {"token": "x"})
         self.browser: Browser = site.browser()
         self.browser.sign_in()

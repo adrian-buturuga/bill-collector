@@ -59,6 +59,7 @@ CATEGORIES = {
     ErrorCategory.BLOCKED: "category.blocked",
     ErrorCategory.PROVIDER_UNAVAILABLE: "category.provider_unavailable",
     ErrorCategory.FORMAT_CHANGED: "category.format_changed",
+    ErrorCategory.LOGIN_LIMIT: "category.login_limit",
 }
 # Problems that no category stands for.
 _OUTCOMES = {

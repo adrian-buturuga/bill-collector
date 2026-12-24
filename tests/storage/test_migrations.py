@@ -1,7 +1,11 @@
 """Later revisions must be able to rebuild tables without losing or orphaning rows."""
 
+import errno
 import os
 import sqlite3
+import stat
+import sys
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -9,20 +13,25 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, text
+from alembic.util import CommandError
+from sqlalchemy import CheckConstraint, Engine, text
 from sqlalchemy.exc import OperationalError
+
+from bill_collector.connectors.base import ErrorCategory
 
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
+from bill_collector.storage import backup
 from bill_collector.storage import repo as storage
 from bill_collector.storage.engine import ForeignKeyViolationError
+from bill_collector.storage.tables import metadata
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 ROOT = Path(__file__).parents[2]
 PACKAGED = Path(storage.__file__).parent / "migrations" / "versions"
 DEPENDENTS = ("secret", "location", "bill", "check_run")
 
-HEAD = "0003"
+HEAD = "0004"
 REVISION = f"""
 import sqlalchemy as sa
 from alembic import op
@@ -47,7 +56,7 @@ def populate(data_dir: Path) -> None:
     engine = storage.open_database(data_dir)
     repo = storage.Repo(engine)
     home = repo.add_household("Home")
-    account = repo.add_account(home.id, "simulated", "Main", {})
+    account = repo.add_account(home.id, "simulated", "Main")
     bill = BillFacts("b1", None, None, None, None, None)
     repo.save_locations(account.id, [LocationFacts("l1", "label", (bill,))], NOW)
     repo.put_secret(account.id, "session", b"sealed", NOW)
@@ -217,3 +226,249 @@ def test_an_upgrade_that_fails_halfway_changes_nothing(tmp_path: Path) -> None:
     engine = storage.open_database(data_dir)
     assert len(storage.Repo(engine).list_bills()) == 2
     engine.dispose()
+
+
+COPY = "bill-collector.before-0003.db"
+SECOND_HOUSEHOLD = (
+    "INSERT INTO household VALUES ('p', 'Parents', 'parents')",
+    "INSERT INTO account VALUES ('z', 'other', 'p', 'simulated', 'Theirs', '{}',"
+    " 'action_required', $then)",
+    "INSERT INTO location VALUES ('l3', 'z', 'three', 'p', 'Three', -100, 'RON', $then, $then)",
+    "INSERT INTO secret VALUES ('a', 'credentials', x'0102', $then)",
+    "INSERT INTO secret VALUES ('z', 'session', x'0304', $then)",
+    "INSERT INTO check_run VALUES ('r1', 'a', $then, $then, 'failed', 'blocked', 0)",
+    "INSERT INTO check_run VALUES ('r2', 'z', $then, NULL, 'running', NULL, 0)",
+    "INSERT INTO admin VALUES (1, 'hash', $then)",
+    "INSERT INTO meta VALUES ('database-id', x'05')",
+)
+
+
+def third_version(data_dir: Path, *more: str) -> None:
+    """A database of revision 0003 with two households, bills, a manual mark and secrets."""
+    upgraded = (
+        "INSERT INTO household VALUES ('h', 'Home', 'home')",
+        "INSERT INTO account VALUES ('a', 'short', 'h', 'simulated', 'Main',"
+        " '{\"region\": \"north\"}', 'ok', NULL)",
+        "INSERT INTO location VALUES ('l1', 'a', 'one', NULL, 'One', 25000, 'RON', $then, $then)",
+        "INSERT INTO bill VALUES ('b1', 'l1', '1', 'N1', NULL, '2026-12-28', 500, 'RON', 400,"
+        " 'RON', 0, 'open', $then, $then, $then, $then)",
+    )
+    database_at(data_dir, "0003", *upgraded, *SECOND_HOUSEHOLD, *more)
+
+
+def content(path: Path) -> dict[str, list[dict[str, object]]]:
+    """Every row of every table, by column name."""
+    with closing(sqlite3.connect(path)) as raw:
+        raw.row_factory = sqlite3.Row
+        tables = [
+            row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        ]
+        return {
+            table: [dict(row) for row in raw.execute(f"SELECT * FROM {table} ORDER BY rowid")]  # noqa: S608
+            for table in tables
+        }
+
+
+def copies(data_dir: Path) -> list[str]:
+    return sorted(path.name for path in data_dir.iterdir() if "before" in path.name)
+
+
+def open_and_close(data_dir: Path) -> None:
+    storage.open_database(data_dir).dispose()
+
+
+def test_upgrading_the_third_version_keeps_every_value(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    before = content(data_dir / "bill-collector.db")
+
+    open_and_close(data_dir)
+
+    for account in before["account"]:
+        del account["settings"]
+    for location in before["location"]:
+        location["dismissed"] = None
+    for bill in before["bill"]:
+        bill["total_changed_at"] = None
+    before["alembic_version"] = [{"version_num": HEAD}]
+    assert content(data_dir / "bill-collector.db") == before
+
+
+def test_the_new_columns_are_read(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    engine = storage.open_database(data_dir)
+    repo = storage.Repo(engine)
+    assert {place.dismissed for place in repo.list_locations()} == {None}
+    assert {bill.total_changed_at for bill in repo.list_bills()} == {None}
+    engine.dispose()
+
+    with closing(sqlite3.connect(data_dir / "bill-collector.db")) as raw, raw:
+        raw.execute("UPDATE location SET dismissed = 'balance'")
+        raw.execute("UPDATE bill SET total_changed_at = '2026-12-20 08:00:00.000000'")
+    engine = storage.open_database(data_dir)
+    repo = storage.Repo(engine)
+    assert {place.dismissed for place in repo.list_locations()} == {"balance"}
+    moment = datetime(2026, 12, 20, 8, tzinfo=UTC)
+    assert {bill.total_changed_at for bill in repo.list_bills()} == {moment}
+    engine.dispose()
+
+
+ALLOWED = {
+    ("account", "state"): [*storage.AccountState],
+    ("location", "dismissed"): ["location", "balance", None],
+    ("check_run", "outcome"): [*storage.RunOutcome],
+    ("check_run", "category"): [*ErrorCategory, None],
+}
+
+
+@pytest.mark.parametrize(("table", "column"), ALLOWED)
+def test_only_known_values_are_stored(tmp_path: Path, table: str, column: str) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    open_and_close(data_dir)
+
+    with closing(sqlite3.connect(data_dir / "bill-collector.db")) as raw:
+        statement = f"UPDATE {table} SET {column} = ?"  # noqa: S608
+        for value in ALLOWED[table, column]:
+            raw.execute(statement, (value,))
+        for unknown in ("unknown", "", "OK"):
+            with pytest.raises(sqlite3.IntegrityError, match=f"ck_{table}_{column}"):
+                raw.execute(statement, (unknown,))
+
+
+def test_migrated_tables_have_every_check_and_index_of_the_models(tmp_path: Path) -> None:
+    """``compare_metadata`` overlooks checks, which rebuilding a table could lose."""
+    open_and_close(tmp_path / "data")
+
+    for table in metadata.sorted_tables:
+        [[sql]] = query(tmp_path / "data", f"SELECT sql FROM sqlite_master WHERE name = '{table}'")  # noqa: S608
+        for constraint in table.constraints:
+            if isinstance(constraint, CheckConstraint):
+                assert f"CONSTRAINT {constraint.name} CHECK ({constraint.sqltext})" in str(sql)
+
+
+@pytest.mark.parametrize("revision", ["0001", "0003"])
+def test_an_older_database_is_copied_before_it_is_upgraded(tmp_path: Path, revision: str) -> None:
+    data_dir = tmp_path / "data"
+    if revision == "0001":
+        database_at(data_dir, revision, *FIRST_VERSION)
+    else:
+        third_version(data_dir)
+    before = content(data_dir / "bill-collector.db")
+
+    open_and_close(data_dir)
+
+    assert copies(data_dir) == [f"bill-collector.before-{revision}.db"]
+    assert content(data_dir / copies(data_dir)[0]) == before
+    # The next start is not an upgrade.
+    open_and_close(data_dir)
+    assert len(copies(data_dir)) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_the_copy_is_for_the_owner_only(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    previous = os.umask(0)
+    try:
+        open_and_close(data_dir)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE((data_dir / COPY).stat().st_mode) == 0o600
+
+
+def test_an_earlier_copy_is_never_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    monkeypatch.setattr(storage, "_timestamp", lambda: "20261224T101500Z")
+    earlier = (COPY, "bill-collector.before-0003.20261224T101500Z.db")
+    for name in earlier:
+        (data_dir / name).write_bytes(name.encode())
+
+    open_and_close(data_dir)
+
+    third = "bill-collector.before-0003.20261224T101500Z-2.db"
+    assert copies(data_dir) == sorted([*earlier, third])
+    for name in earlier:
+        assert (data_dir / name).read_bytes() == name.encode()
+    with closing(sqlite3.connect(data_dir / third)) as raw:
+        assert raw.execute("SELECT version_num FROM alembic_version").fetchall() == [("0003",)]
+
+
+def test_the_time_in_the_name_of_a_copy_is_utc() -> None:
+    before = datetime.now(UTC).replace(microsecond=0)
+    stamp = datetime.strptime(storage._timestamp(), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    assert before <= stamp <= datetime.now(UTC)
+
+
+def test_nobody_can_write_between_the_copy_and_the_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    refused: list[str] = []
+
+    def back_up_while_somebody_writes(source: Path, target: Path) -> None:
+        backup.back_up(source, target)
+        with closing(sqlite3.connect(source, timeout=0)) as other:
+            try:
+                other.execute("DELETE FROM bill")
+            except sqlite3.OperationalError as error:
+                refused.append(str(error))
+
+    monkeypatch.setattr(storage, "back_up", back_up_while_somebody_writes)
+
+    open_and_close(data_dir)
+
+    assert refused == ["database is locked"]
+
+
+def disk_full(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> None:
+    def fail(path: Path) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(backup, "_flush", fail)
+
+
+def damaged(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> None:
+    with closing(sqlite3.connect(data_dir / "bill-collector.db")) as raw, raw:
+        raw.execute("INSERT INTO secret VALUES ('ghost', 'session', x'00', '2026-01-01')")
+
+
+@pytest.mark.parametrize("breaks", [disk_full, damaged])
+def test_without_a_copy_nothing_is_upgraded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    breaks: Callable[[pytest.MonkeyPatch, Path], None],
+) -> None:
+    data_dir = tmp_path / "data"
+    third_version(data_dir)
+    breaks(monkeypatch, data_dir)
+    before = content(data_dir / "bill-collector.db")
+
+    with pytest.raises(storage.UpgradeBackupError) as error:
+        storage.open_database(data_dir)
+
+    assert "ghost" not in str(error.value)
+    assert content(data_dir / "bill-collector.db") == before
+    # No copy and nothing partial either.
+    assert [p.name for p in data_dir.iterdir() if not p.name.startswith("bill-collector.db")] == []
+
+
+def test_a_new_database_is_not_copied(tmp_path: Path) -> None:
+    open_and_close(tmp_path / "data")
+    open_and_close(tmp_path / "data")
+    assert copies(tmp_path / "data") == []
+
+
+def test_a_newer_database_is_refused_without_a_copy(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    database_at(data_dir, "head", "UPDATE alembic_version SET version_num = 'from-the-future'")
+
+    with pytest.raises(CommandError):
+        storage.open_database(data_dir)
+
+    assert copies(data_dir) == []

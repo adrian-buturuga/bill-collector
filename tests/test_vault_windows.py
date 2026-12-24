@@ -46,7 +46,7 @@ class Installation:
         self.open(folder)
         repo = self.repo
         home = repo.add_household("Home")
-        self.account = repo.add_account(home.id, "simulated", "A", {}).id
+        self.account = repo.add_account(home.id, "simulated", "A").id
         self.first = self.load()
         Vault(repo, self.first, clock).store(self.account, "credentials", VALUE)
         stored = repo.get_meta("database-id")

@@ -11,16 +11,20 @@ import secrets
 import sys
 import time
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum, auto
+from functools import partial
+from itertools import count
 from pathlib import Path
 from typing import Any, Literal
 
 from alembic import command
 from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import (
     URL,
     ColumnClause,
@@ -45,6 +49,7 @@ from sqlalchemy.sql.dml import Delete, Update
 
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
+from bill_collector.storage.backup import BackupError, back_up
 from bill_collector.storage.engine import IMMEDIATE, sqlite_engine
 from bill_collector.storage.tables import (
     account,
@@ -68,6 +73,7 @@ VAULT_MARKER = "vault-marker"
 DATABASE_ID = "database-id"
 
 SecretKind = Literal["credentials", "session"]
+Dismissed = Literal["location", "balance"]
 
 
 class AccountState(StrEnum):
@@ -102,6 +108,10 @@ class HouseholdInUseError(ValueError):
     """A household cannot be deleted while something belongs to it."""
 
 
+class UpgradeBackupError(Exception):
+    """The database could not be copied, so it was not upgraded."""
+
+
 @dataclass(frozen=True, slots=True)
 class Household:
     """A group of accounts and locations whose bills are totalled together."""
@@ -123,7 +133,6 @@ class Account:
     household_id: str
     connector: str
     label: str
-    settings: dict[str, str] = field(repr=False)
     state: AccountState
     last_sign_in_at: datetime | None = None
 
@@ -146,6 +155,7 @@ class Location:
     balance: Money | None
     balance_at: datetime | None
     balance_given_at: datetime | None
+    dismissed: Dismissed | None = None
 
     @property
     def balance_from(self) -> datetime | None:
@@ -176,6 +186,7 @@ class Bill:
     first_seen: datetime
     last_seen: datetime
     manual_paid_at: datetime | None
+    total_changed_at: datetime | None = None
 
     @property
     def remaining_from(self) -> datetime | None:
@@ -545,9 +556,7 @@ class Repo:
 
     # Accounts
 
-    def add_account(
-        self, household_id: str, connector: str, label: str, settings: dict[str, str]
-    ) -> Account:
+    def add_account(self, household_id: str, connector: str, label: str) -> Account:
         """Create an account in state ``new``."""
         created = Account(
             id=_new_id(),
@@ -555,7 +564,6 @@ class Repo:
             household_id=household_id,
             connector=connector,
             label=label,
-            settings=dict(settings),
             state=AccountState.NEW,
         )
         with self._writer.begin() as connection:
@@ -567,7 +575,6 @@ class Repo:
                     household_id=created.household_id,
                     connector=created.connector,
                     label=created.label,
-                    settings=created.settings,
                     state=created.state,
                 )
             )
@@ -966,11 +973,52 @@ def _connect_first(engine: Engine) -> None:
         time.sleep(0.05)
 
 
+def _timestamp() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _copy_names(revision: str) -> Iterator[str]:
+    """Names for the copy of a database at this revision, the plainest first."""
+    stem = f"{Path(_DATABASE).stem}.before-{revision}"
+    yield f"{stem}.db"
+    stamped = f"{stem}.{_timestamp()}"
+    yield f"{stamped}.db"
+    for number in count(2):
+        yield f"{stamped}-{number}.db"
+
+
+def _copy_beside(database: Path, revision: str) -> None:
+    """Copy the database to a name that is not taken; earlier copies are never replaced."""
+    for name in _copy_names(revision):
+        try:
+            back_up(database, database.with_name(name))
+        except FileExistsError:
+            continue
+        except (BackupError, OSError) as error:
+            raise UpgradeBackupError("no copy of the database could be made") from error
+        return
+
+
+def _copy_if_older(connection: Connection, config: Config, database: Path) -> None:
+    """Copy a database that an earlier version left, before it is changed."""
+    found = MigrationContext.configure(connection).get_current_revision()
+    scripts = ScriptDirectory.from_config(config)
+    # Not a new database, which has no revision, nor one of a later version, which is refused.
+    earlier = {script.revision for script in scripts.walk_revisions()}
+    if found in earlier - {scripts.get_current_head()}:
+        _copy_beside(database, str(found))
+
+
 def open_database(data_dir: Path) -> Engine:
-    """Open the database in ``data_dir``, creating and migrating it as needed."""
-    url = URL.create("sqlite", database=str(_private_database_file(data_dir)))
-    engine = sqlite_engine(url)
+    """Open the database in ``data_dir``, creating and migrating it as needed.
+
+    A database of an earlier version is first copied to ``bill-collector.before-<revision>.db``
+    beside it. Raises :class:`UpgradeBackupError`, with nothing changed, if that fails.
+    """
+    database = _private_database_file(data_dir)
+    engine = sqlite_engine(URL.create("sqlite", database=str(database)))
     config = migration_config()
+    config.attributes["before_upgrade"] = partial(_copy_if_older, config=config, database=database)
     try:
         _connect_first(engine)
         with engine.execution_options(**{IMMEDIATE: True}).connect() as connection:

@@ -58,7 +58,7 @@ def repo(engine: Engine) -> Repo:
 @pytest.fixture
 def account(repo: Repo) -> Account:
     home = repo.add_household("Home")
-    return repo.add_account(home.id, "simulated", "Main", {"region": "north"})
+    return repo.add_account(home.id, "simulated", "Main")
 
 
 def ron(minor: int) -> Money:
@@ -249,7 +249,7 @@ def test_same_bill_id_in_two_locations_is_two_bills(repo: Repo, account: Account
 
 
 def test_two_accounts_keep_their_own_locations(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "simulated", "Second", {})
+    other = repo.add_account(account.household_id, "simulated", "Second")
     repo.save_locations(account.id, [at(bill())], NOW)
     repo.save_locations(other.id, [at(bill())], NOW)
 
@@ -370,7 +370,7 @@ def test_slug_is_unique_in_the_database(engine: Engine, repo: Repo) -> None:
 
 
 def test_ids_are_random_and_url_safe(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "simulated", "Main", {})
+    other = repo.add_account(account.household_id, "simulated", "Main")
 
     assert account.id != other.id and account.short_id != other.short_id
     assert len(account.id) == 22 and len(account.short_id) == 8
@@ -380,7 +380,6 @@ def test_ids_are_random_and_url_safe(repo: Repo, account: Account) -> None:
 def test_account_reads_back(repo: Repo, account: Account) -> None:
     assert account.state is AccountState.NEW
     assert repo.list_accounts() == [account]
-    assert account.settings == {"region": "north"}
 
     repo.set_state(account.id, AccountState.ACTION_REQUIRED)
     assert repo.list_accounts()[0].state is AccountState.ACTION_REQUIRED
@@ -406,7 +405,7 @@ def test_unknown_ids_are_refused(repo: Repo, account: Account) -> None:
     repo.save_locations(account.id, [at()], NOW)
     location_id = repo.list_locations()[0].id
     actions: list[Callable[[], object]] = [
-        lambda: repo.add_account("nope", "simulated", "x", {}),
+        lambda: repo.add_account("nope", "simulated", "x"),
         lambda: repo.assign_location("nope", None),
         lambda: repo.assign_location(location_id, "nope"),
         lambda: repo.set_manual_paid("nope", True, NOW),
@@ -424,7 +423,7 @@ def test_unknown_ids_are_refused(repo: Repo, account: Account) -> None:
 
 
 def test_delete_account_removes_everything(engine: Engine, repo: Repo, account: Account) -> None:
-    keep = repo.add_account(account.household_id, "simulated", "Keep", {})
+    keep = repo.add_account(account.household_id, "simulated", "Keep")
     for one in (account, keep):
         repo.save_locations(one.id, [at(bill())], NOW)
         repo.put_secret(one.id, "session", b"sealed", NOW)
@@ -441,7 +440,7 @@ def test_delete_account_removes_everything(engine: Engine, repo: Repo, account: 
 
 
 def test_runs_are_listed_newest_first(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "simulated", "Second", {})
+    other = repo.add_account(account.household_id, "simulated", "Second")
     ids = [repo.start_run(account.id, NOW + timedelta(hours=hour)) for hour in (1, 3, 2)]
     repo.start_run(other.id, LATER)
 
@@ -466,7 +465,7 @@ def test_run_lifecycle(repo: Repo, account: Account) -> None:
 
 
 def test_finishing_a_run_can_set_the_state_of_its_account(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "c", "Other", {})
+    other = repo.add_account(account.household_id, "c", "Other")
     run_id = repo.start_run(account.id, NOW)
     repo.finish_run(run_id, RunOutcome.OK, None, 0, NOW, state=AccountState.OK)
     states = {item.id: item.state for item in repo.list_accounts()}
@@ -631,7 +630,7 @@ def test_reset_secrets_keeps_bills(repo: Repo, account: Account) -> None:
     first_id = repo.ensure_database_id()
     repo.ensure_marker(b"marker")
     repo.set_meta("other", b"kept")
-    second = repo.add_account(account.household_id, "simulated", "Second", {})
+    second = repo.add_account(account.household_id, "simulated", "Second")
     repo.set_state(second.id, AccountState.OK)
     repo.save_locations(account.id, [at(bill())], NOW)
     for owner in (account, second):

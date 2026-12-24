@@ -8,6 +8,8 @@ import pytest
 from website import Site, open_site
 
 import bill_collector.web
+from bill_collector.connectors.base import ErrorCategory
+from bill_collector.web.present import CATEGORIES
 from bill_collector.web.translations import (
     LANGUAGES,
     Translator,
@@ -56,6 +58,11 @@ def test_languages_have_the_same_keys_and_placeholders(language: str) -> None:
             continue
         # One form for a single thing, and in every form the same values.
         assert all(form == placeholders(ENGLISH[key])[0] for form in placeholders(text)), key
+
+
+def test_every_category_of_a_failed_check_has_a_text() -> None:
+    assert set(CATEGORIES) == set(ErrorCategory)
+    assert set(CATEGORIES.values()) <= ENGLISH.keys()
 
 
 def test_every_key_exists_and_is_used() -> None:

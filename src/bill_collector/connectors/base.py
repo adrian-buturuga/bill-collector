@@ -73,6 +73,7 @@ class ErrorCategory(StrEnum):
     BLOCKED = auto()
     PROVIDER_UNAVAILABLE = auto()
     FORMAT_CHANGED = auto()
+    LOGIN_LIMIT = auto()
 
 
 class _Unchained(Exception):
