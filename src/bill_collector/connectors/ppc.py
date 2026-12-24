@@ -29,7 +29,15 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
-from bill_collector.connectors.http import is_html, is_markup, send
+from bill_collector.connectors.common import (
+    check_refusal,
+    check_sign_in_error,
+    format_changed,
+    lowest,
+    rejected,
+    unexpired,
+)
+from bill_collector.connectors.http import send
 from bill_collector.connectors.soap import is_fault, parse_soap
 from bill_collector.domain.bills import BillFacts, LocationFacts, today_in_bucharest
 from bill_collector.domain.money import Money
@@ -56,10 +64,6 @@ _FIRST_YEAR = 2000  # an earlier issue date is a placeholder
 _DATE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T[0-9:.+Z-]*)?")
 
 type Row = dict[str, Any]
-
-
-def _format_changed(detail_key: str = "missing_fields") -> ConnectorError:
-    return ConnectorError(ErrorCategory.FORMAT_CHANGED, detail_key)
 
 
 # --- requests ---
@@ -121,13 +125,7 @@ def _envelope(operation: str, values: dict[str, str], token: str) -> bytes:
 
 def _content(response: httpx.Response, refusal: Exception, on_fault: ErrorCategory) -> Any:
     """What an answer holds. ``refusal`` is raised for a 401 or 403 of the service itself."""
-    if response.status_code in (401, 403):
-        # A web page is more likely a gateway's than an opinion about the password or session.
-        if is_html(response):
-            raise ConnectorError(ErrorCategory.BLOCKED, "http_status")
-        raise refusal
-    if response.has_redirect_location:
-        raise _format_changed("bad_response")
+    check_refusal(response, refusal)
     if is_fault(response):
         raise ConnectorError(on_fault, "soap_fault")
     if response.status_code == 500:
@@ -142,14 +140,14 @@ def _field(row: Row, name: str) -> str:
     """A text that has to be there."""
     value = row.get(name)
     if not isinstance(value, str) or not value:
-        raise _format_changed()
+        raise format_changed()
     return value
 
 
 def _optional(row: Row, name: str) -> str | None:
     """A text whose element has to be there, but may say nothing."""
     if name not in row or not isinstance(row[name], str | None):
-        raise _format_changed()
+        raise format_changed()
     return row[name] or None
 
 
@@ -158,17 +156,17 @@ def _items(value: Any) -> list[Row]:
     if value == "":
         return []
     if not isinstance(value, dict) or value.keys() != {"Row"}:
-        raise _format_changed()
+        raise format_changed()
     found = value["Row"] if isinstance(value["Row"], list) else [value["Row"]]
     if not all(isinstance(item, dict) for item in found):
-        raise _format_changed()
+        raise format_changed()
     return found
 
 
 def _rows(answer: Any) -> list[Row]:
     """The rows of an answer that holds nothing else: an error beside them is not overlooked."""
     if not isinstance(answer, dict) or answer.keys() != {"Rows"}:
-        raise _format_changed()
+        raise format_changed()
     return _items(answer["Rows"])
 
 
@@ -176,7 +174,7 @@ def _money(row: Row, name: str) -> Money:
     try:
         return Money.parse(_field(row, name), _CURRENCY, decimal=".")
     except ValueError:
-        raise _format_changed() from None
+        raise format_changed() from None
 
 
 def _date(value: object) -> date | None:
@@ -194,7 +192,7 @@ def _due_date(row: Row) -> date | None:
     text = _optional(row, "maturity")
     found = _date(text)
     if text is not None and found is None:
-        raise _format_changed()
+        raise format_changed()
     return found
 
 
@@ -250,7 +248,7 @@ def _unique[T](entries: Iterable[tuple[str, T]]) -> dict[str, T]:
     found: dict[str, T] = {}
     for key, entry in entries:
         if found.setdefault(key, entry) != entry:
-            raise _format_changed("conflicting_entries")
+            raise format_changed("conflicting_entries")
     return found
 
 
@@ -260,7 +258,7 @@ def _addresses(answer: Any) -> dict[str, _Address]:
     for group in _rows(answer):
         code = _field(group, "paymentCode")
         if "consumptionLocations" not in group:
-            raise _format_changed()
+            raise format_changed()
         for row in _items(group["consumptionLocations"]):
             key = _field(row, "idConsumptionLocation")
             address = found.setdefault(key, _Address(_field(row, "address"), set()))
@@ -272,11 +270,11 @@ def _documents(answer: Any) -> dict[str, _Document]:
     entries = []
     for client in _rows(answer):
         if "documentList" not in client:
-            raise _format_changed()
+            raise format_changed()
         # Beside an empty list, anything else may be why it is empty.
         beside = client.keys() - {"documentList", "clientCode", "clientName"}
         if client["documentList"] == "" and beside:
-            raise _format_changed()
+            raise format_changed()
         entries += [_document(row) for row in _items(client["documentList"])]
     return _unique(entries)
 
@@ -324,8 +322,7 @@ def _unlisted_bill(key: str, document: _Document) -> BillFacts:
 def _home(addresses: dict[str, _Address], payment_code: str) -> str | None:
     """The address with the lowest ID among those with this payment code."""
     found = (key for key, item in addresses.items() if payment_code in item.payment_codes)
-    # Shorter first, so that numbers are compared as numbers.
-    return min(found, key=lambda key: (len(key), key), default=None)
+    return lowest(found)
 
 
 def _snapshot(
@@ -383,25 +380,19 @@ def _lifetime(value: object) -> int:
 def _session(answer: Any, now: datetime, sid: str) -> Session:
     """The session a sign-in answer gives; without one the sign-in was refused."""
     if isinstance(answer, dict) and "Rows" in answer and answer.keys() != {"Rows"}:
-        raise _format_changed()
+        raise format_changed()
     try:
         row = _rows(answer)[0]
         token, customer = _field(row, "access_token"), _field(row, "enelid")
     except (ConnectorError, IndexError):
-        raise ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "rejected") from None
+        raise rejected() from None
     expires = now.astimezone(UTC) + timedelta(seconds=_lifetime(row.get("expires_in")))
     return {"token": token, "customer": customer, "sid": sid, "expires_at": expires.isoformat()}
 
 
 def _signed_in(ctx: Context, session: Session) -> _Client:
     """A client for a stored session that is still good; nothing is sent to find out."""
-    try:
-        expired = ctx.now() >= datetime.fromisoformat(session["expires_at"])
-        token, customer, sid = session["token"], session["customer"], session["sid"]
-    except (KeyError, TypeError, ValueError):
-        raise SessionExpired from None
-    if expired:
-        raise SessionExpired
+    token, customer, sid = unexpired(ctx.now(), session, "token", "customer", "sid")
     return _Client(ctx, token, customer, sid)
 
 
@@ -425,17 +416,14 @@ class PpcConnector:
         values = {"userAuthentication": base64.b64encode(pair).decode()}
         client = _Client(ctx)
         response = await client.call(_LOGIN, values)
-        # Words with a 500 may be a refused password; an empty or a web page is an outage.
-        if response.status_code == 500 and response.content.strip() and not is_markup(response):
-            raise ConnectorError(ErrorCategory.ACTION_REQUIRED, "soap_fault")
-        refusal = ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "rejected")
+        check_sign_in_error(response, "soap_fault")
         # A fault may mean a refused password, which must not be sent again.
-        answer = _content(response, refusal, ErrorCategory.ACTION_REQUIRED)
+        answer = _content(response, rejected(), ErrorCategory.ACTION_REQUIRED)
         return _session(answer, ctx.now(), client.sid)
 
     async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
         """Refuse: this connector never asks anything."""
-        raise _format_changed("unexpected_challenge")
+        raise format_changed("unexpected_challenge")
 
     async def refresh(self, ctx: Context, session: Session) -> Session:
         """Refuse: the service gives no way to renew a session."""

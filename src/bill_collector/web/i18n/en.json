@@ -91,6 +91,8 @@
   "connect.too_long": "This is too long. At most {maximum} characters are possible here.",
   "connect.too_slow": "The provider did not answer in time, so it is not known whether that worked. Nothing was saved.",
   "connect.unexpected": "Something unexpected went wrong. Nothing was saved. The log has more details.",
+  "connector.engie.password": "Password",
+  "connector.engie.username": "Email address",
   "connector.ppc.password": "Password",
   "connector.ppc.username": "Email address",
   "connector.simulated.choose_phone": "Where should the code be sent?",
