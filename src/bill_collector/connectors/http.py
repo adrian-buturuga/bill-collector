@@ -19,7 +19,8 @@ _COMPRESSED = frozenset({"gzip", "x-gzip", "deflate"})
 # What may stand before the first element. A comment ends at its first "-->" and nothing is
 # tried twice, so a hostile page costs no time.
 _PROLOG = r"(?:\s|<\?xml[^>]*>|<!--(?:(?!-->).)*-->)*+"
-_HTML = re.compile(_PROLOG + r"<(?:!doctype\s+html|html)\b", re.DOTALL)
+# The name has to end there: "<header" and "<body-list" start no page.
+_HTML = re.compile(_PROLOG + r"<(?:!doctype\s+html|html|head|body|script)(?![\w.:-])", re.DOTALL)
 _SOAP = re.compile(_PROLOG + r"<(?:[\w.-]+:)?envelope\b", re.DOTALL)
 _BOT_MARKS = ("incapsula", "imperva", "captcha", "cf-chl")
 
@@ -149,21 +150,29 @@ def _status_category(status: int) -> ErrorCategory | None:
     return ErrorCategory.FORMAT_CHANGED
 
 
+def _is_refusal(body: str) -> bool:
+    """Whether JSON is Imperva's small answer instead of data. Broken JSON is not."""
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and any(key.casefold() == "incidentid" for key in data)
+
+
 def _is_bot_page(response: httpx.Response) -> bool:
     """Whether bot protection answered instead of the provider.
 
     Judged by the content, because some services label their data as a web page. Data may
-    well mention a captcha, so JSON counts only as Imperva's own refusal and a SOAP envelope
-    not at all.
+    well mention a captcha, so what starts like JSON counts only as Imperva's own refusal and
+    a SOAP envelope not at all.
     """
-    body = response.content.decode("utf-8", errors="replace").removeprefix("\ufeff").casefold()
-    try:
-        data = json.loads(body)
-    except (ValueError, RecursionError):
-        labelled = "text/html" in response.headers.get("content-type", "").lower()
-        is_page = _HTML.match(body) or (labelled and not _SOAP.match(body))
-        return bool(is_page) and any(mark in body for mark in _BOT_MARKS)
-    return isinstance(data, dict) and "incidentid" in data
+    body = response.content.decode("utf-8", errors="replace").removeprefix("\ufeff")
+    if body.lstrip().startswith(("{", "[")):
+        return _is_refusal(body.lstrip())
+    body = body.casefold()
+    labelled = "text/html" in response.headers.get("content-type", "").lower()
+    is_page = _HTML.match(body) or (labelled and not _SOAP.match(body))
+    return bool(is_page) and any(mark in body for mark in _BOT_MARKS)
 
 
 async def send(

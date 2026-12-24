@@ -17,11 +17,20 @@ def _name(element: Element) -> str:
 
 
 def _data(element: Element) -> Any:
-    """``None`` for nil, text for a leaf, else a dict in which a repeated name is a list."""
+    """``None`` for nil, text for a leaf, else a dict in which a repeated name is a list.
+
+    What has no place in that, text beside elements or content in a nil element, is refused
+    rather than dropped.
+    """
+    text = (element.text or "").strip()
+    if element.get(_NIL) in ("true", "1"):
+        if text or len(element):
+            raise ValueError("a nil element with content")
+        return None
     if not len(element):
-        if element.get(_NIL) in ("true", "1"):
-            return None
-        return (element.text or "").strip()
+        return text
+    if text or any((child.tail or "").strip() for child in element):
+        raise ValueError("text beside elements")
     children: dict[str, list[Any]] = {}
     for child in element:
         children.setdefault(_name(child), []).append(_data(child))

@@ -484,3 +484,55 @@ for body in ("<!---->" * 50_000 + "x", "<!-- a -- > b -->" * 50_000 + "<html>cap
 """
     # In its own process: a pattern that backtracks cannot be interrupted from here.
     subprocess.run([sys.executable, "-c", script], check=True, timeout=5)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['{"incidentId": "1", "a": NaN}', '{"a": Infinity, "IncidentID": 1}'],
+    ids=["nan", "infinity"],
+)
+def test_incident_beside_what_is_no_number(body: str) -> None:
+    blocked(page(200, body, "application/json"))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"a": NaN, "note": "captcha"}',
+        '\ufeff  {"a": -Infinity, "note": "captcha"}',
+        '{"note": "captcha"',
+        '\n [ "captcha", ',
+        "[" * 100_000 + '"captcha"',
+    ],
+    ids=["nan", "bom", "broken object", "broken list", "too deep"],
+)
+def test_what_starts_like_json_is_no_page(body: str) -> None:
+    assert call(page(200, body)).content == body.encode()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<head></head>captcha",
+        "<BODY>captcha</BODY>",
+        "<!-- a -->\n<Script src='/_Incapsula_Resource'></Script>",
+        "<?xml version='1.0'?><body class='x'>captcha</body>",
+    ],
+    ids=["head", "body", "script", "after prolog"],
+)
+def test_bot_page_without_html_tag_or_label(body: str) -> None:
+    blocked(page(200, body, ""))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<header>captcha</header>",
+        "<bodyParts>captcha</bodyParts>",
+        "<body-list>captcha</body-list>",
+        "<soap:Envelope><soap:Body>captcha</soap:Body></soap:Envelope>",
+        "<answer><script>captcha</script></answer>",
+    ],
+)
+def test_xml_is_no_page(body: str) -> None:
+    assert call(page(200, body, "text/xml")).content == body.encode()

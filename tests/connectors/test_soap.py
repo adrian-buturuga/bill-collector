@@ -83,3 +83,27 @@ def test_unreadable(body: str) -> None:
         parse_soap(httpx.Response(200, content=body.encode()))
     assert caught.value.category is ErrorCategory.FORMAT_CHANGED
     assert "private" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "<r>private<a/></r>",
+        "<r><a/>private</r>",
+        "<r><a/> <b/>private<c/></r>",
+        "<r><Rows>private<id>1</id></Rows></r>",
+        '<r><a x:nil="true">private</a></r>',
+        '<r><a x:nil="1"><b>private</b></a></r>',
+    ],
+    ids=["text before", "tail", "tail between", "nested", "nil with text", "nil with child"],
+)
+def test_content_that_would_be_dropped(answer: str) -> None:
+    with pytest.raises(ConnectorError) as caught:
+        parse(answer)
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED
+    assert "private" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_whitespace_is_no_content() -> None:
+    answer = '<r>\n  <a x:nil="true"> \n </a>\n  <b>1</b>\n</r>'
+    assert parse(answer)[1] == {"a": None, "b": "1"}
