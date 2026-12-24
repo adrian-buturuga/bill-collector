@@ -19,12 +19,14 @@ from bill_collector.overview import (
     Dismissal,
     LocationView,
     Overview,
+    balance_given_at,
     build_overview,
     counted_amounts,
     dismissal_mark,
     dismissible,
     location_view,
     month_view,
+    other_balance,
     stop_counting,
     unsure,
     without,
@@ -50,6 +52,7 @@ from bill_collector.web.auth import (
     remember_browser,
 )
 from bill_collector.web.present import (
+    Reason,
     due_text,
     find_account,
     groups,
@@ -167,7 +170,7 @@ def _problems(request: Request, accounts: list[AccountView]) -> dict[str, str]:
     return found
 
 
-def _reasons(request: Request, view: Overview) -> list[str]:
+def _reasons(request: Request, view: Overview) -> list[Reason]:
     t = renderer_of(request).translator(request)
     services, accounts = request.app.state.services, _once(view)
     return reasons(
@@ -474,6 +477,9 @@ def _stop_page(
         what=what,
         amounts=counted_amounts(shown),
         unsure=unsure(shown),
+        nothing_left=what == "balance" and shown.nothing_known,
+        other_balance=other_balance(view) if what == "location" else None,
+        balance_given_at=balance_given_at(view),
         mark=dismissal_mark(view, what),
         changed=changed,
     )

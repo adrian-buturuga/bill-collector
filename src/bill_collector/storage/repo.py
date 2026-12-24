@@ -351,20 +351,29 @@ def _last_runs(connection: Connection, *outcomes: RunOutcome) -> Sequence[RowMap
 
 
 def _full_reports(connection: Connection, runs: Sequence[RowMapping]) -> dict[str, datetime]:
-    """When these OK runs started, except where the clock was set back during or after one."""
+    """When these OK runs started, except where the clock was, or may have been, set back.
+
+    Set back during the run, or during or before a later one, which would date what that one
+    saved too early. A later run that is still open or was interrupted has no end that tells.
+    """
     later = check_run.alias("later")
     rowid: ColumnClause[int] = literal_column("check_run.rowid")
     later_rowid: ColumnClause[int] = literal_column("later.rowid")
-    set_back = (
+    doubtful = (
         select(later.c.id)
         .where(
             later.c.account_id == check_run.c.account_id,
             later_rowid > rowid,
-            later.c.started_at < check_run.c.started_at,
+            or_(
+                later.c.started_at < check_run.c.started_at,
+                later.c.finished_at < later.c.started_at,
+                later.c.finished_at < check_run.c.started_at,
+                later.c.outcome.in_((RunOutcome.RUNNING, RunOutcome.INTERRUPTED)),
+            ),
         )
         .exists()
     )
-    query = select(check_run.c.id).where(check_run.c.id.in_([run["id"] for run in runs]), ~set_back)
+    query = select(check_run.c.id).where(check_run.c.id.in_([run["id"] for run in runs]), ~doubtful)
     held = set(connection.execute(query).scalars())
     return {
         run["account_id"]: run["started_at"]

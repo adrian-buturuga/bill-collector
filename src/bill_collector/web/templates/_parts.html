@@ -59,7 +59,7 @@
 {% if reasons %}
 <ul class="reasons" id="reasons">
   {% for reason in reasons %}
-  <li>{{ reason }}</li>
+  <li>{{ reason.text }}{% if reason.link %} <a href="{{ reason.link }}">{{ t("accounts.title") }}</a>{% endif %}</li>
   {% endfor %}
 </ul>
 {% endif %}
@@ -77,7 +77,8 @@
 {# What the owner dismissed stays in sight. #}
 {% macro not_counted(location) %}
 {% if location.dismissed == "location" %}
-<span class="note warn">{{ t("dismiss.not_counted") }}</span>
+<span class="note warn">{{ t("dismiss.not_counted") }}{% if location.left_out %}: {{ money(location.left_out, "") }}{% endif %}
+{% if location.left_out_unsure %} · {{ t("dismiss.unknown") }}{% endif %}</span>
 {% else %}
 <span class="note warn">{% if location.balance %}{{ t("dismiss.balance_not_counted", amount=t.amount(location.balance.minor, location.balance.currency)) }}{% else %}{{ t("dismiss.not_counted") }}{% endif %}</span>
 {% endif %}

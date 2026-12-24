@@ -1542,3 +1542,111 @@ def test_a_bill_that_is_not_counted_asks_for_no_attention(home: Home, browser: B
     after = part(browser.get("/bills?month=2026-12"), f"bill-{home.bill('left')}")
     assert "Not counted" in after and "55.00 RON" in after
     assert "Overdue" not in after and "please check" not in after
+
+
+def test_the_confirmation_names_a_balance_that_is_not_what_counts(
+    home: Home, browser: Browser
+) -> None:
+    account, location = gone(home, OVERDUE, balance=ron(90000))
+    asked = words(browser.get(stop_page(account, location)))
+    assert "89.00 RON" in asked
+    assert "last balance" in asked and "900.00 RON" in asked and "23 Dec 2026" in asked
+
+
+def test_a_balance_that_is_what_counts_is_not_named_twice(home: Home, browser: Browser) -> None:
+    account, location = gone(home, OVERDUE, balance=ron(8900))
+    assert "last balance" not in words(browser.get(stop_page(account, location)))
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+@pytest.mark.parametrize("given", [ron(95000), ron(90000)], ids=["changed", "given-again"])
+def test_a_balance_given_since_the_confirmation_needs_another_look(
+    home: Home, browser: Browser, what: str, given: Money
+) -> None:
+    old = place("Gone", OVERDUE, balance=ron(90000))
+    account = home.account(home.household(), "Digi", old, checked=NOW - 3 * HOUR)
+    home.check(account, NOW - 2 * HOUR, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW - HOUR, NEW_ID)
+    location = home.location(account, "Gone")
+    path = stop_page(account, location, what)
+    form = stop_form(browser, path)
+    # Given once more, and then left out again in the same ways.
+    again = place("Gone", OVERDUE, balance=given)
+    home.check(account, NOW, again, outcome=RunOutcome.PARTIAL)
+    home.check(account, NOW + HOUR / 60, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW + HOUR / 30, NEW_ID)
+    home.site.wait(minutes=5)
+    answer = browser.post(path, **form)
+    assert answer.status_code == 409
+    assert home.repo.list_locations(account)[1].dismissed is None
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+@pytest.mark.parametrize("language", ["en", "ro"])
+def test_the_confirmation_says_that_it_may_still_be_owed(
+    home: Home, browser: Browser, what: str, language: str
+) -> None:
+    old = place("Gone", OVERDUE, balance=ron(90000))
+    account = home.account(home.household(), "Digi", old, checked=NOW - 3 * HOUR)
+    home.check(account, NOW - 2 * HOUR, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW - HOUR, NEW_ID)
+    path = stop_page(account, home.location(account, "Gone"), what)
+    text = words(browser.get(f"{path}?lang={language}"))
+    said = {
+        "en": ("Nothing changes at the provider", "may still be owed", "check with the provider"),
+        "ro": ("La furnizor nu se schimbă nimic", "poate fi încă datorat", "la furnizor"),
+    }[language]
+    assert all(part in text for part in said), text
+    if what == "location":
+        when = {"en": ("left it", "new entry"), "ro": ("v-ați mutat", "intrare nouă")}[language]
+        assert all(part in text for part in when), text
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+def test_a_second_click_is_answered_like_the_first(home: Home, browser: Browser, what: str) -> None:
+    old = place("Gone", OVERDUE, balance=ron(90000))
+    account = home.account(home.household(), "Digi", old, checked=NOW - 3 * HOUR)
+    home.check(account, NOW - 2 * HOUR, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW - HOUR, NEW_ID)
+    path = stop_page(account, home.location(account, "Gone"), what)
+    form = stop_form(browser, path)
+    for _ in range(2):
+        answer = browser.post(path, **form)
+        assert answer.headers["location"] == "/accounts?notice=dismissed"
+
+
+def test_a_dismissed_address_shows_the_amount_left_out(home: Home, browser: Browser) -> None:
+    account, location = gone(home)
+    path = stop_page(account, location)
+    browser.post(path, **stop_form(browser, path))
+    left_out = part(browser.get("/"), "home-not-counted")
+    assert "Not counted: 1,234.56 RON" in left_out
+    assert "an amount that is not known" in left_out
+    assert "1,234.56 RON" in words(browser.get("/accounts"))
+
+
+def test_dismissing_the_only_thing_known_says_what_is_left(home: Home, browser: Browser) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Main", balance=ron(500)), checked=NOW - 2 * HOUR
+    )
+    home.check(account, NOW - HOUR, place("Main"))
+    path = stop_page(account, home.location(account, "Main"), "balance")
+    asked = words(browser.get(path))
+    assert "Nothing is left to count" in asked and "show as unknown" in asked
+    assert "will still count" not in asked
+    browser.post(path, **stop_form(browser, path))
+    totals = part(browser.get("/"), "totals")
+    assert "Nothing to pay" not in totals and "Unknown" in totals
+
+
+def test_the_reason_about_a_dropped_address_leads_to_the_action(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Gone", OVERDUE), checked=NOW - timedelta(days=3)
+    )
+    home.check(account, NOW - HOUR, NEW_ID)
+    reasons = part_html(browser.get("/"), "reasons").partition("</ul>")[0]
+    [line] = [item for item in reasons.split("<li>") if "no longer reported" in item]
+    assert 'href="/accounts"' in line
+    assert reasons.count("href=") == 1

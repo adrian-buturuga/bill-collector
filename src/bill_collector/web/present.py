@@ -155,6 +155,14 @@ def overdue_bills(view: Overview) -> int:
 # How far the data can be trusted
 
 
+@dataclass(frozen=True, slots=True)
+class Reason:
+    """One reason, and the page where something can be done about it, if there is one."""
+
+    text: str
+    link: str | None = None
+
+
 def _accounts(view: Overview) -> list[AccountView]:
     """Each account once, with its locations in all the households shown."""
     return [account for household in view.households for account in household.accounts]
@@ -198,17 +206,20 @@ def _location_reason(t: Translator, account: AccountView, location: LocationView
     return None
 
 
-def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str]:
+def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[Reason]:
     found = []
     for account in accounts:
         for location in account.locations:
             # The age of the whole account is told already, but not that nothing is known.
             if not account.stale or location.nothing_known:
-                found.append(_location_reason(t, account, location))
+                reason = _location_reason(t, account, location)
+                # An address the provider dropped can be left out on the accounts page.
+                link = "/accounts" if location.vanished and location.stale else None
+                found += [] if reason is None else [Reason(reason, link)]
             if location.balance_unexplained:
                 names = {"account": clean(account.label), "location": clean(location.label)}
-                found.append(t("reason.balance_unexplained", **names))
-    return [reason for reason in found if reason is not None]
+                found.append(Reason(t("reason.balance_unexplained", **names)))
+    return found
 
 
 def _refusal_reasons(
@@ -249,7 +260,7 @@ def reasons(
     switched_off: Set[str],
     limited: Mapping[str, str],
     held: Set[str],
-) -> list[str]:
+) -> list[Reason]:
     """Why the totals may not be the whole truth, in words.
 
     ``next_check`` tells when an account is checked next, or ``None`` if it waits for its owner.
@@ -262,7 +273,8 @@ def reasons(
     on = [account for account in accounts if account.id not in switched_off]
     # A later run, such as one the login limit stopped, does not end the refusal.
     refused = [a for a in on if a.id in held or a.last_error in REFUSALS]
-    found = _account_reasons(t, accounts) + _location_reasons(t, accounts)
+    first = [*map(Reason, _account_reasons(t, accounts)), *_location_reasons(t, accounts)]
+    found: list[str] = []
     if off:
         found.append(t("reason.switched_off", accounts=_names(off)))
     found += _refusal_reasons(t, refused, next_check, clock)
@@ -283,7 +295,7 @@ def reasons(
         found.append(t("reason.problems", accounts=_names(troubled)))
     if waiting:
         found.append(t("reason.not_checked_yet", accounts=_names(waiting)))
-    return found
+    return first + [Reason(text) for text in found]
 
 
 def mismatches(view: Overview) -> list[tuple[AccountView, LocationView]]:

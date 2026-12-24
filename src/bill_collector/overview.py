@@ -119,6 +119,8 @@ class LocationView:
     ``vanished`` means that a later check which read everything did not report the location.
     If the owner ``dismissed`` it, it adds nothing to any total and nothing about it needs
     attention; a dismissed balance is left out as if the provider had never given one.
+    ``left_out`` is then what a dismissed location would add, and ``left_out_unsure`` says that
+    there is, or may be, more than that.
     """
 
     id: str
@@ -135,6 +137,8 @@ class LocationView:
     balance_counted: Money | None
     vanished: bool
     dismissed: Dismissed | None
+    left_out: dict[str, int] | None = None
+    left_out_unsure: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,10 +312,31 @@ def counted_amounts(view: LocationView) -> dict[str, int]:
     return dict(Counter(amounts.due_now) + Counter(amounts.upcoming))
 
 
+def other_balance(view: LocationView) -> Money | None:
+    """The provider's last balance, if it is not what the location counts."""
+    balance = view.balance
+    if balance is None:
+        return None
+    same = {balance.currency: balance.minor} if balance.minor > 0 else {}
+    return None if counted_amounts(view) == same else balance
+
+
+def balance_given_at(view: LocationView) -> datetime | None:
+    """When the provider gave the last balance, if it ever did."""
+    return None if view.balance is None else view.balance_from or view.last_reported_at
+
+
 def dismissal_mark(view: LocationView, what: Dismissed) -> str:
-    """What a form sends along to say what its page showed would stop counting."""
-    balance = view.balance if what == "balance" else None
-    given = "" if balance is None else f"{balance.minor} {balance.currency}"
+    """What a form sends along to say what its page showed would stop counting.
+
+    The balance and when it was given are part of it even if the balance does not count.
+    """
+    balance, at = view.balance, balance_given_at(view)
+    given = (
+        ""
+        if balance is None or at is None
+        else f"{balance.minor} {balance.currency} {at.isoformat()}"
+    )
     counted = (f"{minor} {currency}" for currency, minor in sorted(counted_amounts(view).items()))
     unknown = f"{view.amounts.unknown_bills} {int(unsure(view))}"
     return ";".join([what, given, *counted, unknown])
@@ -326,6 +351,10 @@ def stop_counting(
     def allowed(records: Records) -> bool:
         nonlocal result
         view = location_view(records, location_id, now)
+        if view.dismissed == what:
+            # A second click: nothing to write, and the first one did what was asked.
+            result = Dismissal.DONE
+            return False
         if dismissible(view, what):
             same = shown == dismissal_mark(view, what)
             result = Dismissal.DONE if same else Dismissal.CHANGED
@@ -505,6 +534,8 @@ def _not_counted(view: LocationView) -> LocationView:
     """A dismissed location: still there to see, but nothing to add up or to warn about."""
     return replace(
         view,
+        left_out=counted_amounts(view),
+        left_out_unsure=unsure(view),
         amounts=_add_up(()),
         bills=tuple(replace(row, counted=None, group=None, not_counted=True) for row in view.bills),
         stale=False,

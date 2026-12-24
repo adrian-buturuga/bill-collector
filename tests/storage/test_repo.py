@@ -1062,9 +1062,8 @@ def test_the_last_full_report_is_the_last_check_that_ended_ok(repo: Repo, accoun
     assert repo.read_records().full_reports == {}
     checked(repo, account, NOW)
     for later, outcome in enumerate(RunOutcome, start=1):
-        if outcome not in (RunOutcome.OK, RunOutcome.RUNNING):
+        if outcome in (RunOutcome.PARTIAL, RunOutcome.FAILED):
             checked(repo, account, NOW + timedelta(hours=later), outcome)
-    repo.start_run(account.id, LATER)
     assert repo.read_records().full_reports == {account.id: NOW}
 
 
@@ -1082,3 +1081,37 @@ def test_a_check_that_ended_before_it_began_proves_nothing(repo: Repo, account: 
     run = repo.start_run(account.id, LATER)
     repo.finish_run(run, RunOutcome.OK, None, 0, NOW)
     assert repo.read_records().full_reports == {}
+
+
+@pytest.mark.parametrize(
+    ("began", "ended"),
+    [
+        # Before it began, and before the full check did.
+        (NOW + timedelta(hours=6), NOW + timedelta(hours=3)),
+        # Before it began, though after the full check did.
+        (NOW + timedelta(hours=9), NOW + timedelta(hours=8)),
+    ],
+)
+def test_a_later_check_during_which_the_clock_was_set_back_unproves_it(
+    repo: Repo, account: Account, began: datetime, ended: datetime
+) -> None:
+    checked(repo, account, NOW + timedelta(hours=5))
+    run = repo.start_run(account.id, began)
+    repo.finish_run(run, RunOutcome.PARTIAL, None, 0, ended)
+    assert repo.read_records().full_reports == {}
+
+
+@pytest.mark.parametrize("outcome", [RunOutcome.RUNNING, RunOutcome.INTERRUPTED])
+def test_a_later_check_whose_end_tells_nothing_unproves_it(
+    repo: Repo, account: Account, outcome: RunOutcome
+) -> None:
+    checked(repo, account, NOW)
+    run = repo.start_run(account.id, LATER)
+    if outcome is RunOutcome.INTERRUPTED:
+        repo.interrupt_open_runs(LATER)
+    assert repo.read_records().full_reports == {}
+    # The next full check is evidence again.
+    if outcome is RunOutcome.RUNNING:
+        repo.finish_run(run, RunOutcome.FAILED, None, 0, LATER)
+    checked(repo, account, LATER + timedelta(hours=1))
+    assert repo.read_records().full_reports == {account.id: LATER + timedelta(hours=1)}

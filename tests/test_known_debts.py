@@ -734,7 +734,8 @@ def decide(world: World, known: dict[str, LocationHistory], step: Stop | CountAg
         world.count_again(name)
         known[name].dismissed = None
         return
-    allowed = known[name].may_stop(step.what)
+    # Asking once more for what is dismissed already is answered like the first time.
+    allowed = known[name].may_stop(step.what) or known[name].dismissed == step.what
     assert (world.stop(name, step.what) is Dismissal.DONE) == allowed
     if allowed:
         known[name].dismissed = step.what

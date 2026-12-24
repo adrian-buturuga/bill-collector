@@ -907,7 +907,6 @@ def test_only_what_the_provider_dropped_can_be_dismissed(repo: Repo) -> None:
     seen(repo, account, DAY, place("a", fact("1", ron(100))))
     assert stop(repo, "a", "location") is Dismissal.REFUSED
     assert stop(repo, "a", "balance") is Dismissal.DONE
-    assert stop(repo, "a", "balance") is Dismissal.REFUSED
     with pytest.raises(NotFoundError):
         stop_counting(repo, "nothing", "location", "", NOW)
 
@@ -1000,3 +999,46 @@ def test_an_address_with_a_dismissed_balance_and_no_bills_is_not_paid(repo: Repo
     assert stop(repo, "a", "balance") is Dismissal.DONE
     assert view_of(repo, "a").nothing_known
     assert build_overview(repo, NOW).completeness is Completeness.INCOMPLETE
+
+
+@pytest.mark.parametrize("ending", ["finished", "running", "interrupted"])
+def test_a_clock_set_back_during_a_later_check_makes_nothing_vanish(
+    repo: Repo, ending: str
+) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    hour = timedelta(hours=1)
+    seen(repo, account, 6 * hour, OLD, NEW)
+    seen(repo, account, hour, NEW)
+    # This one starts now, and reports the address after the clock went back three hours.
+    later = repo.start_run(account.id, NOW)
+    repo.save_locations(account.id, [OLD], NOW - 3 * hour)
+    if ending == "finished":
+        repo.finish_run(later, RunOutcome.PARTIAL, None, 0, NOW - 3 * hour)
+    if ending == "interrupted":
+        repo.interrupt_open_runs(NOW + hour)
+    assert not view_of(repo, "old", NOW - hour / 2).vanished
+    assert stop(repo, "old", "location", NOW - hour / 2) is Dismissal.REFUSED
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+def test_asking_again_for_what_is_already_dismissed_succeeds(repo: Repo, what: Dismissed) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    seen(repo, account, 3 * DAY, place("old", balance=ron(900)))
+    seen(repo, account, 2 * DAY, place("old"), NEW)
+    seen(repo, account, DAY, NEW)
+    view = view_of(repo, "old")
+    mark = dismissal_mark(view, what)
+    assert stop_counting(repo, view.id, what, mark, NOW) is Dismissal.DONE
+    assert stop_counting(repo, view.id, what, mark, NOW) is Dismissal.DONE
+    assert view_of(repo, "old").dismissed == what
+
+
+def test_a_dismissed_address_still_says_what_it_leaves_out(repo: Repo) -> None:
+    moved(repo)
+    assert stop(repo, "old", "location") is Dismissal.DONE
+    view = view_of(repo, "old")
+    assert view.left_out == {"RON": 100}
+    assert view.left_out_unsure
+    assert view_of(repo, "new").left_out is None
