@@ -574,8 +574,13 @@ async def check_anyway(
 
 
 def _shown(bill: Bill) -> str:
-    """What the page showed as still to pay, to notice if it has changed since."""
-    return "" if bill.remaining is None else f"{bill.remaining.minor} {bill.remaining.currency}"
+    """What the page showed as still to pay and as the total, to notice a change since.
+
+    The template writes the same. Without the total, a bill of unknown remaining amount would
+    look unchanged after its total was raised.
+    """
+    amounts = (bill.remaining, bill.total)
+    return " of ".join("" if item is None else f"{item.minor} {item.currency}" for item in amounts)
 
 
 @router.post("/bills/{bill_id}/paid")

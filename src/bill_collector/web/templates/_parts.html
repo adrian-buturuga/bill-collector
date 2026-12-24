@@ -134,7 +134,7 @@
     <form method="post" action="/bills/{{ row.bill_id }}/paid">
       {{ csrf() }}
       <input type="hidden" name="paid" value="{{ '0' if row.manually_paid else '1' }}">
-      <input type="hidden" name="shown" value="{{ row.remaining.minor ~ ' ' ~ row.remaining.currency if row.remaining }}">
+      <input type="hidden" name="shown" value="{{ row.remaining.minor ~ ' ' ~ row.remaining.currency if row.remaining }} of {{ row.total.minor ~ ' ' ~ row.total.currency if row.total }}">
       <input type="hidden" name="next" value="{{ here }}">
       <button class="quiet">{{ t("bill.clear_paid") if row.manually_paid else t("bill.set_paid") }}</button>
       <p class="hint">{{ t("bill.paid_hint") }}</p>

@@ -247,6 +247,7 @@
   "reason.stale_account": "{account} has old data, from {moment}.",
   "reason.switched_off": "Not checked, because the provider is switched off: {accounts}.",
   "reason.stale_location": "{location} ({account}) is no longer reported by the provider. Its data is from {moment}.",
+  "reason.waiting_sign_in": "{account} is not checked until you sign in.",
   "reason.unknown_bills": "{count} bill has an unknown amount.|{count} bills have an unknown amount.",
   "settings.address": "Public address",
   "settings.allowed_hosts": "Allowed host names",

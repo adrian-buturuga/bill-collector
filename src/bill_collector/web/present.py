@@ -257,6 +257,21 @@ def _limit_reasons(
     ]
 
 
+def _waiting_for_owner(t: Translator, accounts: list[AccountView]) -> list[tuple[str, Reason]]:
+    """The accounts that are paused until the owner signs in, each with what to say about it."""
+    found = {account.id: account for account in accounts if account.state in PAUSED}
+    return [
+        (
+            account_id,
+            Reason(
+                t("reason.waiting_sign_in", account=clean(account.label)),
+                f"/accounts/{account_id}/signin",
+            ),
+        )
+        for account_id, account in found.items()
+    ]
+
+
 def reasons(
     t: Translator,
     view: Overview,
@@ -290,17 +305,24 @@ def reasons(
     waiting = [a for a in known if a.state is AccountState.NEW and a.id not in switched_off]
     fine = (AccountState.NEW, AccountState.OK)
     told = limited.keys() | {account.id for account in refused}
+    owners = _waiting_for_owner(t, [a for a in on if a.id not in told])
+    told |= {account_id for account_id, _ in owners}
     troubled = [
         a
         for a in known
         # A check stopped by the login limit leaves the state as it was.
         if (a.state not in fine or a.last_error == ErrorCategory.LOGIN_LIMIT) and a.id not in told
     ]
+    last = []
     if troubled:
-        found.append(t("reason.problems", accounts=_names(troubled)))
+        last.append(t("reason.problems", accounts=_names(troubled)))
     if waiting:
-        found.append(t("reason.not_checked_yet", accounts=_names(waiting)))
-    return first + [Reason(text) for text in found]
+        last.append(t("reason.not_checked_yet", accounts=_names(waiting)))
+    return first + [
+        *(Reason(text) for text in found),
+        *(reason for _, reason in owners),
+        *(Reason(text) for text in last),
+    ]
 
 
 def mismatches(view: Overview) -> list[tuple[AccountView, LocationView]]:

@@ -3,7 +3,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import date, datetime, timedelta
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 
 import httpx
@@ -432,6 +432,25 @@ def test_problems_are_told_even_if_the_data_is_complete(home: Home, browser: Bro
     assert "last check had problems" in reasons and "Digi" in reasons
 
 
+@pytest.mark.parametrize("state", [AccountState.ACTION_REQUIRED, AccountState.INVALID_CREDENTIALS])
+@pytest.mark.parametrize("checked", [NOW, None])
+def test_an_account_that_waits_for_its_owner_says_so(
+    home: Home, browser: Browser, state: AccountState, checked: datetime | None
+) -> None:
+    account = home.account(
+        home.household(), "PPC", place("Main", OVERDUE), checked=checked, state=state
+    )
+    for language, said in (
+        ("en", "PPC is not checked until you sign in."),
+        ("ro", "PPC nu este verificat până nu vă conectați."),
+    ):
+        reasons = part_html(browser.get(f"/?lang={language}"), "reasons").partition("</ul>")[0]
+        [line] = [item for item in reasons.split("<li>") if said in unescape(item)]
+        assert f'href="/accounts/{account}/signin"' in line
+        # One reason about it, not a second about problems.
+        assert "had problems" not in reasons and "a avut probleme" not in reasons
+
+
 def test_an_account_signed_in_again_is_not_called_faulty(home: Home, browser: Browser) -> None:
     home.account(home.household(), "Digi", place("Main", OVERDUE), state=AccountState.NEW)
     text = part(browser.get("/"), "reasons")
@@ -552,7 +571,7 @@ def test_bills_say_when_an_address_only_has_a_balance(home: Home, browser: Brows
 
 def paid_form(site: Site, name: str, **changes: str) -> tuple[str, dict[str, str]]:
     bill_id = Home(site).bill(name)
-    return f"/bills/{bill_id}/paid", {"paid": "1", "shown": "8900 RON", **changes}
+    return f"/bills/{bill_id}/paid", {"paid": "1", "shown": "8900 RON of 8900 RON", **changes}
 
 
 def test_a_bill_can_be_marked_as_paid_and_back(home: Home, browser: Browser, site: Site) -> None:
@@ -565,6 +584,29 @@ def test_a_bill_can_be_marked_as_paid_and_back(home: Home, browser: Browser, sit
     answer = submit(browser, "/bills", path, **form | {"paid": "0"})
     assert "Overdue" in part(browser.follow(answer), "bills")
     assert "89.00 RON" in part(browser.get("/"), "totals")
+
+
+@pytest.mark.parametrize("remaining", [None, ron(5000)])
+def test_a_total_that_changed_meanwhile_is_not_marked(
+    home: Home, browser: Browser, remaining: Money | None
+) -> None:
+    def stored(total: int) -> LocationFacts:
+        given = replace(bill("late", date(2026, 12, 15), remaining), total=ron(total))
+        return place("Main", given)
+
+    account = home.account(home.household(), "Digi", stored(10000))
+    path = f"/bills/{home.bill('late')}/paid"
+    page = browser.get("/bills")
+    [shown] = re.findall(r'name="shown" value="([^"]*)"', page.text)
+    form = {"paid": "1", "shown": shown, "csrf_token": csrf_in(page)}
+    home.check(account, NOW, stored(25000))
+    answer = browser.post(path, **form)
+    assert "notice=paid_changed" in answer.headers["location"]
+    assert home.repo.list_bills()[0].manual_paid_at is None
+    # What the page shows now is what can be marked.
+    [shown] = re.findall(r'name="shown" value="([^"]*)"', browser.get("/bills").text)
+    answer = browser.post(path, **form | {"shown": shown})
+    assert "notice=paid_set" in answer.headers["location"]
 
 
 def test_an_amount_that_changed_meanwhile_is_not_marked(

@@ -247,6 +247,7 @@
   "reason.stale_account": "{account} are date vechi, din {moment}.",
   "reason.switched_off": "Neverificate, deoarece furnizorul este dezactivat: {accounts}.",
   "reason.stale_location": "{location} ({account}) nu mai este raportată de furnizor. Datele sunt din {moment}.",
+  "reason.waiting_sign_in": "{account} nu este verificat până nu vă conectați.",
   "reason.unknown_bills": "{count} factură are suma necunoscută.|{count} facturi au suma necunoscută.|{count} de facturi au suma necunoscută.",
   "settings.address": "Adresă publică",
   "settings.allowed_hosts": "Nume de gazdă permise",
