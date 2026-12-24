@@ -401,9 +401,10 @@ class LocationHistory:
             return True
         if not self.balances:
             return False
-        # A location that the provider dropped, without a debt, may be a cancelled contract.
+        # A location that the provider dropped, without a debt, may be a cancelled contract:
+        # its last balance, of nothing or a credit, does not get old.
         given = self.balances[-1][1]
-        return given == self.reported or now - given <= LIMIT
+        return self.missed or given == self.reported or now - given <= LIMIT
 
 
 class Provider:
