@@ -7,11 +7,22 @@ import httpx
 
 from bill_collector.connectors.base import ConnectorError, ErrorCategory, Session, SessionExpired
 from bill_collector.connectors.http import is_html, is_markup
+from bill_collector.domain.money import Money
+
+# Far beyond any household bill, and far within what the database holds.
+_MOST_MINOR = 1_000_000_000 * 100
 
 
 def format_changed(detail_key: str = "missing_fields") -> ConnectorError:
     """The provider answered in a way that cannot be read."""
     return ConnectorError(ErrorCategory.FORMAT_CHANGED, detail_key)
+
+
+def believable(money: Money) -> Money:
+    """An amount of a reply, unless it is beyond any bill in either direction."""
+    if abs(money.minor) > _MOST_MINOR:
+        raise format_changed("bad_response")
+    return money
 
 
 def rejected() -> ConnectorError:

@@ -30,6 +30,7 @@ from bill_collector.connectors.base import (
     Snapshot,
 )
 from bill_collector.connectors.common import (
+    believable,
     check_refusal,
     check_sign_in_error,
     format_changed,
@@ -172,7 +173,7 @@ def _rows(answer: Any) -> list[Row]:
 
 def _money(row: Row, name: str) -> Money:
     try:
-        return Money.parse(_field(row, name), _CURRENCY, decimal=".")
+        return believable(Money.parse(_field(row, name), _CURRENCY, decimal="."))
     except ValueError:
         raise format_changed() from None
 

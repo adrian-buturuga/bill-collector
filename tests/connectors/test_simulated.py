@@ -21,6 +21,7 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
+from bill_collector.connectors import simulated
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
 from bill_collector.domain.bills import BillStatus, derive_status, today_in_bucharest
@@ -272,3 +273,10 @@ def test_connectors_never_import_storage() -> None:
         "sys.exit(any(n.startswith('bill_collector.storage') for n in sys.modules))"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0  # noqa: S603
+
+
+def test_an_amount_beyond_any_bill_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(simulated._HOME[0], "total", 10**30)
+    with pytest.raises(ConnectorError) as caught:
+        fetched("normal")
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED

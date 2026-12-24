@@ -778,3 +778,16 @@ def test_nothing_private_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     pair = base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
     for secret in (NAME, STREET, PASSWORD, pair, TOKEN, CUSTOMER, "PPCX", "DOC3", "7001"):
         assert secret not in written
+
+
+@pytest.mark.parametrize("amount", ["1000000000.00", "-1000000000.00"])
+def test_the_largest_amounts_that_are_read(amount: str) -> None:
+    snapshot = read(lambda p: p.list_unpaid(document(3, balance=amount)))
+    minor = 100_000_000_000 if amount[0] != "-" else -100_000_000_000
+    assert bills_of(snapshot)["7003"].remaining == Money(minor, "RON")
+
+
+@pytest.mark.parametrize("amount", ["1000000000.01", "-1000000000.01", "9" * 19])
+def test_an_amount_beyond_any_bill_is_not_read(amount: str) -> None:
+    format_changed(lambda p: p.list_unpaid(document(3, balance=amount)))
+    format_changed(lambda p: p.bills.update({"552": rows([bill(8, amount=amount)])}))

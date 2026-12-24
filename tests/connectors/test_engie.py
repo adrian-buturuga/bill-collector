@@ -866,3 +866,22 @@ def test_nothing_private_is_logged(written: io.StringIO) -> None:
     text = written.getvalue() + "".join(traceback.format_exception(caught.value))
     for secret in (NAME, STREET, PASSWORD, "Passw0rd", TOKEN, "91000", "550100", "4400001"):
         assert secret not in text
+
+
+@pytest.mark.parametrize("amount", [1_000_000_000, "-1000000000.00", 1000000000.0])
+def test_the_largest_amounts_that_are_read(amount: Any) -> None:
+    row = invoice(4, unpaid=amount, total=amount)
+    bill = bills_of(read(lambda p: p.history.update({2: [row]})))["910004"]
+    assert bill.total is not None and abs(bill.total.minor) == 100_000_000_000
+
+
+@pytest.mark.parametrize("amount", ["1000000000.01", -1_000_000_001, 1000000000.01, 10**30, 1e300])
+def test_an_amount_beyond_any_bill_is_not_read(amount: Any) -> None:
+    format_changed(lambda p: p.history.update({2: [invoice(4, total=amount)]}))
+    format_changed(lambda p: p.history.update({2: [invoice(4, unpaid=amount)]}))
+
+    def change(provider: Provider) -> None:
+        one(provider)
+        provider.total = amount
+
+    format_changed(change)

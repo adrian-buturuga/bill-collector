@@ -10,7 +10,8 @@ switched off is left alone too: nothing is recorded or changed until it is offer
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+import re
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -30,6 +31,7 @@ from bill_collector.connectors.base import (
 )
 from bill_collector.connectors.http import client_for
 from bill_collector.connectors.registry import Registry
+from bill_collector.domain.bills import LocationFacts
 from bill_collector.logs import SafeLogger
 from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault, VaultError
@@ -38,6 +40,12 @@ _log = logging.getLogger(__name__)
 
 _TIME_LIMIT = timedelta(minutes=5)
 _GRACE = timedelta(seconds=10)
+# A household has a handful of addresses and some dozens of bills a year. An answer far beyond
+# that is not believed: storing and showing it would block the application.
+_MOST_LOCATIONS = 200
+_MOST_BILLS = 2000
+# What SQLite cannot store, or would cut short.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 # Only the owner can get these accounts going again; trying anyway risks a lockout.
 PAUSED = frozenset({AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIRED})
 
@@ -139,6 +147,26 @@ async def _finish_within(task: asyncio.Task[None], seconds: float) -> None:
     if not task.cancelled() and (error := task.exception()) is not None:
         # The formatter writes the type and our own frames, never the message.
         _log.error("a refresh that outlived a cancellation failed", exc_info=error)
+
+
+def _texts(location: LocationFacts) -> Iterator[str | None]:
+    """Every text of an address that would be stored."""
+    yield location.provider_location_id
+    yield location.label
+    for bill in location.bills:
+        yield bill.provider_bill_id
+        yield bill.number
+        yield bill.provider_status
+
+
+def _require_storable(snapshot: Snapshot) -> None:
+    """What every answer of every connector has to pass before any of it is stored."""
+    bills = sum(len(location.bills) for location in snapshot.locations)
+    if len(snapshot.locations) > _MOST_LOCATIONS or bills > _MOST_BILLS:
+        raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "response_too_large")
+    texts = (text for location in snapshot.locations for text in _texts(location))
+    if any(text is not None and _UNSTORABLE.search(text) for text in texts):
+        raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "bad_response")
 
 
 def _needs_owner() -> ConnectorError:
@@ -388,6 +416,7 @@ class Runner:
         return result
 
     def _store(self, account_id: str, connector: Connector, snapshot: Snapshot) -> _Result:
+        _require_storable(snapshot)
         unique = connector.manifest.unique_bill_ids
         self._repo.save_locations(
             account_id, snapshot.locations, self._clock(), unique_bill_ids=unique

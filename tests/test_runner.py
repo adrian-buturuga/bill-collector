@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -26,7 +27,8 @@ from bill_collector.connectors.base import (
 )
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
-from bill_collector.domain.bills import LocationFacts
+from bill_collector.domain.bills import BillFacts, LocationFacts
+from bill_collector.domain.money import Money
 from bill_collector.runner import AccountPausedError, ProviderOffError, Refresh, Runner
 from bill_collector.storage.repo import (
     Account,
@@ -1148,3 +1150,65 @@ def test_cancelling_after_the_session_is_saved_does_not_pause(world: World) -> N
         world.check(account_id)
     assert world.state(account_id) is AccountState.FAILING
     assert world.session(account_id) == {"token": "from-login"}
+
+
+# What one answer may hold
+
+
+def bill(index: int = 1, **changes: Any) -> BillFacts:
+    money = Money(100, "RON")
+    facts = BillFacts(f"b{index}", f"N{index}", None, None, money, money)
+    return replace(facts, **changes)
+
+
+def answer(places: int = 1, bills: int = 0) -> Snapshot:
+    """This many addresses, with the bills spread over them."""
+    return Snapshot(
+        locations=tuple(
+            LocationFacts(f"a{place}", "Street", tuple(map(bill, range(place, bills, places))))
+            for place in range(places)
+        ),
+        complete=True,
+    )
+
+
+def one(location: LocationFacts) -> Snapshot:
+    return Snapshot(locations=(location,), complete=True)
+
+
+@pytest.mark.parametrize(("places", "bills"), [(200, 0), (1, 2000), (200, 2000)])
+def test_the_largest_answer_that_is_stored(world: World, places: int, bills: int) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [returns(answer(places, bills))]
+    assert world.check(account_id) is RunOutcome.OK
+    assert len(world.repo.list_locations(account_id)) == places
+    assert len(world.repo.list_bills(account_id)) == bills
+
+
+HOUSE = LocationFacts("home", "Home", (bill(),))
+TOO_MUCH = {
+    "addresses": answer(201),
+    "bills": answer(1, 2001),
+    "bills in all": answer(3, 2001),
+    "a label with a lone surrogate": one(replace(HOUSE, label="Home \ud800")),
+    "a label with a NUL": one(replace(HOUSE, label="Home\x00")),
+    "an address ID with a NUL": one(replace(HOUSE, provider_location_id="a\x00")),
+    "a bill ID with a surrogate": one(replace(HOUSE, bills=(bill(provider_bill_id="\udfff"),))),
+    "a number with a surrogate": one(replace(HOUSE, bills=(bill(number="\udc00"),))),
+    "a status with a NUL": one(replace(HOUSE, bills=(bill(provider_status="a\x00"),))),
+}
+
+
+@pytest.mark.parametrize("what", TOO_MUCH)
+def test_an_answer_that_is_not_to_be_stored(
+    world: World, caplog: pytest.LogCaptureFixture, what: str
+) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [returns(HOME), returns(TOO_MUCH[what])]
+    world.check(account_id)
+    before = world.repo.list_locations(account_id), world.repo.list_bills(account_id)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert (world.repo.list_locations(account_id), world.repo.list_bills(account_id)) == before
+    assert world.repo.list_runs(account_id, 1)[0].category == ErrorCategory.FORMAT_CHANGED
+    assert world.state(account_id) is AccountState.FAILING
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]

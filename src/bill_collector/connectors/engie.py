@@ -29,6 +29,7 @@ from bill_collector.connectors.base import (
     Snapshot,
 )
 from bill_collector.connectors.common import (
+    believable,
     check_refusal,
     check_sign_in_error,
     format_changed,
@@ -175,11 +176,11 @@ def _money(row: Row, name: str) -> Money:
     if type(value) is int:
         value = str(value)
     elif isinstance(value, Decimal):
-        return _bani(value)
+        return believable(_bani(value))
     if not isinstance(value, str):
         raise format_changed()
     try:
-        return Money.parse(value, _CURRENCY, decimal=".")
+        return believable(Money.parse(value, _CURRENCY, decimal="."))
     except ValueError:
         raise format_changed() from None
 
