@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import io
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterator
@@ -1358,7 +1359,10 @@ def test_a_sign_in_after_a_refusal_must_be_confirmed(
     if source == "check":
         record(site, account, category)
     elif source == "keep_alive":
-        site.services.scheduler._answers[account] = (site.now, category)
+        at = site.now.isoformat()
+        note = {"at": at, "answered": at, "result": category, "outages": 0}
+        note |= {"session": None, "told": None, "logged": None}
+        site.repo.save_renewal(account, json.dumps(note).encode())
     else:
         provider.on_login = result(error(category, "http_status"))
         log_in(browser, account)
@@ -2472,3 +2476,31 @@ def test_tries_used_at_an_earlier_question_do_not_reduce_those_for_the_code(
     provider.on_answer = result(REJECTED)
     page = browser.follow(answer(browser, account, WRONG_CODE))
     assert "2 attempts left" in part(page, "signin")
+
+
+@pytest.mark.parametrize("what", ["sign_in", "deletion"])
+def test_signing_in_or_deleting_drops_a_session_held_in_memory(
+    site: Site,
+    browser: Browser,
+    provider: Scripted,
+    monkeypatch: pytest.MonkeyPatch,
+    what: str,
+) -> None:
+    provider.manifest = replace(provider.manifest, keep_alive=timedelta(minutes=20))
+    account = add_account(site, saved=True, state=AccountState.OK)
+    dropped: list[str] = []
+    runner = site.services.runner
+    drop = runner.drop_unsaved
+
+    def noted(account_id: str) -> None:
+        dropped.append(account_id)
+        drop(account_id)
+
+    monkeypatch.setattr(runner, "drop_unsaved", noted)
+    if what == "sign_in":
+        provider.on_login = result({"token": "new"})
+        log_in(browser, account)
+        site.settle()
+    else:
+        browser.submit(f"/accounts/{account}/delete", label="Digi")
+    assert dropped == [account]

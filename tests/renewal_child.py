@@ -1,6 +1,7 @@
 """A renewal in a process of its own, which is killed at a chosen point of it.
 
-Run as ``python renewal_child.py <folder> <point>``: it writes a line once it has got there and
+Run as ``python renewal_child.py <folder> <point> <operation>``, where the operation is
+``keep_alive`` or the ``check`` that renews first: it writes a line once it has got there and
 then waits to be killed. :class:`SpendingProvider` keeps its side in the folder, so that it
 outlives the process.
 """
@@ -43,6 +44,8 @@ class SpendingProvider(SimulatedProvider):
         self.point = point
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/locations":
+            return self._locations(request)
         if request.url.path != "/refresh":
             return super().handle(request)
         if self.point == "before_request":
@@ -55,6 +58,13 @@ class SpendingProvider(SimulatedProvider):
         if self.point == "before_answer":
             stop_here()
         return httpx.Response(200, json={"token": token})
+
+    def _locations(self, request: httpx.Request) -> httpx.Response:
+        """Reading spends nothing here: the answer names the token that is current."""
+        if request.headers["authorization"] != f"Bearer {self.current.read_text()}":
+            return httpx.Response(401)
+        answer = super().handle(request).json()
+        return httpx.Response(200, json={**answer, "token": self.current.read_text()})
 
 
 class KillingVault(Vault):
@@ -83,15 +93,15 @@ def connector(folder: Path, point: str | None = None) -> SimulatedPasteConnector
     return found
 
 
-def main(folder: Path, point: str) -> None:
+def main(folder: Path, point: str, operation: str) -> None:
     repo = Repo(open_database(folder / "data"))
     vault = KillingVault(repo, KEY, lambda: NOW)
     vault.point = point
     registry = Connectors(connector(folder, point))
     runner = Runner(repo, vault, registry, lambda: NOW, Attempts(lambda: NOW, repo))
     (account,) = repo.list_accounts()
-    asyncio.run(runner.keep_alive(account.id))
+    asyncio.run(getattr(runner, operation)(account.id))
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2])
+    main(Path(sys.argv[1]), sys.argv[2], sys.argv[3])

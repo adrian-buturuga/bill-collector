@@ -1851,8 +1851,8 @@ def test_a_mismatch_beside_a_partial_check_names_no_nothing(home: Home, browser:
 
 
 KEPT = {
-    "en": ("Session last renewed", "if it is off or asleep for too long, you have to sign in"),
-    "ro": ("Sesiunea reînnoită ultima dată", "trebuie să vă conectați din nou"),
+    "en": ("Last sign-in or renewal", "if it is off or asleep for too long, you have to sign in"),
+    "ro": ("Ultima conectare sau reînnoire", "trebuie să vă conectați din nou"),
 }
 
 

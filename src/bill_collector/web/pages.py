@@ -298,7 +298,7 @@ async def accounts_page(request: Request) -> Response:
 
 
 def _renewed(request: Request, accounts: list[AccountView]) -> dict[str, datetime | None]:
-    """When the session was last renewed, for each account whose session is kept alive."""
+    """When the session was last obtained, for each account whose session is kept alive."""
     services = request.app.state.services
     return {
         account.id: services.repo.secret_updated_at(account.id, "session")
@@ -426,6 +426,7 @@ async def delete_account(
     async with request.app.state.services.runner.lock(account.id):
         _repo(request).delete_account(account.id)
         request.app.state.signins.forget_account(account.id)
+        request.app.state.services.runner.drop_unsaved(account.id)
     return _back_to("/accounts", "account_deleted")
 
 

@@ -619,6 +619,7 @@ class SignIns:
                 return _failure(ConnectorError(ErrorCategory.FORMAT_CHANGED, "missing_fields"))
             return result
         self._vault.store_sign_in(account_id, credentials, result)
+        self._runner.drop_unsaved(account_id)
         self._rejected.discard(account_id)
         self._history.succeed(account_id)
         return _Done()

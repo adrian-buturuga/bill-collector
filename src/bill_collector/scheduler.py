@@ -12,7 +12,7 @@ holds checks back.
 
 A session that is kept alive is renewed once it is older than the interval of its connector,
 also right after the computer slept. After an attempt that brought no new session, the pause
-of the runner counts instead.
+of the runner counts instead. A session that the provider refused to renew is not sent again.
 """
 
 import asyncio
@@ -32,7 +32,6 @@ from bill_collector.runner import (
     AccountPausedError,
     KeepAlive,
     ProviderOffError,
-    Refresh,
     Runner,
 )
 from bill_collector.storage.repo import Account, CheckRun, NotFoundError, Repo, RunOutcome
@@ -211,10 +210,9 @@ def _refresh_due(
 ) -> bool:
     # A moment ahead of the clock comes from a wrong one. Believing it would stop the renewals,
     # and the one renewal that follows from not believing it dates the session rightly again.
-    ahead = saved > now + CLOCK_SLACK
-    if attempted is not None and attempted <= now + CLOCK_SLACK and (ahead or attempted > saved):
+    if attempted is not None and attempted <= now + CLOCK_SLACK:
         return now - attempted >= retry_after
-    return ahead or now - saved >= interval
+    return saved > now + CLOCK_SLACK or now - saved >= interval
 
 
 def _hold_end(
@@ -236,11 +234,6 @@ def _hold_end(
     return latest + _STAND_OFF
 
 
-def _unrenewed(session_saved: datetime, answer: tuple[datetime, KeepAlive] | None) -> bool:
-    """Whether the session a refresh was refused for is still the latest one."""
-    return answer is not None and answer[1] is Refresh.REFUSED and session_saved <= answer[0]
-
-
 def _trusted(
     answer: tuple[datetime, KeepAlive] | None, now: datetime
 ) -> tuple[datetime, KeepAlive] | None:
@@ -260,14 +253,16 @@ def next_action(
     last_answer: tuple[datetime, KeepAlive] | None = None,
     limited_until: datetime | None = None,
     retry_after: timedelta | None = None,
+    session_refused: bool = False,
 ) -> Action | None:
     """What is due for an account that nothing is being done with at the moment.
 
     ``runs`` are its latest runs, ``keep_alive`` the interval its connector declares, and
     ``last_session_save`` is ``None`` if no session is stored. ``last_answer`` is when the
-    latest keep-alive ended and how, and ``limited_until`` until when the login limit holds.
-    ``last_keep_alive`` is when the latest renewal was attempted, and ``retry_after`` how long
-    to wait after one that saved no session; without it, the interval.
+    latest renewal ended and how, ``session_refused`` whether the provider refused to renew the
+    session that is stored now, and ``limited_until`` until when the login limit holds.
+    ``last_keep_alive`` is when the latest renewal was attempted that left the stored session as
+    it was, and ``retry_after`` how long to wait after that; without it, the interval.
     ``last_session_save`` also tells whether a check stopped by that limit may go ahead.
     """
     if account.state in PAUSED:
@@ -278,9 +273,7 @@ def next_action(
         return None
     if _check_due(account, runs, now, window, limited_until, last_session_save):
         return "check"
-    if keep_alive is None or last_session_save is None:
-        return None
-    if _unrenewed(last_session_save, last_answer):
+    if keep_alive is None or last_session_save is None or session_refused:
         return None
     pause = keep_alive if retry_after is None else retry_after
     due = _refresh_due(now, keep_alive, last_session_save, last_keep_alive, pause)
@@ -374,8 +367,9 @@ class Scheduler:
         # When each account last had its turn, as a count, so that the rest go first.
         self._turns: dict[str, int] = {}
         self._turn = 0
-        self._refreshed: dict[str, datetime] = {}
-        self._answers: dict[str, tuple[datetime, KeepAlive]] = {}
+        # When a keep-alive was last started, and the session it was started for.
+        self._refreshed: dict[str, tuple[datetime, datetime | None]] = {}
+        self._seen: dict[str, datetime | None] = {}
         self._held: dict[str, datetime] = {}
         self._stopping = False
 
@@ -387,6 +381,7 @@ class Scheduler:
                 await self._pause(stop)
         finally:
             await self._shut_down()
+            self._runner.save_unsaved()
 
     def check_now(
         self, account_id: str, *, after_sign_in: bool = False, anyway: bool = False
@@ -442,7 +437,7 @@ class Scheduler:
     def held_until(self, account_id: str) -> datetime | None:
         """When the provider may be contacted again without being asked to, if it refused us."""
         now = self._clock()
-        answer = _trusted(self._answers.get(account_id), now)
+        answer = _trusted(self._runner.answer(account_id), now)
         return _hold_end(self._runs(account_id, now), now, answer)
 
     def is_cooling_down(self, account_id: str) -> bool:
@@ -461,7 +456,7 @@ class Scheduler:
         if account is None or not self._may_check(account):
             return None
         now = self._clock()
-        answer = _trusted(self._answers.get(account_id), now)
+        answer = _trusted(self._runner.answer(account_id), now)
         runs, until = self._runs(account_id, now), self._limited_until(account_id)
         saved = self._session_saved(account_id)
         return _next_check(account, runs, now, answer, self._window, until, saved)
@@ -509,7 +504,7 @@ class Scheduler:
         try:
             now = self._clock()
             interval = self._interval(account)
-            saved = self._session_saved(account.id)
+            saved = self._seen[account.id] = self._runner.session_saved(account.id)
             return next_action(
                 account,
                 self._runs(account.id, now),
@@ -517,8 +512,9 @@ class Scheduler:
                 window=self._window,
                 keep_alive=interval,
                 last_session_save=saved,
-                last_keep_alive=self._last_renewal(account.id, now),
-                last_answer=self._answers.get(account.id),
+                last_keep_alive=self._unrenewed_attempt(account.id, saved, now),
+                last_answer=self._runner.answer(account.id),
+                session_refused=interval is not None and self._runner.refused(account.id),
                 limited_until=self._limited_until(account.id),
                 retry_after=interval and self._runner.renewal_pause(account.id, interval),
             )
@@ -527,9 +523,16 @@ class Scheduler:
             self._report("could not tell what is due", account, error)
             return None
 
-    def _last_renewal(self, account_id: str, now: datetime) -> datetime | None:
-        """The latest attempt, also one before a restart or one that a check made."""
-        attempts = (self._refreshed.get(account_id), self._repo.last_renewal(account_id))
+    def _unrenewed_attempt(
+        self, account_id: str, saved: datetime | None, now: datetime
+    ) -> datetime | None:
+        """The latest attempt that left this session as it was, also one before a restart."""
+        started = self._refreshed.get(account_id)
+        attempts = (
+            # Also one that failed before it came to the renewal, which the runner knows not of.
+            started[0] if started and started[1] == saved else None,
+            self._runner.unrenewed_attempt(account_id),
+        )
         believed = (m for m in attempts if m is not None and m <= now + CLOCK_SLACK)
         return max(believed, default=None)
 
@@ -552,7 +555,7 @@ class Scheduler:
         self._turns[account.id] = self._turn
         if action == "keep_alive":
             # Noted before it runs, so that one that fails early is not started at every look.
-            self._refreshed[account.id] = self._clock()
+            self._refreshed[account.id] = self._clock(), self._seen.get(account.id)
         task = asyncio.create_task(self._perform(account, action))
         self._tasks[account.id] = task
         task.add_done_callback(lambda _: self._tasks.pop(account.id, None))
@@ -562,9 +565,7 @@ class Scheduler:
             if action == "check":
                 await self._runner.check(account.id)
             else:
-                result = await self._runner.keep_alive(account.id)
-                if result is not Refresh.SKIPPED:
-                    self._answers[account.id] = (self._clock(), result)
+                await self._runner.keep_alive(account.id)
         except (AccountPausedError, ProviderOffError, NotFoundError):
             # Paused, switched off or deleted since it was found to be due.
             self._events.info("skipped", account=account.short_id, connector=account.connector)

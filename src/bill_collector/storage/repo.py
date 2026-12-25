@@ -659,7 +659,7 @@ def _move_bill(
 
 
 def _renewal_key(account_id: str) -> str:
-    """The name in the meta table of when a session of this account was last to be renewed."""
+    """The name in the meta table of the note about renewing this account's session."""
     return f"renewal:{account_id}"
 
 
@@ -1023,17 +1023,16 @@ class Repo:
 
     # Secrets and meta
 
-    def note_renewal(self, account_id: str, now: datetime) -> None:
-        """Keep when a renewal of the session was last attempted."""
-        require_aware(now)
+    def save_renewal(self, account_id: str, note: bytes) -> None:
+        """Keep what is to be known about the latest renewal of the session of an account."""
         with self._writer.begin() as connection:
-            _upsert_meta(connection, _renewal_key(account_id), now.isoformat().encode())
+            _require(connection, account, account_id)
+            _upsert_meta(connection, _renewal_key(account_id), note)
 
-    def last_renewal(self, account_id: str) -> datetime | None:
-        """When a renewal of the session was last attempted, if ever."""
+    def load_renewal(self, account_id: str) -> bytes | None:
+        """What was last kept about a renewal, if anything."""
         with self._engine.connect() as connection:
-            value = _meta_value(connection, _renewal_key(account_id))
-        return None if value is None else datetime.fromisoformat(value.decode())
+            return _meta_value(connection, _renewal_key(account_id))
 
     def put_secret(self, account_id: str, kind: SecretKind, sealed: bytes, now: datetime) -> None:
         """Store or replace one encrypted secret."""

@@ -1323,9 +1323,11 @@ def test_several_bills_and_a_changed_amount(repo: Repo, account: Account) -> Non
 def test_the_latest_renewal_is_kept_until_the_account_is_deleted(
     repo: Repo, account: Account
 ) -> None:
-    assert repo.last_renewal(account.id) is None
-    repo.note_renewal(account.id, NOW)
-    repo.note_renewal(account.id, LATER)
-    assert repo.last_renewal(account.id) == LATER
+    assert repo.load_renewal(account.id) is None
+    repo.save_renewal(account.id, b"first")
+    repo.save_renewal(account.id, b"latest")
+    assert repo.load_renewal(account.id) == b"latest"
     repo.delete_account(account.id)
-    assert repo.last_renewal(account.id) is None
+    assert repo.load_renewal(account.id) is None
+    with pytest.raises(NotFoundError):
+        repo.save_renewal(account.id, b"too late")

@@ -193,7 +193,7 @@
   "health.partial": "O parte din date nu a putut fi citită.",
   "health.problem": "Problemă",
   "health.session_needs_computer": "Bill Collector păstrează contul conectat doar cât timp computerul funcționează: dacă stă oprit sau în repaus prea mult, trebuie să vă conectați din nou.",
-  "health.session_renewed": "Sesiunea reînnoită ultima dată",
+  "health.session_renewed": "Ultima conectare sau reînnoire",
   "health.title": "Funcționare",
   "live.busy": "Se verifică...",
   "live.refresh": "Reîncărcați",
