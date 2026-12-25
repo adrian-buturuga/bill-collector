@@ -337,7 +337,7 @@ Tests run only against our own instance with simulated providers. **Provider sys
 
 ## 8. Milestones
 
-Each ends with the section 6 review.
+Each ends with the section 6 review. By the owner's decision of 2026-12-25, M4 is built before M3.
 
 | Milestone | Delivers |
 |---|---|
