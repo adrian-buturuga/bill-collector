@@ -1,12 +1,17 @@
 """The reader of web pages, also against pages made to cost time or memory."""
 
+import asyncio
+import json
 import subprocess
 import sys
+import time
 
+import httpx
 import pytest
 
 from bill_collector.connectors import pages
-from bill_collector.connectors.pages import Element, PageError, parse
+from bill_collector.connectors.http import restricted_client
+from bill_collector.connectors.pages import Element, PageError, cookies, parse, restore
 
 PAGE = """<!DOCTYPE html>
 <html><head><script id="cfg">[{"id": "1&amp;"}]</script></head>
@@ -98,3 +103,101 @@ def test_a_hostile_page_of_five_megabytes_is_quick(unit: str) -> None:
     # In its own process: a parser that goes quadratic cannot be interrupted from here.
     # The limit is on processor time, so that a busy computer does not fail the test.
     subprocess.run([sys.executable, "-c", script, unit], check=True, timeout=60)
+
+
+# Cookies that are stored with a session
+
+HOSTS = frozenset({"www.digi.ro", "auth.digi.ro"})
+AHEAD = 4_000_000_000
+
+
+def client() -> httpx.AsyncClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        set_cookies = [
+            ("set-cookie", "own=1; Path=/account; Secure"),
+            ("set-cookie", "wide=2; Domain=digi.ro; Path=/; Expires=Thu, 01 Jan 2099 00:00:00 GMT"),
+        ]
+        first = request.url.path == "/start"
+        return httpx.Response(200, headers=set_cookies if first else [])
+
+    return restricted_client(HOSTS, transport=httpx.MockTransport(handler))
+
+
+def sent(http: httpx.AsyncClient, url: str) -> str:
+    async def run() -> str:
+        return str((await http.get(url)).request.headers.get("cookie", ""))
+
+    return asyncio.run(run())
+
+
+def test_cookies_keep_their_meaning_through_a_stored_session() -> None:
+    first = client()
+    sent(first, "https://www.digi.ro/start")
+    stored = json.loads(json.dumps(cookies(first)))
+    assert sorted(stored, key=lambda cookie: cookie["name"]) == [
+        {"name": "own", "value": "1", "domain": "www.digi.ro", "path": "/account", "expiry": None},
+        {
+            "name": "wide",
+            "value": "2",
+            "domain": ".digi.ro",
+            "path": "/",
+            "expiry": 4_070_908_800,
+        },
+    ]
+    second = client()
+    restore(second, stored, HOSTS)
+    assert cookies(second) == cookies(first)
+    for url in ("https://www.digi.ro/account/x", "https://auth.digi.ro/account/x"):
+        assert sent(second, url) == sent(first, url), url
+    assert sent(second, "https://www.digi.ro/other") == "wide=2"
+    specified = {c.name: c.domain_specified for c in second.cookies.jar}
+    assert specified == {"own": False, "wide": True}
+
+
+def stored_cookie(domain: str, expiry: int | None = None) -> dict[str, object]:
+    return {"name": "n", "value": "v", "domain": domain, "path": "/", "expiry": expiry}
+
+
+@pytest.mark.parametrize(
+    "domain",
+    ["www.digi.ro", "WWW.DIGI.RO", ".www.digi.ro", ".digi.ro", "auth.digi.ro"],
+)
+def test_a_cookie_of_the_hosts_is_restored(domain: str) -> None:
+    http = client()
+    restore(http, [stored_cookie(domain, AHEAD)], HOSTS)
+    # The jar writes every domain in small letters.
+    assert [c["domain"] for c in cookies(http)] == [domain.lower()]
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "evil.test",
+        ".evil.test",
+        "digi.ro",
+        "other.digi.ro",
+        ".other.digi.ro",
+        ".www.digi.ro.evil.test",
+        "ww.digi.ro",
+        ".igi.ro",
+        ".ro",
+        "",
+    ],
+)
+def test_a_cookie_of_another_host_is_dropped(domain: str) -> None:
+    http = client()
+    restore(http, [stored_cookie(domain)], HOSTS)
+    assert cookies(http) == []
+
+
+def test_an_expired_cookie_is_dropped() -> None:
+    http = client()
+    past = int(time.time()) - 1
+    restore(http, [stored_cookie("www.digi.ro", past), stored_cookie("www.digi.ro", 0)], HOSTS)
+    assert cookies(http) == []
+
+
+def test_restored_cookies_are_not_sent_without_encryption() -> None:
+    http = client()
+    restore(http, [stored_cookie("www.digi.ro")], HOSTS)
+    assert all(cookie.secure for cookie in http.cookies.jar)

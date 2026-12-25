@@ -1,13 +1,18 @@
-"""Reading a provider's web page into a tree of elements.
+"""What the providers with web pages share: their pages as trees, and their cookies.
 
 A page comes from outside, so its size in elements and its depth are limited. The work grows
 in proportion to the length of the page.
 """
 
+import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from http.cookiejar import Cookie
+from typing import Any
+
+import httpx
 
 MAX_ELEMENTS = 200_000
 MAX_DEPTH = 200
@@ -138,3 +143,67 @@ def parse(text: str) -> Element:
     builder = _Builder()
     builder.feed(text)
     return builder.finish()
+
+
+def cookies(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """The client's cookies as plain values, to be stored with a session.
+
+    A domain that starts with a dot includes the hosts under it; any other is of one host.
+    """
+    return [
+        {
+            "name": cookie.name,
+            "value": cookie.value,
+            "domain": cookie.domain,
+            "path": cookie.path,
+            "expiry": cookie.expires,
+        }
+        for cookie in client.cookies.jar
+    ]
+
+
+def _belongs(domain: str, hosts: Collection[str]) -> bool:
+    """Whether a cookie of this domain is one of these hosts'."""
+    domain = domain.lower()
+    if not domain.startswith("."):
+        return domain in hosts
+    # The end of a name such as ".ro" is nobody's.
+    parent = domain[1:]
+    return "." in parent and any(host == parent or host.endswith(domain) for host in hosts)
+
+
+def restore(
+    client: httpx.AsyncClient, cookies: list[dict[str, Any]], hosts: Collection[str]
+) -> None:
+    """Give a client the cookies that :func:`cookies` returned.
+
+    Those of another host and the expired ones are dropped.
+    """
+    allowed = {host.lower() for host in hosts}
+    now = time.time()
+    for stored in cookies:
+        domain, expiry = stored["domain"], stored["expiry"]
+        if not _belongs(domain, allowed) or (expiry is not None and expiry <= now):
+            continue
+        dotted = domain.startswith(".")
+        client.cookies.jar.set_cookie(
+            Cookie(
+                version=0,
+                name=stored["name"],
+                value=stored["value"],
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=dotted,
+                domain_initial_dot=dotted,
+                path=stored["path"],
+                path_specified=True,
+                # Nothing but HTTPS is spoken anyway.
+                secure=True,
+                expires=expiry,
+                discard=expiry is None,
+                comment=None,
+                comment_url=None,
+                rest={},
+            )
+        )

@@ -280,11 +280,13 @@ def reply_asks_captcha(reply: Any) -> bool:
         value = waiting.pop()
         if isinstance(value, dict):
             for key, inner in value.items():
-                named = "captcha" in str(key).casefold()
-                said = str(inner).casefold()
-                asked = said in ("true", "1") if worked else inner and said not in ("false", "0")
-                if named and asked:
-                    return True
+                # Only what such a key holds is read as text: of a deep reply, all of it
+                # again for every level would take minutes.
+                if "captcha" in str(key).casefold():
+                    said = str(inner).casefold()
+                    on = said in ("true", "1") if worked else inner and said not in ("false", "0")
+                    if on:
+                        return True
                 waiting.append(inner)
         elif isinstance(value, list):
             waiting.extend(value)

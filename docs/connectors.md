@@ -63,7 +63,8 @@ twice as often, and its bills are counted twice.
   sign-in is down, the password is sent four times that morning. A refused password is never sent
   again by itself.
 - It never sends the password of an account more than 3 times in 15 minutes or 8 times in 24
-  hours. It forgets this count when you restart it.
+  hours, also across restarts. A restored backup brings back the count it holds, which then runs
+  out as usual.
 
 ### If the password is refused
 

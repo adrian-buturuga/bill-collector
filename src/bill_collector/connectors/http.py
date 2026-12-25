@@ -3,13 +3,14 @@
 import json
 import re
 import zlib
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from decimal import Decimal
 from typing import Any, Protocol, cast, runtime_checkable
 
 import httpx
 
 from bill_collector.connectors.base import Connector, ConnectorError, ErrorCategory
+from bill_collector.connectors.pages import PageError
 
 BODY_LIMIT = 5 * 1024 * 1024
 _TIMEOUT_SECONDS = 30.0
@@ -181,6 +182,20 @@ def is_html(response: httpx.Response) -> bool:
     return bool(_HTML.match(body) or (labelled and not _SOAP.match(body)))
 
 
+def _is_expected(response: httpx.Response, own_page: Callable[[str], bool] | None) -> bool:
+    """Whether the judge of a step recognises a page, which then may bear a bot mark.
+
+    A status that refuses is not overruled by what the page holds, and JSON is no page.
+    """
+    status = response.status_code
+    if own_page is None or status in (401, 403, 429) or status >= 500 or not is_html(response):
+        return False
+    try:
+        return own_page(_text(response))
+    except PageError:
+        return False
+
+
 def _is_bot_page(response: httpx.Response) -> bool:
     """Whether bot protection answered instead of the provider.
 
@@ -206,11 +221,15 @@ async def send(
     content: bytes | None = None,
     accept_status: Collection[int] = (),
     follow_redirects: bool = True,
+    own_page: Callable[[str], bool] | None = None,
 ) -> httpx.Response:
     """Make a request, turning failures into :class:`ConnectorError`.
 
     The response is a success, a 401, a 403 or a status in ``accept_status``; the connector
-    decides what those mean. A page of bot protection is always ``BLOCKED``.
+    decides what those mean. A page of bot protection is ``BLOCKED``, and so is every page with
+    the word captcha or a mark of Imperva or Cloudflare, unless ``own_page`` says of its text
+    that it is the page this step expects. It has to recognise that by the parsed structure,
+    never by words. It is not asked about a status of 401, 403, 429 or 5xx.
     With ``follow_redirects=False`` it may also be a redirect, for reading ``Location``.
 
     Every host in a manifest must be trusted with the credentials. A redirect from one to
@@ -235,7 +254,7 @@ async def send(
         raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error") from None
     except (httpx.HTTPError, httpx.InvalidURL):
         raise _unreadable("bad_response") from None
-    if _is_bot_page(response):
+    if _is_bot_page(response) and not _is_expected(response, own_page):
         raise ConnectorError(ErrorCategory.BLOCKED, "bot_page")
     if not follow_redirects and response.has_redirect_location:
         return response

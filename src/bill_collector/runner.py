@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum, auto
 
-from bill_collector.attempts import Attempts
+from bill_collector.attempts import Attempts, NotCountedError
 from bill_collector.connectors.base import (
     Challenge,
     Connector,
@@ -111,6 +111,7 @@ def _failed(category: ErrorCategory) -> _Result:
 # Our own fault, not the provider's, so it gets no category.
 _VAULT_FAILED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_vault_error")
 _INTERRUPTED = _Result(RunOutcome.INTERRUPTED, None)
+_NOT_COUNTED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_count_error")
 # Nothing was sent, so there is nothing new to say about the account.
 _LIMITED = _Result(RunOutcome.FAILED, None, ErrorCategory.LOGIN_LIMIT)
 
@@ -344,6 +345,8 @@ class Runner:
             return _unclear_login(unclear.error)
         except VaultError:
             return _VAULT_FAILED
+        except NotCountedError:
+            return _NOT_COUNTED
         except TimeoutError:
             return _failed(ErrorCategory.PROVIDER_UNAVAILABLE)
         except Exception as error:
@@ -378,6 +381,8 @@ class Runner:
         # Before the account is touched: if nothing is sent, it stays as it was.
         if self._attempts.limit(account.id) is not None:
             raise _LoginLimitError
+        # Written down before the password is sent, so that a kill in between still counts it.
+        self._attempts.add(account.id)
         # Committed first: if the result gets lost, the password is not sent again.
         self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
         try:
@@ -404,8 +409,7 @@ class Runner:
     async def _send_password(
         self, account_id: str, connector: Connector, ctx: Context, credentials: Credentials
     ) -> Session | Challenge:
-        """Sign in once, counted before it is sent, and note how it went."""
-        self._attempts.add(account_id)
+        """Sign in once, after it was counted, and note how it went."""
         try:
             result = await connector.login(ctx, credentials)
         except BaseException:

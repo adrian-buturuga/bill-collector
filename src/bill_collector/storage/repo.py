@@ -64,6 +64,7 @@ from bill_collector.storage.tables import (
     check_run,
     household,
     location,
+    login_attempt,
     require_aware,
     secret,
     web_session,
@@ -231,6 +232,14 @@ class CheckRun:
     outcome: RunOutcome
     category: str | None
     bills: int
+
+
+@dataclass(frozen=True, slots=True)
+class LoginAttempt:
+    """One password sent to a provider."""
+
+    at: datetime
+    failed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -933,6 +942,60 @@ class Repo:
         return [
             CheckRun(**{**row, "outcome": RunOutcome(row["outcome"])}) for row in self._rows(query)
         ]
+
+    # Sign-ins
+
+    def add_login_attempt(self, account_id: str, now: datetime, *, older_than: datetime) -> None:
+        """Add one, and delete those of every account made at ``older_than`` or before."""
+        require_aware(now)
+        with self._writer.begin() as connection:
+            _require(connection, account, account_id)
+            connection.execute(delete(login_attempt).where(login_attempt.c.at <= older_than))
+            connection.execute(
+                insert(login_attempt).values(account_id=account_id, at=now, failed=False)
+            )
+
+    def list_login_attempts(self, account_id: str) -> list[LoginAttempt]:
+        """Those of an account, in the order in which they were made."""
+        query = (
+            select(login_attempt.c.at, login_attempt.c.failed)
+            .where(login_attempt.c.account_id == account_id)
+            .order_by(login_attempt.c.id)
+        )
+        return [LoginAttempt(**row) for row in self._rows(query)]
+
+    def limit_login_attempts_to(self, now: datetime) -> None:
+        """Move those of every account that are later than ``now`` back to it."""
+        statement = update(login_attempt).where(login_attempt.c.at > now).values(at=now)
+        with self._writer.begin() as connection:
+            connection.execute(statement)
+
+    def fail_last_login_attempt(self, account_id: str) -> None:
+        """Mark the last one made for an account as failed, if there is one."""
+        last = select(func.max(login_attempt.c.id)).where(login_attempt.c.account_id == account_id)
+        statement = (
+            update(login_attempt)
+            .where(login_attempt.c.id == last.scalar_subquery())
+            .values(failed=True)
+        )
+        with self._writer.begin() as connection:
+            connection.execute(statement)
+
+    def clear_login_failures(self, account_id: str) -> None:
+        """Mark none of an account as failed."""
+        statement = (
+            update(login_attempt)
+            .where(login_attempt.c.account_id == account_id)
+            .values(failed=False)
+        )
+        with self._writer.begin() as connection:
+            connection.execute(statement)
+
+    def delete_login_attempts(self, account_id: str) -> None:
+        """Forget those of an account."""
+        statement = delete(login_attempt).where(login_attempt.c.account_id == account_id)
+        with self._writer.begin() as connection:
+            connection.execute(statement)
 
     # Secrets and meta
 

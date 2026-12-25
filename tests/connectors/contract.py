@@ -97,11 +97,18 @@ def blocked_page(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, html="<html><body>Incapsula incident</body></html>")
 
 
+def captcha_page(request: httpx.Request) -> httpx.Response:
+    """A page that nobody expects and that asks for a captcha."""
+    page = "<html><body><form><div class='g-recaptcha'></div></form></body></html>"
+    return httpx.Response(200, html=page)
+
+
 FAILURES = [
     pytest.param(rate_limited, ErrorCategory.RATE_LIMITED, id="429"),
     pytest.param(server_error, ErrorCategory.PROVIDER_UNAVAILABLE, id="5xx"),
     pytest.param(unexpected_page, ErrorCategory.FORMAT_CHANGED, id="unexpected page"),
     pytest.param(empty_object, ErrorCategory.FORMAT_CHANGED, id="empty object"),
+    pytest.param(captcha_page, ErrorCategory.BLOCKED, id="captcha page"),
 ]
 
 

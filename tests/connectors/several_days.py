@@ -47,7 +47,7 @@ class World:
         self.vault = Vault(repo, bytes(range(32)), lambda: self.now)
         self.vault.store(self.account, "credentials", credentials)
         registry = Registry(enable_simulated=False, providers=[connector])
-        attempts = Attempts(lambda: self.now)
+        attempts = Attempts(lambda: self.now, repo)
         self.runner = Runner(repo, self.vault, registry, lambda: self.now, attempts)
 
     def client(self, connector: Connector) -> httpx.AsyncClient:

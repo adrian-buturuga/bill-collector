@@ -131,7 +131,7 @@ class Site:
 
         registry = Registry(enable_simulated=True, providers=self.providers)
         vault = Vault(self.repo, KEY, clock)
-        runner = Runner(self.repo, vault, registry, clock, Attempts(clock))
+        runner = Runner(self.repo, vault, registry, clock, Attempts(clock, self.repo))
         window = (self.settings.window_start, self.settings.window_end)
         scheduler = Scheduler(
             runner,

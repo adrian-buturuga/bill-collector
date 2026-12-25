@@ -175,6 +175,17 @@ check_run = Table(
     ),
 )
 
+login_attempt = Table(
+    "login_attempt",
+    metadata,
+    # Gives the order in which they were made, which their times may not.
+    Column("id", Integer, primary_key=True),
+    _owner("account_id", "account.id"),
+    Column("at", UTCDateTime, nullable=False),
+    Column("failed", Boolean, nullable=False),
+    Index(None, "account_id"),
+)
+
 admin = Table(
     "admin",
     metadata,

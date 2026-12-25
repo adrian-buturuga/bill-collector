@@ -37,7 +37,7 @@ from bill_collector.storage.repo import (
     WebSession,
     open_database,
 )
-from bill_collector.storage.tables import metadata
+from bill_collector.storage.tables import login_attempt, metadata
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 LATER = NOW + timedelta(days=1)
@@ -505,6 +505,18 @@ def test_delete_account_removes_everything(engine: Engine, repo: Repo, account: 
 
 
 # Runs
+
+
+def test_attempts_go_with_their_account(engine: Engine, repo: Repo, account: Account) -> None:
+    repo.add_login_attempt(account.id, NOW, older_than=NOW - timedelta(days=1))
+    repo.delete_account(account.id)
+    with engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(login_attempt)) == 0
+
+
+def test_an_attempt_for_an_unknown_account_is_refused(repo: Repo) -> None:
+    with pytest.raises(NotFoundError):
+        repo.add_login_attempt("no-such", NOW, older_than=NOW - timedelta(days=1))
 
 
 def test_runs_are_listed_newest_first(repo: Repo, account: Account) -> None:

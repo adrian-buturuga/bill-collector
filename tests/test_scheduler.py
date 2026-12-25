@@ -587,7 +587,7 @@ class World:
         self.scripted = Scripted()
         self.keeping = KeepingAlive()
         registry = self.registry = Connectors(self.scripted, self.keeping)
-        self.attempts = Attempts(self.time.clock)
+        self.attempts = Attempts(self.time.clock, self.repo)
         self.runner = Runner(self.repo, self.vault, registry, self.time.clock, self.attempts)
         self.scheduler = Scheduler(
             self.runner,

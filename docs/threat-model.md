@@ -157,9 +157,9 @@ Repeated wrong passwords or too many requests could lock the owner out at the pr
 - The password of an account is sent at most 3 times in 15 minutes and 8 times in 24 hours, and
   "Check now" works at most once in 15 minutes. After a provider refuses requests, nothing is
   sent to it automatically for at least 6 hours.
-- **What remains:** the limits of the providers are not known. The count of sign-ins is forgotten
-  at a restart, and the same login added as two accounts, or used in another program, is counted
-  apart. A provider may block the account for automated access at all.
+- **What remains:** the limits of the providers are not known. The same login added as two
+  accounts, or used in another program, is counted apart, and a clock that is set wrong and then
+  corrected can end the wait early. A provider may block the account for automated access at all.
 
 ## Not defended against
 

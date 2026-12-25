@@ -741,7 +741,7 @@ def test_the_judge_may_change_the_copy(source: Path, backup_file: Path) -> None:
 
 # What a restored database may hold
 
-REVISIONS = ["0001", "0002", "0003", "0004"]
+REVISIONS = ["0001", "0002", "0003", "0004", "0005"]
 A_SESSION = (
     "INSERT INTO web_session VALUES ('planted', 'csrf', '2026-12-23 08:00:00.000000', "
     "'2026-12-23 08:00:00.000000')"

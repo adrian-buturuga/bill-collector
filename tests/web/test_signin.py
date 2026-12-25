@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 from website import NOW, RIGHT, Browser, Site, csrf_in, open_site, part, words
 
 import bill_collector.connectors
@@ -226,6 +227,23 @@ def test_a_sign_in_without_questions(site: Site, browser: Browser) -> None:
     assert log_in(browser, account).headers["location"] == "/?notice=signed_in"
     site.settle()
     assert stored(site, account)[2] is AccountState.OK
+
+
+def test_a_sign_in_that_cannot_be_counted_is_not_sent(
+    site: Site, browser: Browser, provider: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = add_account(site, state=AccountState.OK)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise OperationalError("INSERT", {}, Exception("disk full"))
+
+    monkeypatch.setattr(site.repo, "add_login_attempt", refuse)
+    response = log_in(browser, account)
+    assert response.status_code == 303
+    page = browser.follow(response)
+    assert "could not be recorded, so nothing was sent" in part(page, "signin")
+    assert provider.logins == []
+    assert stored(site, account) == (None, None, AccountState.OK)
 
 
 def test_success_resumes_a_paused_account_within_the_cooldown(

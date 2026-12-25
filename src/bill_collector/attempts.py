@@ -1,12 +1,19 @@
 """How often a password may be sent to a provider, by the owner or by a check.
 
 Providers lock accounts after too many attempts, and each one may cost a text message, so
-successful ones count as well. Kept in memory only: a restart forgets them.
+successful ones count as well. Kept in the database, so that a restart forgets none.
 """
 
+import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from bill_collector.storage.repo import LoginAttempt, Repo
+
+_log = logging.getLogger(__name__)
 
 _DAY = timedelta(hours=24)
 # How many in how long, and what the page says once that is reached.
@@ -17,10 +24,8 @@ _LIMITS = (
 _MANY_FAILURES = 2
 
 
-@dataclass(slots=True)
-class _Attempt:
-    at: datetime
-    failed: bool = False
+class NotCountedError(RuntimeError):
+    """The sign-in could not be written down, so its password must not be sent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,24 +39,30 @@ class Limit:
 class Attempts:
     """The sign-ins of the last 24 hours by account."""
 
-    def __init__(self, clock: Callable[[], datetime]) -> None:
-        """Start with none."""
+    def __init__(self, clock: Callable[[], datetime], repo: Repo) -> None:
+        """Go on from what ``repo`` holds."""
         self._clock = clock
-        self._made: dict[str, list[_Attempt]] = {}
+        self._repo = repo
 
     def add(self, account_id: str) -> None:
-        """Count a sign-in that is about to be sent."""
-        self._made[account_id] = [*self._recent(account_id), _Attempt(self._clock())]
+        """Count a sign-in that is about to be sent.
+
+        Raises :class:`NotCountedError` if that cannot be written down.
+        """
+        now = self._clock()
+        try:
+            self._repo.add_login_attempt(account_id, now, older_than=now - _DAY)
+        except SQLAlchemyError as error:
+            _log.error("could not count a sign-in, so nothing is sent", exc_info=error)
+            raise NotCountedError from None
 
     def fail(self, account_id: str) -> None:
         """The latest one did not succeed."""
-        if made := self._recent(account_id):
-            made[-1].failed = True
+        self._note(lambda: self._repo.fail_last_login_attempt(account_id))
 
     def succeed(self, account_id: str) -> None:
         """Earlier failures do not matter to the provider any more."""
-        for attempt in self._recent(account_id):
-            attempt.failed = False
+        self._note(lambda: self._repo.clear_login_failures(account_id))
 
     def limit(self, account_id: str) -> Limit | None:
         """What stands in the way of another one, if anything."""
@@ -69,14 +80,21 @@ class Attempts:
 
     def forget(self, account_id: str) -> None:
         """Drop what is known about a deleted account."""
-        self._made.pop(account_id, None)
+        self._note(lambda: self._repo.delete_login_attempts(account_id))
 
-    def _recent(self, account_id: str) -> list[_Attempt]:
+    def _note(self, write: Callable[[], None]) -> None:
+        # The attempt is counted already, and what the provider answered must not get lost.
+        try:
+            write()
+        except SQLAlchemyError as error:
+            _log.error("could not update the count of sign-ins", exc_info=error)
+
+    def _recent(self, account_id: str) -> list[LoginAttempt]:
         now = self._clock()
-        made = [a for a in self._made.get(account_id, []) if now - a.at < _DAY]
-        for attempt in made:
-            # Later than now if the clock was set back, and might then count for too long.
-            attempt.at = min(attempt.at, now)
-        if account_id in self._made:
-            self._made[account_id] = made
-        return made
+        made = self._repo.list_login_attempts(account_id)
+        # Later than now if the clock was set back, and might then count for too long.
+        if any(attempt.at > now for attempt in made):
+            self._note(lambda: self._repo.limit_login_attempts_to(now))
+        return [
+            replace(attempt, at=min(attempt.at, now)) for attempt in made if now - attempt.at < _DAY
+        ]

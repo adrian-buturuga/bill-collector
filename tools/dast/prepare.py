@@ -296,7 +296,7 @@ def _description(ids: dict[str, list[str]], tokens: dict[str, str]) -> dict[str,
     engine = open_database(folder)
     repo, registry = Repo(engine), Registry(enable_simulated=True, providers=())
     vault = Vault(repo, generate_key(), _now)
-    runner = Runner(repo, vault, registry, _now, Attempts(_now))
+    runner = Runner(repo, vault, registry, _now, Attempts(_now, repo))
     settings = Settings()
     window = (settings.window_start, settings.window_end)
     scheduler = Scheduler(runner, repo, registry, _now, window=window)

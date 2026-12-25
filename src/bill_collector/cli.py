@@ -334,7 +334,7 @@ def _serve(args: argparse.Namespace) -> None:
         registry = Registry(
             enable_simulated=settings.enable_simulated, providers=settings.providers
         )
-        runner = Runner(repo, vault, registry, now, Attempts(now))
+        runner = Runner(repo, vault, registry, now, Attempts(now, repo))
         runner.recover()
         window = (settings.window_start, settings.window_end)
         scheduler = Scheduler(runner, repo, registry, now, window=window)

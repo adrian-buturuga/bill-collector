@@ -21,6 +21,7 @@ from bill_collector.connectors.http import (
     restricted_client,
     send,
 )
+from bill_collector.connectors.pages import parse
 from bill_collector.connectors.simulated import SimulatedConnector
 
 HOSTS = frozenset({"ppcenergy.ro"})
@@ -548,3 +549,108 @@ def test_bot_page_without_html_tag_or_label(body: str) -> None:
 )
 def test_xml_is_no_page(body: str) -> None:
     assert call(page(200, body, "text/xml")).content == body.encode()
+
+
+# A page that the step expects may mention a captcha
+
+
+SIGN_IN = (
+    "<!DOCTYPE html><html><head><script src='https://www.google.com/recaptcha/api.js'></script>"
+    "</head><body><form id='login'></form></body></html>"
+)
+CHALLENGE = "<!DOCTYPE html><html><body>Please solve the captcha</body></html>"
+
+
+def is_sign_in(text: str) -> bool:
+    return bool(parse(text).find_all("form", id="login"))
+
+
+def recognising(
+    status: int, body: str, own_page: Callable[[str], bool] | None, **options: Any
+) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, html=body)
+
+    async def run() -> httpx.Response:
+        async with restricted_client(HOSTS, transport=httpx.MockTransport(handler)) as client:
+            return await send(client, "GET", URL, own_page=own_page, **options)
+
+    return asyncio.run(run())
+
+
+def refused(
+    status: int, body: str, own_page: Callable[[str], bool] | None, **options: Any
+) -> ErrorCategory:
+    with pytest.raises(ConnectorError) as caught:
+        recognising(status, body, own_page, **options)
+    return caught.value.category
+
+
+@pytest.mark.parametrize("mark", ["", "incapsula", "Imperva", "cf-chl"])
+def test_the_expected_page_is_accepted_with_a_mark_of_bot_protection(mark: str) -> None:
+    body = SIGN_IN.replace("</form>", f"{mark}</form>")
+    assert recognising(200, body, is_sign_in).text == body
+
+
+@pytest.mark.parametrize("own_page", [None, is_sign_in, lambda text: False])
+def test_any_other_page_with_a_captcha_is_blocked(
+    own_page: Callable[[str], bool] | None,
+) -> None:
+    assert refused(200, CHALLENGE, own_page) is ErrorCategory.BLOCKED
+
+
+def test_the_login_page_is_blocked_without_a_judge() -> None:
+    assert refused(200, SIGN_IN, None) is ErrorCategory.BLOCKED
+
+
+def test_a_page_that_cannot_be_read_is_not_recognised() -> None:
+    deep = "<html><body>captcha" + "<div>" * 1000
+    assert refused(200, deep, is_sign_in) is ErrorCategory.BLOCKED
+
+
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [
+        (401, ErrorCategory.BLOCKED),
+        (403, ErrorCategory.BLOCKED),
+        (429, ErrorCategory.BLOCKED),
+        (503, ErrorCategory.BLOCKED),
+    ],
+)
+def test_a_marked_page_with_a_refusing_status_is_refused_as_before(
+    status: int, category: ErrorCategory
+) -> None:
+    assert refused(status, SIGN_IN, is_sign_in) is category
+    assert refused(status, SIGN_IN, is_sign_in, accept_status={status}) is category
+
+
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [(429, ErrorCategory.RATE_LIMITED), (502, ErrorCategory.PROVIDER_UNAVAILABLE)],
+)
+def test_the_judge_does_not_change_what_a_status_means(
+    status: int, category: ErrorCategory
+) -> None:
+    body = "<html><body><form id='login'></form></body></html>"
+    assert refused(status, body, is_sign_in) is category
+
+
+def test_the_expected_page_may_come_with_an_accepted_status() -> None:
+    assert recognising(400, SIGN_IN, is_sign_in, accept_status={400}).status_code == 400
+
+
+def test_a_refusal_in_json_is_not_a_page_to_be_judged() -> None:
+    assert refused(200, '{"incidentId": "1"}', lambda text: True) is ErrorCategory.BLOCKED
+
+
+def test_the_judge_is_asked_only_about_a_marked_page() -> None:
+    asked: list[str] = []
+
+    def judge(text: str) -> bool:
+        asked.append(text)
+        return True
+
+    recognising(200, "<html><body>Bills</body></html>", judge)
+    assert asked == []
+    recognising(200, "\ufeff" + CHALLENGE, judge)
+    assert asked == [CHALLENGE]

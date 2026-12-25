@@ -75,6 +75,7 @@
   "connect.longest": "At most {maximum} characters.",
   "connect.may_lock": "The last sign-ins failed. After more failures the provider may lock the account. If you are not sure about the password, check it on the provider's own site first.",
   "connect.not_available": "This provider is not available in this installation, so the account cannot be checked. Its bills are kept.",
+  "connect.not_counted": "The attempt could not be recorded, so nothing was sent. Please try again.",
   "connect.not_sent": "Nothing was sent.",
   "connect.optional": "Optional.",
   "connect.outdated": "That page was out of date. Nothing was sent. Continue from here.",

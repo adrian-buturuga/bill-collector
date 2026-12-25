@@ -75,6 +75,7 @@
   "connect.longest": "Cel mult {maximum} de caractere.",
   "connect.may_lock": "Ultimele conectări nu au reușit. După alte încercări nereușite, furnizorul poate bloca contul. Dacă nu sunteți sigur de parolă, verificați-o mai întâi pe site-ul furnizorului.",
   "connect.not_available": "Acest furnizor nu este disponibil în această instalare, așa că nu se poate verifica contul. Facturile lui se păstrează.",
+  "connect.not_counted": "Încercarea nu a putut fi înregistrată, așa că nu s-a trimis nimic. Vă rugăm să încercați din nou.",
   "connect.not_sent": "Nu s-a trimis nimic.",
   "connect.optional": "Opțional.",
   "connect.outdated": "Pagina nu mai era actuală. Nu s-a trimis nimic. Continuați de aici.",

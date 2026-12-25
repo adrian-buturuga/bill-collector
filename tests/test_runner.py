@@ -127,7 +127,7 @@ class World:
         self.scripted = Scripted()
         self.household = self.repo.add_household("Home").id
         self.now = NOW
-        self.attempts = Attempts(lambda: self.now)
+        self.attempts = Attempts(lambda: self.now, self.repo)
 
     def runner(
         self,
@@ -1079,6 +1079,39 @@ def test_a_new_login_after_an_expired_session_is_limited(world: World) -> None:
     world.scripted.refreshes = [raises(SessionExpired())]
     assert world.check(account_id) is RunOutcome.FAILED
     assert_failed(world, account_id, ErrorCategory.LOGIN_LIMIT, AccountState.OK)
+    assert "login" not in world.scripted.calls
+
+
+def test_a_login_is_counted_before_the_password_is_sent(world: World) -> None:
+    """A process killed while the provider answers has counted it."""
+    account_id = world.account()
+    made(world, account_id, 2, timedelta(0))
+    seen: list[object] = []
+
+    async def step(ctx: Context, session: Session) -> Session:
+        seen.append(Attempts(lambda: world.now, world.repo).limit(account_id))
+        return {"token": "new"}
+
+    world.scripted.logins = [step]
+    assert world.check(account_id) is RunOutcome.OK
+    assert seen[0] is not None
+
+
+@pytest.mark.parametrize("session", [None, STORED])
+def test_a_login_that_cannot_be_counted_is_not_sent(
+    world: World, monkeypatch: pytest.MonkeyPatch, session: Session | None
+) -> None:
+    account_id = world.account(session=session)
+    world.repo.set_state(account_id, AccountState.OK)
+    world.scripted.fetches = [raises(SessionExpired())]
+    world.scripted.refreshes = [raises(SessionExpired())]
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise OperationalError("INSERT", {}, Exception("disk full"))
+
+    monkeypatch.setattr(world.repo, "add_login_attempt", refuse)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, None, AccountState.FAILING)
     assert "login" not in world.scripted.calls
 
 

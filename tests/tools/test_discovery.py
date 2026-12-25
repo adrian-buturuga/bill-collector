@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -2471,6 +2472,15 @@ def test_digi_an_expected_page_with_a_hidden_sign_in_box_goes_on(
 
     result = start(digi.PROVIDER, handler)
     assert result.code == 0, result.terminal
+
+
+def test_a_large_deeply_nested_reply_is_judged_quickly() -> None:
+    reply: object = ["x" * 1000] * 4000
+    for _ in range(500):
+        reply = {"data": reply}
+    started = time.perf_counter()
+    assert not common.reply_asks_captcha(reply)
+    assert time.perf_counter() - started < 5
 
 
 # --- A captcha notice is not a request to solve one ---

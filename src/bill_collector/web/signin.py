@@ -38,7 +38,7 @@ from bill_collector.runner import PAUSED, Runner, category_of
 from bill_collector.scheduler import REFUSALS, Scheduler
 from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault, VaultError
-from bill_collector.attempts import Limit
+from bill_collector.attempts import Limit, NotCountedError
 from bill_collector.web.auth import Admin
 from bill_collector.web.present import (
     CATEGORIES,
@@ -274,7 +274,11 @@ class SignIns:
         """
         # Before anything is awaited, so that the same form cannot come through twice.
         self._attempts[account_id] = self._attempts.get(account_id, 0) + 1
-        self._history.add(account_id)
+        try:
+            self._history.add(account_id)
+        except NotCountedError:
+            self._write(owner, account_id, "connect.not_counted")
+            return False
         self._confirmed.pop((owner, account_id), None)
         self._drop(account_id)
         self._notes.pop((owner, account_id), None)
