@@ -1106,6 +1106,57 @@ def test_every_row_after_an_interruption_has_to_agree(layout: str, changes: dict
     format_changed(change)
 
 
+def headed(heading: str, unpaid: bool) -> Callable[[Site], None]:
+    """Four paid bills under this heading; the oldest one may still be owed."""
+
+    def change(site: Site) -> None:
+        bills = YEARS[:4]
+        site.current, site.archived = [], bills
+        page = site.bills_page()
+        assert "<h3>Facturi achitate</h3>" in page
+        site.page = page.replace("<h3>Facturi achitate</h3>", heading)
+        if unpaid:
+            oldest = replace(bills[-1], rest="45.00", status="Neachitat&abreve;")
+            site.details[oldest.key] = detail(oldest)
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "<h3>Facturi achitate si restante</h3>",
+        "<h3>Facturi achitate <span>si restante</span></h3>",
+        "<h3><span>Facturi achitate</span> si restante</h3>",
+        "<h3><span>Restante si</span> <span>Facturi achitate</span></h3>",
+        "<div>Restante si <b>Facturi achitate</b></div>",
+        "<div><b>Facturi achitate</b> si restante</div>",
+        "<div>Facturi achitate si neachitate</div>",
+    ],
+)
+def test_a_mixed_heading_proves_nothing(heading: str) -> None:
+    format_changed(headed(heading, unpaid=True))
+    site, snapshot = fetched(headed(heading, unpaid=False))
+    assert [bill.remaining for bill in bills_of(snapshot).values()] == [ron(0)] * 4
+    assert site.calls.count(DETAIL) == 4
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "<h3>Facturi achitate</h3>",
+        "<h3>Facturi achitate (18)</h3>",
+        "<h3>Facturi achitate: 18</h3>",
+        "<h3>Istoric facturi achitate</h3>",
+        "<div>Istoric <b>Facturi achitate</b> (4)</div>",
+        "<h3><span>Facturi achitate</span></h3>",
+    ],
+)
+def test_a_plain_heading_proves_what_stands_under_it(heading: str) -> None:
+    site, snapshot = fetched(headed(heading, unpaid=False))
+    assert snapshot.complete and site.calls.count(DETAIL) == 3
+
+
 def many_paid(count: int) -> list[Bill]:
     return [Bill(f"{100 + n}", "01-01-2026") for n in range(count)]
 
@@ -1347,6 +1398,37 @@ def test_a_page_that_is_no_proof_of_a_code(page: str) -> None:
 def test_an_answer_after_which_the_code_is_asked_for(response: httpx.Response) -> None:
     harness, channel = sending(response)
     assert isinstance(reply(harness, channel, "0"), Challenge)
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        'name="sms-pin"',
+        'name="otp"',
+        'id="input_2fa"',
+        'name="user[pin]"',
+        'name="verificationCode"',
+    ],
+)
+def test_other_names_of_the_code_field(attribute: str) -> None:
+    harness, channel = sending(httpx.Response(200, html=document(f"<input {attribute}>")))
+    assert isinstance(reply(harness, channel, "0"), Challenge)
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        'name="cod_postal"',
+        'name="codPostal"',
+        'id="postal-code"',
+        'name="zipcode"',
+        'name="shipping"',
+        'name="option"',
+    ],
+)
+def test_fields_that_are_not_for_the_code(attribute: str) -> None:
+    harness, channel = sending(httpx.Response(200, html=document(f"<input {attribute}>")))
+    assert refused(lambda: reply(harness, channel, "0")) is ErrorCategory.FORMAT_CHANGED
 
 
 @pytest.mark.parametrize(

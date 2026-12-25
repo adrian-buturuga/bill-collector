@@ -22,6 +22,8 @@ from bill_collector.domain.money import Money
 _CURRENCY = "RON"
 _SECTION = re.compile(r"facturi (curente|achitate)", re.IGNORECASE)
 _TITLES = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+# The only heading that proves that what stands under it is paid: with a count or "Istoric".
+_PLAIN_PAID = re.compile(r"(?:istoric )?facturi achitate(?: ?:? ?\(?[0-9]+\)?)? ?:?", re.IGNORECASE)
 _LONGEST_HEADING = 80
 _MOST_HEADING_WORDS = 6
 _PAID_WORDS = frozenset({"achitat\u0103", "achitata"})
@@ -41,6 +43,7 @@ _NEAR_PHONE = re.compile(
 # Values of options and hidden fields that are flags or placeholders, not destinations.
 _NO_VALUE = frozenset({"", "0", "-1"})
 _FLAGS = _NO_VALUE | {"1", "true", "false"}
+_CODE_WORDS = frozenset({"otp", "pin", "2fa"})
 _WIDGETS = ("g-recaptcha", "h-captcha", "cf-turnstile")
 # On these, an id, class, name or source that names a captcha is one to be solved.
 _CHALLENGE_TAGS = ("img", "input", "iframe", "frame")
@@ -213,13 +216,21 @@ def names_captcha(page: Element) -> bool:
     )
 
 
+def _names_a_code(name: str) -> bool:
+    """Whether the name or ID of a field is one for a code, and not for a postal code."""
+    name = name.casefold()
+    if "post" in name or "zip" in name:
+        return False
+    return "cod" in name or bool(_CODE_WORDS & set(re.split(r"[^a-z0-9]+", name)))
+
+
 def code_field(page: Element) -> bool:
     """Whether there is a field to type a code into."""
     return any(
         element.attributes.get("type") not in ("hidden", "submit", "button")
         and (
             element.attributes.get("autocomplete") == "one-time-code"
-            or any("cod" in element.attributes.get(key, "").casefold() for key in ("name", "id"))
+            or any(_names_a_code(element.attributes.get(key, "")) for key in ("name", "id"))
         )
         for element in page.find_all("input")
     )
@@ -316,13 +327,24 @@ def _in_order(page: Element) -> Iterator[_Item]:
         if element.tag == "script":
             continue
         kind = _announces(short.get(id(element)), titled)
-        # The innermost element that says it is the heading.
-        if kind and not any(_announces(short.get(id(c)), titled) for c in element.children):
-            yield _Item(kind)
+        if kind and _is_whole_heading(element, short, titled):
+            yield _Item(kind, text=short[id(element)])
             continue
         for child in reversed(element.children):
             waiting += (_loose(child.tail, titled), (child, element, titled))
         waiting.append(_loose(element.text, titled))
+
+
+def _is_whole_heading(element: Element, short: dict[int, str], titled: bool) -> bool:
+    """Whether an element that announces a list is read as one heading, with all its words.
+
+    One for headings is, and one with words of its own; any other is only the wrapper of the
+    element inside it that announces the list too.
+    """
+    own = (element.text, *(child.tail for child in element.children))
+    if element.tag in _TITLES or any(text.strip() for text in own):
+        return True
+    return not any(_announces(short.get(id(child)), titled) for child in element.children)
 
 
 def _loose(text: str, titled: bool) -> _Item:
@@ -358,7 +380,8 @@ def _sections(page: Element) -> tuple[list[Element], list[Element], int]:
         elif item.kind == "achitate":
             section = paid
             if not paid:
-                interrupted = False
+                # With other words, such as of bills still to pay, only the details can tell.
+                interrupted = not _PLAIN_PAID.fullmatch(item.text)
                 continue
         if section is paid and (item.kind != "text" or item.text):
             interrupted = True
