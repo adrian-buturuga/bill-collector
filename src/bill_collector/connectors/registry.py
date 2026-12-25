@@ -3,6 +3,7 @@
 from collections.abc import Callable, Collection
 
 from bill_collector.connectors.base import Connector
+from bill_collector.connectors.digi import DigiConnector
 from bill_collector.connectors.engie import EngieConnector
 from bill_collector.connectors.ppc import PpcConnector
 from bill_collector.connectors.simulated import (
@@ -13,7 +14,11 @@ from bill_collector.connectors.simulated import (
 )
 
 # The real providers by ID. Each is added here when its connector is written.
-REAL: dict[str, Callable[[], Connector]] = {"engie": EngieConnector, "ppc": PpcConnector}
+REAL: dict[str, Callable[[], Connector]] = {
+    "digi": DigiConnector,
+    "engie": EngieConnector,
+    "ppc": PpcConnector,
+}
 
 
 class Registry:

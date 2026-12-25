@@ -1,0 +1,501 @@
+"""Digi Romania, through the web pages of its account site.
+
+The owner signs in with email and password, has a code sent to a phone or by email, types it,
+and confirms an address if asked. The session is the cookies; the password is not kept, so a
+check can never sign in, and never makes Digi send a code.
+
+The request formats are adapted from mbaciu/ha-digi-ro (MIT), which builds on
+HAForgeLabs/utilitati_romania (MIT); see THIRD_PARTY_NOTICES.md.
+"""
+
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+
+from bill_collector.connectors.base import (
+    Challenge,
+    ConnectorError,
+    Context,
+    Credentials,
+    ErrorCategory,
+    Field,
+    Manifest,
+    Reply,
+    Session,
+    SessionExpired,
+    Snapshot,
+)
+from bill_collector.connectors.common import format_changed, rejected
+from bill_collector.connectors.digi_pages import (
+    Details,
+    Listing,
+    Row,
+    addresses,
+    asks_captcha,
+    bill_details,
+    bill_list,
+    code_page,
+    destinations,
+    login_form,
+    own_site,
+    read_bills,
+    read_details,
+)
+from bill_collector.connectors.http import is_html, send
+from bill_collector.connectors.pages import Element, PageError, cookies, parse, restore
+from bill_collector.domain.bills import BillFacts, LocationFacts
+from bill_collector.domain.money import Money
+
+_HOST = "www.digi.ro"
+_BASE = f"https://{_HOST}"
+_LOGIN = "/auth/login?redirectTo=%2F"
+_SEND = "/api-post-2fa-send-code"
+_CHECK = "/api-post-2fa-validate-code"
+_ADDRESSES = "/auth/address-select?redirectTo=%2F"
+_CONFIRM = "/store/address-confirm-existing"
+_INVOICES = "/my-account/invoices"
+_DETAILS = "/my-account/invoices/details"
+
+_CHANNEL = "connector.digi.choose_channel"
+_CODE = "connector.digi.enter_code"
+_ADDRESS = "connector.digi.choose_address"
+
+_HEADERS = {
+    "User-Agent": "BillCollector/1.0",
+    "Origin": _BASE,
+    "Referer": _BASE,
+    "Accept": "text/html, application/json, */*",
+    "Accept-Language": "ro-RO,ro;q=0.9,en;q=0.8",
+}
+_MAX_REDIRECTS = 5
+# For one check, redirects included.
+_MOST_REQUESTS = 40
+
+type Check = Callable[[Element], bool]
+
+
+def _page(response: httpx.Response) -> Element:
+    try:
+        return parse(response.content.decode("utf-8", errors="replace"))
+    except PageError:
+        raise format_changed("bad_response") from None
+
+
+async def _send(
+    ctx: Context,
+    method: str,
+    path: str,
+    expected: tuple[Check, ...],
+    refusal: Exception,
+    **request: Any,
+) -> httpx.Response:
+    """One request. A redirect is returned; ``refusal`` is raised for a 401 or 403."""
+    headers = _HEADERS | request.pop("headers", {})
+    response = await send(
+        ctx.http,
+        method,
+        _BASE + path,
+        headers=headers,
+        follow_redirects=False,
+        own_page=lambda text: any(check(parse(text)) for check in expected),
+        **request,
+    )
+    if not response.has_redirect_location and response.status_code in (401, 403):
+        if is_html(response):
+            raise ConnectorError(ErrorCategory.BLOCKED, "http_status")
+        raise refusal
+    return response
+
+
+def _target(response: httpx.Response) -> httpx.URL:
+    """Where a redirect leads, which has to be on Digi's own site."""
+    try:
+        target = httpx.URL(_BASE).join(response.headers["location"])
+    except httpx.InvalidURL:
+        raise format_changed("bad_response") from None
+    if target.scheme != "https" or target.host != _HOST or target.port is not None:
+        raise format_changed("host_not_allowed")
+    return target
+
+
+# --- signing in ---
+
+
+async def _visit(
+    ctx: Context,
+    method: str,
+    path: str,
+    expected: tuple[Check, ...],
+    refusal: Exception,
+    **request: Any,
+) -> tuple[httpx.Response | None, str]:
+    """A step of the sign-in, with the redirects that concern it.
+
+    Returns the answer and the path of the last redirect. A redirect that leads away from the
+    sign-in gives no answer: it is done, and what it leads to is not asked for.
+    """
+    moved = ""
+    for _ in range(_MAX_REDIRECTS + 1):
+        response = await _send(ctx, method, path, expected, refusal, **request)
+        if not response.has_redirect_location:
+            return response, moved
+        target = _target(response)
+        moved = target.path
+        if not moved.startswith("/auth/"):
+            return None, moved
+        method, path, request = "GET", target.raw_path.decode("ascii"), {}
+    raise format_changed("bad_response")
+
+
+def _ended(response: httpx.Response | None, moved: str) -> Element:
+    """The page of a step after the password, which must not be the sign-in's."""
+    page = Element("[document]") if response is None else _page(response)
+    if moved == "/auth/login" or (login_form(page) and not code_page(page)):
+        raise SessionExpired
+    return page
+
+
+def _json(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except (ValueError, RecursionError):
+        return None
+
+
+def _success(data: Any) -> bool | None:
+    """What a reply says about having worked; ``None`` if it does not say."""
+    said = str(data.get("success")).casefold() if isinstance(data, dict) else ""
+    if said in ("true", "1"):
+        return True
+    return False if said in ("false", "0") else None
+
+
+def _not_done() -> ConnectorError:
+    return ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "http_status")
+
+
+def _wrong_code() -> ConnectorError:
+    return ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "wrong_code")
+
+
+def _unexpected_challenge() -> ConnectorError:
+    return format_changed("unexpected_challenge")
+
+
+def _session(ctx: Context) -> Session:
+    found = cookies(ctx.http)
+    if not found:
+        raise format_changed()
+    return {"cookies": found}
+
+
+def _chosen(challenge: Challenge, name: str, reply: Reply) -> Any:
+    """The entry of the state that the number of a choice stands for."""
+    try:
+        return challenge.state[name][int(reply)]
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise _unexpected_challenge() from None
+
+
+def _ask_channel(ctx: Context, page: Element) -> Challenge:
+    places = destinations(page)
+    if not places:
+        raise format_changed()
+    options = tuple((str(number), place.label) for number, place in enumerate(places))
+    targets = [{place.name: place.value} for place in places]
+    state = {"cookies": cookies(ctx.http), "targets": targets}
+    return Challenge("choice", _CHANNEL, options, state, sends_code=True)
+
+
+def _ask_address(ctx: Context, found: list[tuple[str, str]]) -> Challenge:
+    options = tuple((str(number), label) for number, (_, label) in enumerate(found))
+    state = {"cookies": cookies(ctx.http), "addresses": [value for value, _ in found]}
+    return Challenge("choice", _ADDRESS, options, state)
+
+
+async def _after_sign_in(ctx: Context) -> Session | Challenge:
+    """Ask for the address if Digi wants one chosen, or else the sign-in is done."""
+    expected = (login_form, lambda page: bool(addresses(page)), own_site)
+    response, moved = await _visit(ctx, "GET", _ADDRESSES, expected, SessionExpired())
+    if moved == "/auth/2fa":
+        raise SessionExpired
+    page = _ended(response, moved)
+    if response is None:
+        return _session(ctx)
+    if found := addresses(page):
+        return _ask_address(ctx, found)
+    if not own_site(page):
+        raise format_changed()
+    return _session(ctx)
+
+
+async def _send_code(ctx: Context, challenge: Challenge, reply: Reply) -> Challenge:
+    target = _chosen(challenge, "targets", reply)
+    response, moved = await _visit(
+        ctx,
+        "POST",
+        _SEND,
+        (login_form, code_page, own_site),
+        SessionExpired(),
+        data={"action": "myAccount2FASend"} | target,
+    )
+    _ended(response, moved)
+    # The answer is not JSON; if it is after all, it may say that nothing was sent.
+    if response is not None and _success(_json(response)) is False:
+        raise _not_done()
+    state = {"cookies": cookies(ctx.http), "target": target}
+    return Challenge("code", _CODE, state=state)
+
+
+async def _check_code(ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
+    target = challenge.state.get("target")
+    if not isinstance(target, dict):
+        raise _unexpected_challenge()
+    data = {"action": "myAccount2FAVerify"} | target | {"code": "".join(reply.split())}
+    response, moved = await _visit(
+        ctx,
+        "POST",
+        _CHECK,
+        (login_form, code_page, own_site),
+        _wrong_code(),
+        data=data,
+        accept_status={400, 422},
+    )
+    if moved == "/auth/2fa":
+        raise _wrong_code()
+    if response is None:
+        _ended(response, moved)
+        raise format_changed()
+    if is_html(response):
+        if code_page(_ended(response, moved)):
+            raise _wrong_code()
+        raise format_changed()
+    worked = _success(_json(response))
+    if worked is False or response.status_code in (400, 422):
+        raise _wrong_code()
+    if worked is None:
+        raise format_changed()
+    return await _after_sign_in(ctx)
+
+
+async def _confirm(ctx: Context, challenge: Challenge, reply: Reply) -> Session:
+    address = _chosen(challenge, "addresses", reply)
+    response, moved = await _visit(
+        ctx,
+        "POST",
+        _CONFIRM,
+        (login_form, lambda page: bool(addresses(page)), own_site),
+        SessionExpired(),
+        data={"address": address, "order-btn-id": ""},
+    )
+    page = _ended(response, moved)
+    if addresses(page):
+        raise format_changed()
+    if response is not None and _success(_json(response)) is False:
+        raise _not_done()
+    return _session(ctx)
+
+
+# --- reading ---
+
+
+class _Reader:
+    """The requests of one check, which are counted and keep the session's cookies saved."""
+
+    def __init__(self, ctx: Context) -> None:
+        self.ctx = ctx
+        self.requests = 0
+        self._saved = cookies(ctx.http)
+
+    async def read(self, method: str, path: str, expected: Check, **request: Any) -> Element:
+        """A page of the signed-in site. Anything that asks to sign in ends the session."""
+        for _ in range(_MAX_REDIRECTS + 1):
+            self.requests += 1
+            response = await _send(
+                self.ctx, method, path, (expected, login_form), SessionExpired(), **request
+            )
+            if not response.has_redirect_location:
+                break
+            target = _target(response)
+            if target.path.startswith("/auth/"):
+                raise SessionExpired
+            # Only the list itself may move, such as to an address with a slash at its end.
+            if method != "GET" or target.path.rstrip("/") != path:
+                raise format_changed("bad_response")
+            request = {"params": dict(target.params)}
+        else:
+            raise format_changed("bad_response")
+        page = _page(response)
+        if not expected(page):
+            if login_form(page):
+                raise SessionExpired
+            raise format_changed()
+        # Only now: an answer that turns us away may hand out cookies of no use.
+        if (renewed := cookies(self.ctx.http)) != self._saved:
+            self.ctx.save_session({"cookies": renewed})
+            self._saved = renewed
+        return page
+
+    async def details(self, bill_id: str) -> Details:
+        path = f"/my-account/invoices/details?invoice_id={bill_id}"
+        page = await self.read(
+            "POST",
+            _DETAILS,
+            bill_details,
+            params={"invoice_id": bill_id},
+            data={"url": path, "id": bill_id},
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        return read_details(page)
+
+
+def _agreeing(row: Row, details: Details) -> Details:
+    """The details, unless they speak of another bill than the row."""
+    if (details.issued, details.total) != (row.issued, row.amount):
+        raise format_changed("conflicting_entries")
+    return details
+
+
+def _paid_bill(row: Row, number: str | None) -> BillFacts:
+    return BillFacts(
+        provider_bill_id=row.bill_id,
+        number=number,
+        issue_date=row.issued,
+        due_date=row.due,
+        total=row.amount,
+        remaining=Money(0, row.amount.currency),
+        explicitly_paid=True,
+    )
+
+
+def _open_bill(row: Row, details: Details) -> BillFacts:
+    # Nothing left of a bill that is listed to be paid needs the word for paid as well.
+    unclear = details.rest.minor <= 0 and not details.says_paid
+    return BillFacts(
+        provider_bill_id=row.bill_id,
+        number=details.number,
+        issue_date=row.issued,
+        due_date=row.due,
+        total=details.total,
+        remaining=None if unclear else details.rest,
+        provider_status=details.status,
+    )
+
+
+async def _newest_paid(reader: _Reader, listing: Listing) -> dict[str, str]:
+    """Check that the IDs of the paid bills stand beside their rows; the newest one's number."""
+    if not listing.paid:
+        return {}
+    newest = max(listing.paid, key=lambda row: row.issued)
+    details = _agreeing(newest, await reader.details(newest.bill_id))
+    if details.rest.minor != 0:
+        raise format_changed("conflicting_entries")
+    return {newest.bill_id: details.number}
+
+
+def _label(listing: Listing, location: str) -> str:
+    name = location.removeprefix("address-").replace("_", " ").strip()
+    return listing.labels.get(location) or name or location
+
+
+def _snapshot(listing: Listing, bills: list[tuple[str, BillFacts]], unread: set[str]) -> Snapshot:
+    """The addresses with their bills; one that was not read in full is left out."""
+    found: dict[str, list[BillFacts]] = {}
+    for location, bill in bills:
+        if location not in unread:
+            found.setdefault(location, []).append(bill)
+    locations = tuple(
+        LocationFacts(key, _label(listing, key), tuple(items)) for key, items in found.items()
+    )
+    return Snapshot(locations=locations, complete=not unread)
+
+
+class DigiConnector:
+    """Signs in with email, password and a code; reads the bills with the cookies of that."""
+
+    manifest = Manifest(
+        id="digi",
+        name="Digi",
+        hosts=frozenset({_HOST}),
+        fields=(
+            Field("username", "connector.digi.username", secret=False),
+            Field("password", "connector.digi.password", secret=True),
+        ),
+        interactive_login=True,
+        keeps_credentials=False,
+    )
+
+    async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
+        """Sign in, sending the password once, and ask where the code should go."""
+        expected = (login_form, code_page, lambda page: bool(addresses(page)), own_site)
+        response, moved = await _visit(
+            ctx,
+            "POST",
+            _LOGIN,
+            expected,
+            rejected(),
+            data={
+                "signin-input-app": "0",
+                "signin-input-email": credentials["username"],
+                "signin-input-password": credentials["password"],
+                "signin-submit-button": "",
+            },
+        )
+        if response is None:
+            return await _after_sign_in(ctx)
+        page = _page(response)
+        if login_form(page):
+            if asks_captcha(page):
+                raise ConnectorError(ErrorCategory.BLOCKED, "captcha")
+            raise rejected()
+        if moved == "/auth/2fa" or code_page(page):
+            return _ask_channel(ctx, page)
+        if found := addresses(page):
+            return _ask_address(ctx, found)
+        if not own_site(page):
+            raise format_changed()
+        return await _after_sign_in(ctx)
+
+    async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
+        """Send the code where chosen, check the code, or confirm the address."""
+        steps = {
+            ("choice", _CHANNEL): _send_code,
+            ("code", _CODE): _check_code,
+            ("choice", _ADDRESS): _confirm,
+        }
+        step = steps.get((challenge.kind, challenge.prompt_key))
+        stored = challenge.state.get("cookies")
+        if step is None or not isinstance(stored, list):
+            raise _unexpected_challenge()
+        restore(ctx.http, stored, {_HOST})
+        try:
+            return await step(ctx, challenge, reply)
+        finally:
+            # The same question may be answered again, such as after a wrong code or to have
+            # another one sent; it then carries what Digi has renewed meanwhile.
+            challenge.state["cookies"] = cookies(ctx.http)
+
+    async def refresh(self, ctx: Context, session: Session) -> Session:
+        """Refuse: only the owner can sign in again."""
+        raise SessionExpired
+
+    async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        """Read the list of bills, the newest paid one and every current one."""
+        stored = session.get("cookies")
+        if isinstance(stored, list):
+            restore(ctx.http, stored, {_HOST})
+        if not ctx.http.cookies.jar:
+            raise SessionExpired
+        reader = _Reader(ctx)
+        listing = read_bills(await reader.read("GET", _INVOICES, bill_list))
+        numbers = await _newest_paid(reader, listing)
+        bills = [(row.location, _paid_bill(row, numbers.get(row.bill_id))) for row in listing.paid]
+        unread: set[str] = set()
+        for row in listing.current:
+            if reader.requests >= _MOST_REQUESTS:
+                unread.add(row.location)
+                continue
+            details = _agreeing(row, await reader.details(row.bill_id))
+            bills.append((row.location, _open_bill(row, details)))
+        return _snapshot(listing, bills, unread)

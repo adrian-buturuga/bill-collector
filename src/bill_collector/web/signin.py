@@ -57,6 +57,7 @@ DETAILS = {
     "bad_response": "detail.unreadable",
     "bot_page": "detail.bot_page",
     "broken_encoding": "detail.unreadable",
+    "captcha": "detail.captcha",
     "conflicting_entries": "detail.unreadable",
     "host_not_allowed": "detail.host_not_allowed",
     "http_status": "detail.http_status",
@@ -70,6 +71,7 @@ DETAILS = {
     "unexpected_challenge": "detail.unexpected_challenge",
     "unknown_scenario": "detail.unknown_scenario",
     "unsupported_encoding": "detail.unreadable",
+    "wrong_code": "detail.wrong_code",
 }
 # After these the same question may be answered again; without a category, time ran out.
 _REPEATABLE = frozenset(

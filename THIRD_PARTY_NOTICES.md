@@ -42,8 +42,9 @@ SOFTWARE.
 
 ## ha-digi-ro
 
-`tools/discovery/digi.py` contains request formats, field names, what is looked for on the
-pages and small pieces of logic adapted from
+`tools/discovery/digi.py`, `src/bill_collector/connectors/digi.py` and
+`src/bill_collector/connectors/digi_pages.py` contain request formats, field names, what is
+looked for on the pages and small pieces of logic adapted from
 [mbaciu/ha-digi-ro](https://github.com/mbaciu/ha-digi-ro) at `75af4a4`, used under the MIT
 licence below. Its NOTICE says that it adapts the login, two-factor authentication and invoice
 parsing logic of utilitati_romania by HAForgeLabs, and passes on that project's copyright

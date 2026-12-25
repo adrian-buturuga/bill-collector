@@ -175,9 +175,8 @@ def test_other_allowed_hosts_are_refused(host: str) -> None:
 
 @pytest.fixture
 def two_real(monkeypatch: pytest.MonkeyPatch) -> None:
-    """As if two real providers had been written."""
-    for name in ("engie", "ppc"):
-        monkeypatch.setitem(registry.REAL, name, SimulatedConnector)
+    """As if exactly two real providers had been written."""
+    monkeypatch.setattr(registry, "REAL", dict.fromkeys(("engie", "ppc"), SimulatedConnector))
 
 
 @pytest.mark.usefixtures("two_real")
