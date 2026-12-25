@@ -8,7 +8,7 @@ Only counts, yes/no answers and fixed words are kept.
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +19,8 @@ import vodafone
 from common import OUTPUT, Outcome, Pause, Provider, Recorder, StoppedError, amount, attempt
 from common import dicts, run, text_of
 
+from bill_collector.connectors.http import restricted_client
+
 _TOKENS = ("accessToken", "refreshToken")
 _SERVICES = (1, 2)
 _UNITS = ("lei", "ron", "eur")
@@ -26,16 +28,10 @@ _UNIT_WORDS = (*_UNITS, "missing", "other")
 _AGAINST = ("below", "equal", "above")
 _IN_COMMON = ("none", "some", "all")
 _ORDINALS = ("first", "second")
-# After any of these nothing more is asked for either pair; anything else concerns one pair.
-_ENDS_RUN = frozenset(
-    {
-        Outcome.BOT_PROTECTION,
-        Outcome.WEB_PAGE,
-        Outcome.TOO_MANY,
-        Outcome.NETWORK,
-        Outcome.LIMIT,
-    }
-)
+_PASTE_TRIES = 3
+_BY_OWNER = "stopped by you"
+# After any of these nothing more is asked for either pair.
+_ENDS_RUN = frozenset({Outcome.BOT_PROTECTION, Outcome.TOO_MANY, Outcome.LIMIT})
 
 
 # --- What is kept ---
@@ -46,7 +42,8 @@ class Renewal:
     """One renewal of a pair; ``None`` means not determined."""
 
     pause_hours: int
-    outcome: Outcome = Outcome.OK
+    # ``None`` if the renewal was interrupted.
+    outcome: Outcome | None = None
     new_refresh_token: bool | None = None
     # Whether ``userinfo`` then named the same billing account as the first time.
     same_billing_account: bool | None = None
@@ -96,6 +93,8 @@ class TwoFacts:
 
     complete: bool = False
     ended_early: Outcome | None = None
+    # Why the waiting stopped before it had tested everything.
+    waiting_ended: str | None = None
     billing_accounts_differ: bool | None = None
     bill_ids_in_common: str | None = None
     ban_roles: int | None = None
@@ -111,9 +110,13 @@ def _value(value: Any) -> Decimal | None:
     return amount(value.get("value") if isinstance(value, dict) else value)
 
 
-def _balance(bill: dict[str, Any]) -> Any:
-    """``accountBalance``, wherever in the bill it is."""
-    return next((part["accountBalance"] for part in dicts(bill) if "accountBalance" in part), None)
+def _balance(bill: dict[str, Any]) -> Decimal | None:
+    """The one entry of ``financialAccount.accountBalance``; ``None`` for none or several."""
+    account = bill.get("financialAccount")
+    entries = account.get("accountBalance") if isinstance(account, dict) else None
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        return None
+    return _value(entries[0].get("amount"))
 
 
 def _unit(part: Any) -> str:
@@ -146,7 +149,7 @@ def _balance_against_newest(bills: list[dict[str, Any]]) -> str | None:
         return None
     newest = [bill for bill, day in zip(bills, days, strict=True) if day == max(known)]
     due = _only(_value(bill.get("amountDue")) for bill in newest)
-    balance = _only(_value(_balance(bill)) for bill in newest)
+    balance = _only(map(_balance, newest))
     if due is None or balance is None:
         return None
     return _AGAINST[1 + (balance > due) - (balance < due)]
@@ -162,7 +165,7 @@ def _describe_bills(bills: list[dict[str, Any]]) -> Bills:
     units: set[str] = set()
     for bill in bills:
         due, left = _value(bill.get("amountDue")), _value(bill.get("leftToPay"))
-        balance = _value(_balance(bill))
+        balance = _balance(bill)
         units.update(_unit(bill.get(name)) for name in ("amountDue", "leftToPay"))
         if due is None or left is None or balance is None:
             found.left_due_or_balance_unclear += 1
@@ -195,12 +198,31 @@ def _in_common(first: set[str] | None, second: set[str] | None) -> str | None:
 # --- The run ---
 
 
+def _concerns(recorder: Recorder, outcome: Outcome) -> Outcome:
+    """What a failed request means for its pair; raises if it ends the run for both.
+
+    An error page that refuses (401, 403) comes back as a refusal.
+    """
+    if outcome in _ENDS_RUN:
+        raise StoppedError(outcome)
+    status = recorder.calls[-1]["http_status"]
+    if status == 429:
+        raise StoppedError(Outcome.TOO_MANY)
+    if outcome is not Outcome.WEB_PAGE:
+        return outcome
+    if status < 400:  # not an error page: what it is, is not known
+        raise StoppedError(outcome)
+    return Outcome.REFUSED if status in (401, 403) else outcome
+
+
 @dataclass(slots=True)
 class _Side:
     """A pair while it is in use. None of this is written."""
 
     facts: Pair
     tokens: dict[str, str] = field(repr=False)
+    # Its own, so that no cookie of one pair reaches the other.
+    client: httpx.AsyncClient = field(repr=False)
     account: str = field(default="", repr=False)
     ids: set[str] | None = field(default=None, repr=False)
 
@@ -208,30 +230,50 @@ class _Side:
     def works(self) -> bool:
         return self.facts.stopped is None
 
+    def use(self, recorder: Recorder) -> None:
+        recorder.entered, recorder.client = self.tokens, self.client
+
     def stop(self, at: str, outcome: Outcome) -> None:
         last = self.facts.renewals[-1]
         self.facts.stopped = Stop(at, outcome, len(self.facts.renewals), last.pause_hours)
 
 
 class _TwoRun:
-    def __init__(self, facts: TwoFacts) -> None:
+    def __init__(
+        self, facts: TwoFacts, *, how_long: bool, transport: httpx.AsyncBaseTransport | None
+    ) -> None:
         self.facts = facts
+        self.waits = how_long
+        self.transport = transport
+        self.waited = False
         self.sides: list[_Side] = []
         self.roles: set[str] | None = None
 
+    def side(self, service: int, pasted: dict[str, str]) -> _Side:
+        client = restricted_client(vodafone.PROVIDER.hosts, transport=self.transport)
+        tokens = {name: pasted[f"{name}{service}"] for name in _TOKENS}
+        return _Side(Pair(service), tokens, client)
+
+    async def close(self) -> None:
+        for side in self.sides:
+            await side.client.aclose()
+
     async def renew(self, recorder: Recorder, side: _Side, hours: int = 0) -> bool:
-        """Renew one pair, once. A refusal ends this pair only."""
-        recorder.entered = side.tokens
+        """Renew one pair, once. After any failure its tokens are not used again."""
+        side.use(recorder)
         renewal = Renewal(hours)
         side.facts.renewals.append(renewal)
         try:
             renewal.new_refresh_token = await vodafone._renew(recorder)
         except StoppedError as stopped:
             renewal.outcome = stopped.outcome
-            if stopped.outcome in _ENDS_RUN:
-                raise
-            side.stop(vodafone.REFRESH, stopped.outcome)
+            outcome = _concerns(recorder, stopped.outcome)
+            if outcome is Outcome.REFUSED:
+                outcome = Outcome.LOGIN_REFUSED
+            renewal.outcome = outcome
+            side.stop(vodafone.REFRESH, outcome)
             return False
+        renewal.outcome = Outcome.OK
         side.tokens = recorder.entered
         return True
 
@@ -239,16 +281,17 @@ class _TwoRun:
         self, recorder: Recorder, side: _Side, operation: str, url: str, **request: Any
     ) -> tuple[Any, Outcome]:
         """Read one part with the tokens of this pair. A refused session ends the pair."""
-        recorder.entered = side.tokens
+        side.use(recorder)
+        page_refused = False
         try:
             answer, outcome = await vodafone._get(recorder, operation, url, **request)
         except StoppedError as stopped:
-            if stopped.outcome in _ENDS_RUN:
-                raise
-            answer, outcome = None, stopped.outcome
+            answer, outcome = None, _concerns(recorder, stopped.outcome)
+            page_refused = stopped.outcome is Outcome.WEB_PAGE and outcome is Outcome.REFUSED
         status = recorder.calls[-1]["http_status"]
-        # A 403 on a single part costs that part; on ``userinfo`` it is the pair itself.
-        if status == 401 or (status == 403 and operation == vodafone.USERINFO):
+        # A 403 in JSON on a single part costs that part; on ``userinfo`` it is the pair itself.
+        userinfo_refused = status == 403 and operation == vodafone.USERINFO
+        if status == 401 or page_refused or userinfo_refused:
             side.stop(operation, outcome)
         return answer, outcome
 
@@ -322,22 +365,21 @@ class _TwoRun:
                 side.facts.billing_account_in_contact_roles = side.account in self.roles
 
     def conclude(self, recorder: Recorder) -> None:
-        """Note how the run stands. No shapes: only the facts are wanted."""
+        """Note how things stand. No shapes: only the facts are wanted."""
         recorder.answers.clear()
-        ended = recorder.ended
-        self.facts.ended_early = None if ended is Outcome.OK else ended
         read = all(s.facts.bills and s.facts.bills.outcome is Outcome.OK for s in self.sides)
         self.facts.complete = recorder.complete and read
 
     async def collect(self, recorder: Recorder) -> TwoFacts:
-        pasted = recorder.entered
-        self.sides = [
-            _Side(Pair(n), {name: pasted[f"{name}{n}"] for name in _TOKENS}) for n in _SERVICES
-        ]
+        self.sides = [self.side(service, recorder.entered) for service in _SERVICES]
         self.facts.pairs = [side.facts for side in self.sides]
         await attempt(recorder, self.read(recorder))
         self.compare()
         self.conclude(recorder)
+        ended = recorder.ended
+        self.facts.ended_early = None if ended is Outcome.OK else ended
+        if not self.waits or ended is not Outcome.OK:
+            await self.close()
         return self.facts
 
     async def wait(self, recorder: Recorder) -> None:
@@ -355,22 +397,43 @@ class _TwoRun:
                     side.facts.longest_pause_hours = hours
                     print(f"Service {service} still works after {hours} hours.")
                 else:
-                    print(f"Service {service} stopped working after {hours} hours.")
+                    print(f"Service {service}: the renewal after {hours} hours failed.")
         for side in self.sides:
             if side.works:
                 found, side.facts.read_after_waiting = await self.account(recorder, side)
                 if found and side.account:
                     side.facts.same_billing_account_after_waiting = found == side.account
 
+    def cut_short(self, recorder: Recorder) -> str | None:
+        """Why the waiting could not test everything, unless a refusal is the reason."""
+        if recorder.ended is not Outcome.OK:
+            return recorder.ended
+        unreached = any(
+            (pair.stopped and pair.stopped.pause_hours and pair.stopped.outcome is Outcome.NETWORK)
+            or pair.read_after_waiting is Outcome.NETWORK
+            for pair in self.facts.pairs
+        )
+        return Outcome.NETWORK if unreached else None
+
     async def how_long(self, recorder: Recorder) -> None:
         """Renew both after longer and longer pauses; keep what was learned, however it ends."""
-        print("\nNow waiting, to see how long both last: renewals after 1, 2, 4 and 8 hours,")
-        print("15 hours in all. Keep the computer awake. Press Ctrl+C to stop; a second file")
-        print("is written when the waiting ends.")
         try:
-            await attempt(recorder, self.wait(recorder))
+            if not any(side.works for side in self.sides):
+                return
+            self.waited = True
+            print("\nNow waiting, to see how long they last: renewals after 1, 2, 4 and 8 hours,")
+            print("15 hours in all. Keep the computer awake. Press Ctrl+C to stop; a second file")
+            print("is written when the waiting ends.")
+            try:
+                await attempt(recorder, self.wait(recorder))
+            except asyncio.CancelledError:
+                self.facts.waiting_ended = _BY_OWNER
+                raise
+            finally:
+                self.facts.waiting_ended = self.facts.waiting_ended or self.cut_short(recorder)
+                self.conclude(recorder)
         finally:
-            self.conclude(recorder)
+            await self.close()
 
 
 # --- The sentence at the end ---
@@ -397,50 +460,123 @@ def _shown_to_work(pair: Pair) -> bool:
     """Its bills were read, and it answered for its account every time it was asked again."""
     read = pair.bills is not None and pair.bills.outcome is Outcome.OK
     later = len(pair.renewals) > 1 and pair.renewals[1].same_billing_account is True
-    waited = pair.read_after_waiting is None or pair.same_billing_account_after_waiting is True
-    return read and later and waited
+    unasked = pair.read_after_waiting in (None, Outcome.NETWORK)
+    return read and later and (unasked or pair.same_billing_account_after_waiting is True)
 
 
-def conclusion(facts: TwoFacts) -> str:
-    """One plain sentence: the answer, or which pair stopped working and when."""
-    stopped = [
-        f"service {pair.service} stopped working {_when(pair.stopped)} ({pair.stopped.outcome})"
-        for pair in facts.pairs
-        if pair.stopped
-    ]
-    if stopped:
-        sentence = " and ".join(stopped)
-        return f"{sentence[0].upper()}{sentence[1:]}."
+def _stopped(pairs: list[Pair]) -> str | None:
+    """Which pairs stopped, and when. A network failure while waiting is told separately."""
+    found, inconclusive = [], False
+    for pair in pairs:
+        stop = pair.stopped
+        if stop is None or (stop.outcome is Outcome.NETWORK and stop.pause_hours):
+            continue
+        network = stop.outcome is Outcome.NETWORK
+        failed = "could not be tested" if network else "stopped working"
+        found.append(f"service {pair.service} {failed} {_when(stop)} ({stop.outcome})")
+        first = stop.at == vodafone.REFRESH and stop.renewal == 1
+        inconclusive |= first and stop.outcome is Outcome.LOGIN_REFUSED
+    if not found:
+        return None
+    sentence = " and ".join(found)
+    sentence = f"{sentence[0].upper()}{sentence[1:]}."
+    if inconclusive:
+        sentence += (
+            " A refusal at the first renewal is not conclusive: the tokens may have been copied "
+            "wrongly or renewed by the open tab."
+        )
+    return sentence
+
+
+def _verdict(facts: TwoFacts) -> str:
+    if stopped := _stopped(facts.pairs):
+        return stopped
     if moved := [pair.service for pair in facts.pairs if _moved(pair)]:
         return (
             f"Service {moved[0]} moved to another billing account after a renewal, so the two "
             "services cannot be read side by side."
         )
-    early = facts.ended_early
     if facts.billing_accounts_differ and all(map(_shown_to_work, facts.pairs)):
-        but = f", but the waiting ended early ({early})" if early else ""
-        return f"Both services can be read side by side{but}."
-    if early:
+        return "Both services can be read side by side."
+    if facts.ended_early:
         return (
-            f"The run ended early ({early}), so it is not known whether both services can be "
-            "read side by side."
+            f"The run ended early ({facts.ended_early}), so it is not known whether both "
+            "services can be read side by side."
         )
     if facts.billing_accounts_differ is False:
         return (
-            "Both pairs answer for the same billing account, so two services were not read "
-            "side by side."
+            "Both pairs answer for the same billing account: either the same service was "
+            "selected for both copies, or one pair moved to the other. So two services were not "
+            "read side by side."
         )
     return "It is not clear whether both services can be read side by side: see the file."
 
 
+def _waiting(facts: TwoFacts) -> str | None:
+    """Until when the waiting tested, if it was cut short."""
+    if not facts.waiting_ended:
+        return None
+    tested = []
+    for pair in facts.pairs:
+        stop, hours = pair.stopped, pair.longest_pause_hours
+        if hours is not None and (stop is None or stop.outcome is Outcome.NETWORK):
+            until = f"up to a pause of {hours} hours" if hours else "with no pause"
+            tested.append(f"service {pair.service} was tested {until}")
+    until_when = f": {' and '.join(tested)}" if tested else ""
+    return f"The waiting was cut short ({facts.waiting_ended}){until_when}."
+
+
+def _unanswered(facts: TwoFacts) -> str | None:
+    """What was asked about the bills that were read, and could not be told."""
+    read = [
+        (pair, pair.bills)
+        for pair in facts.pairs
+        if pair.bills and pair.bills.outcome is Outcome.OK
+    ]
+    wanted = {
+        "how the balance relates to the bills": any(
+            b.left_due_or_balance_unclear or b.balance_against_newest_bill is None for _, b in read
+        ),
+        "whether the bills share a financial account": any(
+            b.same_financial_account is None for _, b in read
+        ),
+        "which bills the two services share": len(read) == len(_SERVICES)
+        and facts.bill_ids_in_common is None,
+        "what the contact roles list": any(
+            facts.ban_roles is None or pair.billing_account_in_contact_roles is None
+            for pair, _ in read
+        ),
+    }
+    missing = ", ".join(name for name, unknown in wanted.items() if unknown)
+    return f"Not answered: {missing}; see the file." if missing else None
+
+
+def conclusion(facts: TwoFacts) -> str:
+    """The answer in plain words, on one line."""
+    return " ".join(filter(None, (_verdict(facts), _waiting(facts), _unanswered(facts))))
+
+
 # --- Asking and running ---
+
+
+def _ask_for(service: int) -> dict[str, str] | None:
+    """One service's pair; a paste that cannot be read is asked for again."""
+    for _ in range(_PASTE_TRIES):
+        text = vodafone.pasted_text(f"the text copied with service {service} selected")
+        if text is None:
+            return None
+        if tokens := vodafone.tokens_in(text):
+            return tokens
+        print(vodafone.NOT_THE_TEXT)
+    print("Nothing was sent.")
+    return None
 
 
 def ask() -> dict[str, str] | None:
     """Ask for both pairs, then wait until the tab is closed. Nothing is shown."""
     pasted = []
     for service in _SERVICES:
-        tokens = vodafone.ask(f"the text copied with service {service} selected")
+        tokens = _ask_for(service)
         if tokens is None:
             return None
         pasted.append(tokens)
@@ -448,20 +584,18 @@ def ask() -> dict[str, str] | None:
         print("That is the same pair twice. Select the other service and copy again.")
         print("Nothing was sent.")
         return None
-    print("Close the vodafone.ro tab without signing out, then press Enter to start.")
+    print("If the vodafone.ro tab is still open, close it now without signing out.")
+    print("Then press Enter to start.")
     with vodafone.keys() as key:
         vodafone.read_pasted(key)
     return {f"{name}{n}": pasted[n - 1][name] for n in _SERVICES for name in _TOKENS}
 
 
-def provider(facts: TwoFacts, *, how_long: bool) -> Provider[TwoFacts]:
+def provider(
+    facts: TwoFacts, *, how_long: bool, transport: httpx.AsyncBaseTransport | None = None
+) -> Provider[TwoFacts]:
     """The run over two pairs, which fills ``facts``."""
-    steps = _TwoRun(facts)
-
-    async def wait(recorder: Recorder) -> None:
-        await steps.how_long(recorder)
-
-    afterwards: Callable[[Recorder], Awaitable[None]] | None = wait if how_long else None
+    steps = _TwoRun(facts, how_long=how_long, transport=transport)
     return Provider(
         id="vodafone-two",
         name=vodafone.PROVIDER.name,
@@ -470,15 +604,15 @@ def provider(facts: TwoFacts, *, how_long: bool) -> Provider[TwoFacts]:
         partial=True,
         facts=(TwoFacts, Pair, Renewal, Stop, Bills),
         collect=steps.collect,
-        words=(*_UNIT_WORDS, *_AGAINST, *_IN_COMMON),
+        words=(*_UNIT_WORDS, *_AGAINST, *_IN_COMMON, _BY_OWNER),
         ask=ask,
         intro=(
             "It checks whether two services can be read side by side. It never asks for your\n"
             "password: it takes the tokens of two browser sessions, renews each twice and only\n"
             "reads. See docs/discovery/README.md first."
         ),
-        afterwards=afterwards,
-        rewrite=how_long,
+        afterwards=steps.how_long if how_long else None,
+        rewrite=lambda: steps.waited,
     )
 
 
@@ -491,7 +625,7 @@ def main(
 ) -> int:
     """Run the check and end with its answer. Only tests replace the defaults."""
     facts = TwoFacts()
-    chosen = provider(facts, how_long=how_long)
+    chosen = provider(facts, how_long=how_long, transport=transport)
     code = run(chosen, transport=transport, pause=pause, folder=folder)
     if facts.pairs and code != 130:
         print(f"\n{conclusion(facts)}")

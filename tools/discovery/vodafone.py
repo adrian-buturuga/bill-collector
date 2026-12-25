@@ -140,8 +140,11 @@ def parse_tokens(data: Any) -> dict[str, str] | None:
     return {name: str(found[name]) for name in names}
 
 
-def ask(what: str = "the text from the browser") -> dict[str, str] | None:
-    """Ask for the text copied in the browser; never repeat it."""
+NOT_THE_TEXT = "That is not the text which the command in docs/discovery/README.md copies."
+
+
+def pasted_text(what: str) -> str | None:
+    """What was pasted, never shown; ``None`` if this terminal cannot hide it."""
     try:
         with keys() as key:
             print(f"Paste {what}, then press Enter (not shown): ", end="")
@@ -152,12 +155,25 @@ def ask(what: str = "the text from the browser") -> dict[str, str] | None:
         print("Nothing was sent.")
         return None
     print()
+    return text
+
+
+def tokens_in(text: str) -> dict[str, str] | None:
+    """The tokens in a pasted text, or ``None``."""
     try:
-        tokens = parse_tokens(json.loads(text))
+        return parse_tokens(json.loads(text))
     except (ValueError, RecursionError):
-        tokens = None
+        return None
+
+
+def ask() -> dict[str, str] | None:
+    """Ask for the text copied in the browser; never repeat it."""
+    text = pasted_text("the text from the browser")
+    if text is None:
+        return None
+    tokens = tokens_in(text)
     if tokens is None:
-        print("That is not the text which the command in docs/discovery/README.md copies.")
+        print(NOT_THE_TEXT)
         print("Nothing was sent.")
     return tokens
 

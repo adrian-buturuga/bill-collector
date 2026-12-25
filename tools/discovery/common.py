@@ -138,8 +138,8 @@ class Provider[F]:
     partial: bool = False
     # What goes on after the result has been written.
     afterwards: "Callable[[Recorder], Awaitable[None]] | None" = None
-    # Whether the result is written once more, to a new file, when that has ended.
-    rewrite: bool = False
+    # Says, when that has ended, whether the result is written once more, to a new file.
+    rewrite: Callable[[], bool] | None = None
 
 
 def dicts(value: Any) -> Iterator[dict[str, Any]]:
@@ -776,7 +776,11 @@ async def _session(
         if not provider.afterwards:
             return 0
         code = await _go_on(provider.afterwards, recorder)
-        if provider.rewrite and not _write(provider, recorder, outcome, facts, folder):
+        if (
+            provider.rewrite
+            and provider.rewrite()
+            and not _write(provider, recorder, outcome, facts, folder)
+        ):
             return 1
         return code
 

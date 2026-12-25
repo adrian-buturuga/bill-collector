@@ -89,20 +89,29 @@ made, so you copy them twice.
 2. In the browser, sign in as above and select service 1.
 3. Copy with the console command of step 2 above, and paste into the script at
    "service 1 selected". Press Enter.
-4. Without signing out, select service 2 on the website, wait for its page to load, and run the
-   same command again. Paste at "service 2 selected" and press Enter.
-5. Close the vodafone.ro tab without signing out, then copy something else (step 6 above).
-6. Press Enter in the script to start.
+4. **Straight after that paste**, without signing out, select service 2 on the website, wait for
+   its page to load, and run the same command again.
+5. **Straight after the second copy**, close the vodafone.ro tab without signing out. Then paste
+   at "service 2 selected" and press Enter.
+6. Copy something else, so that the tokens do not stay in the clipboard. If Windows keeps a
+   clipboard history (Win+V), delete **both** entries there.
+7. Press Enter in the script to start.
 
-It renews each pair twice and reads bills, but never selects a service itself. It ends with one
-sentence: whether both services can be read side by side, or which pair stopped working and
-when. The file is `discovery-output/vodafone-two-<date>.json` and holds only counts, yes/no
-answers and fixed words.
+Be quick in steps 4 and 5 because an open tab renews the same tokens, and a renewed pair no
+longer works. For the same reason, a pair refused at its first renewal is not conclusive: it
+says nothing about reading two services side by side. Copy both again and run once more. A
+paste that cannot be read is asked for again, at most three times.
+
+It renews each pair twice and reads bills, but never selects a service itself. It ends by saying
+whether both services can be read side by side, or which pair stopped working and when, and
+what could not be told. The file is `discovery-output/vodafone-two-<date>.json` and holds only
+counts, yes/no answers and fixed words.
 
 `vodafone.py --two --how-long` then renews both pairs after 1, 2, 4 and 8 hours (15 hours in
-all), leaving out a pair that is refused, and asks each once more which billing account it
-answers for. It writes a second file (ending in `-2`) when the waiting ends, also if you stop
-it with Ctrl+C. That second file is the one to share.
+all), leaving out a pair that fails, and asks each once more which billing account it answers
+for. When the waiting ends, also if you stop it with Ctrl+C, it writes a second file: share the
+last one named under "Written:". If neither pair works by then, there is no waiting and no
+second file.
 
 ## What a script does
 
