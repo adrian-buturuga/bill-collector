@@ -372,7 +372,7 @@ class SimulatedSmsConnector(SimulatedConnector):
             state = {"login_id": _text(answer["login_id"])}
         except (KeyError, TypeError, ValueError):
             raise _format_changed() from None
-        return Challenge("choice", self._question, options, state)
+        return Challenge("choice", self._question, options, state, sends_code=True)
 
     async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
         """Send the code to where was chosen, or check the code."""

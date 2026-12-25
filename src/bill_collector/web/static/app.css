@@ -53,6 +53,7 @@ button + .hint { margin-top: 0.5rem; }
   padding: 0.5rem;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  -webkit-user-select: all;
   user-select: all;
   background: var(--raised);
   border: 1px solid var(--hair);

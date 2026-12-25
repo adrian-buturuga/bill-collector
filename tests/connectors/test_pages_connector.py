@@ -13,6 +13,7 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
+    Field,
     Manifest,
     Reply,
     Session,
@@ -31,7 +32,10 @@ def _sign_in_form(page: Element) -> list[Element]:
 
 
 class PagesConnector:
-    manifest = Manifest(id="pages", name="Pages", hosts=frozenset({"pages.invalid"}), fields=())
+    _FIELDS = (Field("username", "connector.simulated.username", secret=False),)
+    manifest = Manifest(
+        id="pages", name="Pages", hosts=frozenset({"pages.invalid"}), fields=_FIELDS
+    )
 
     async def _page(
         self, ctx: Context, path: str, mark: str, data: Credentials | None = None

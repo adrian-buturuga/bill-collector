@@ -45,7 +45,8 @@ class Manifest:
     so that a bill named at another address is the same one, moved.
 
     A sign-in of a connector without ``fields`` starts with a question, and its ``login`` must
-    make no request: it runs whenever the sign-in page is opened.
+    make no request: it runs whenever the sign-in page is opened, with a client that refuses
+    every request. Such a connector needs ``interactive_login``.
 
     Without ``keeps_credentials``, the secret fields are forgotten after the request that sends
     them and never stored; the connector keeps them out of :attr:`Challenge.state` and needs
@@ -65,15 +66,26 @@ class Manifest:
     keeps_credentials: bool = True
     instructions_key: str | None = None
 
+    def __post_init__(self) -> None:
+        """Refuse a connector that checks could not sign in by themselves, but would."""
+        if not self.interactive_login and not (self.fields and self.keeps_credentials):
+            raise ValueError("without fields or stored secrets, interactive_login is needed")
+
 
 @dataclass(frozen=True, slots=True)
 class Challenge:
-    """A sign-in step that needs a person."""
+    """A sign-in step that needs a person.
+
+    ``sends_code`` must be set on a choice whose answer makes the provider send a code. It
+    decides what counts as a further code, how soon one may be asked for, and which question
+    "Send me another code" goes back to.
+    """
 
     kind: Literal["choice", "code", "paste"]
     prompt_key: str
     options: tuple[tuple[str, str], ...] = ()
     state: dict[str, Any] = field(default_factory=dict, repr=False)
+    sends_code: bool = False
 
 
 @dataclass(frozen=True, slots=True)

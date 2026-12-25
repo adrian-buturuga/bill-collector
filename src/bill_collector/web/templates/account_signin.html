@@ -3,7 +3,17 @@
 {% from "_parts.html" import csrf, waiting_line with context %}
 {% block title %}{{ t("connect.title") }}{% endblock %}
 {% block content %}
+{% macro steps() %}
+  {% if instructions %}
+  <ol class="steps">
+    {% for line in t(instructions).split("\n") %}
+    <li>{% for piece in line.split("`") %}{% if loop.index0 % 2 %}<code>{{ piece }}</code>{% else %}{{ piece }}{% endif %}{% endfor %}</li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+{% endmacro %}
 {% macro asked() %}
+  {{ steps() }}
   <form method="post" action="/accounts/{{ account.id }}/signin/answer">
     {{ csrf() }}
     <input type="hidden" name="step" value="{{ step }}">
@@ -61,20 +71,13 @@
     {% endif %}
   </div>
   {% endif %}
-  {% if instructions and available %}
-  <ol class="steps">
-    {% for line in t(instructions).split("\n") %}
-    <li>{% for piece in line.split("`") %}{% if loop.index0 % 2 %}<code>{{ piece }}</code>{% else %}{{ piece }}{% endif %}{% endfor %}</li>
-    {% endfor %}
-  </ol>
-  {% endif %}
   {% if not available %}
   <p>{{ t("connect.not_available") }}</p>
   {% elif pending %}
   {{ asked() }}
   {% else %}
   {% if risky %}
-  <p class="notice warn">{{ t("connect.may_lock") }}</p>
+  <p class="notice warn">{{ t("connect.may_lock" if inputs else "connect.may_lock_pasted") }}</p>
   {% endif %}
   {% if hold_ends %}
   <p class="notice warn">{{ t("connect.held", moment=t.moment(hold_ends)) }}</p>
@@ -90,6 +93,7 @@
   {% elif challenge %}
   {{ asked() }}
   {% elif inputs %}
+  {{ steps() }}
   <p>{{ t("connect.intro") }}</p>
   <form method="post" action="/accounts/{{ account.id }}/signin">
     {{ csrf() }}

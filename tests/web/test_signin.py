@@ -54,6 +54,7 @@ CHOICE = Challenge(
     "connector.simulated.choose_phone",
     (("key-1", "Phone 01"), ("key-2", HOSTILE)),
     {"login": "hidden-state"},
+    sends_code=True,
 )
 
 type Step = Callable[[Context, Any], Awaitable[Session | Challenge]]
@@ -613,6 +614,8 @@ def test_three_wrong_codes_and_the_sign_in_starts_again(site: Site, browser: Bro
     # Nothing started again by itself.
     assert simulated.provider.logins == 1
     log_in(browser, account)
+    # The next code is not asked for within a minute of the last.
+    site.wait(seconds=60)
     answer(browser, account, "0")
     assert answer(browser, account, "123456").headers["location"] == "/?notice=signed_in"
 
@@ -1983,6 +1986,7 @@ def test_a_send_that_is_tried_again_counts_again(
     # The first may or may not have gone out.
     assert counted(site, account) == 1
     provider.on_answer = result(CODE)
+    site.wait(seconds=60)
     page = browser.follow(answer(browser, account, "0"))
     assert counted(site, account) == 2 and len(provider.answers) == 2
     # The send that failed used up none of the tries for the code.
@@ -2023,6 +2027,8 @@ def test_the_instructions_show_the_command_to_copy(
     assert unescape(command) == COMMAND
     assert page.text.index('class="steps"') < page.text.index("<textarea")
     assert "<script>" not in page.text
+    style = (Path(signin.__file__).parent / "static" / "app.css").read_text("utf-8")
+    assert "-webkit-user-select: all;" in style
 
 
 def test_what_the_command_copies_signs_in(site: Site, browser: Browser) -> None:
@@ -2156,3 +2162,197 @@ def test_only_the_pasted_text_may_be_larger_than_other_forms(site: Site, browser
     assert post(answers, largest) != 413 and post(answers, largest + 1) == 413
     for path in (path_of(account), path_of(account) + "/another", "/households"):
         assert post(path, _BODY_LIMIT + 1) == 413
+
+
+# No second code at once, and what counts as one
+
+
+ADDRESS = Challenge(
+    "choice", "connector.simulated.choose_address", (("a", "Street 1"), ("b", "Street 2"))
+)
+MAY_ARRIVE = "A code may still arrive, but it cannot be used here."
+TOO_SOON = "less than a minute ago, so nothing was sent"
+
+
+def asked_where(browser: Browser, site: Site, provider: Scripted) -> str:
+    """A sign-in up to the question where to send the code."""
+    account = add_account(site)
+    provider.on_login = result(CHOICE)
+    browser.follow(log_in(browser, account))
+    return account
+
+
+@pytest.mark.parametrize("how", ["unavailable", "network", "timeout"])
+def test_no_second_code_follows_a_failed_send_at_once(
+    site: Site,
+    browser: Browser,
+    provider: Scripted,
+    monkeypatch: pytest.MonkeyPatch,
+    how: str,
+) -> None:
+    async def never(ctx: Context, reply: Reply) -> Session:
+        await asyncio.sleep(10)
+        return {}
+
+    account = asked_where(browser, site, provider)
+    if how == "timeout":
+        monkeypatch.setattr(signin, "TIME_LIMIT", timedelta(milliseconds=50))
+        provider.on_answer = never
+    else:
+        key = "network_error" if how == "network" else "http_status"
+        provider.on_answer = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, key))
+    text = part(browser.follow(answer(browser, account, "0")), "signin")
+    assert MAY_ARRIVE in text and "from 23 Dec 2026, 10:01" in text
+    provider.on_answer = result(CODE)
+    site.wait(seconds=59)
+    text = part(browser.follow(answer(browser, account, "0")), "signin")
+    assert TOO_SOON in text and "10:01" in text
+    assert len(provider.answers) == 1 and counted(site, account) == 1
+    site.wait(seconds=1)
+    page = browser.follow(answer(browser, account, "0"))
+    assert 'autocomplete="one-time-code"' in page.text
+    assert len(provider.answers) == 2 and counted(site, account) == 2
+
+
+def test_the_failed_send_is_explained_in_romanian_too(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = asked_where(browser, site, provider)
+    provider.on_answer = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error"))
+    answer(browser, account, "0")
+    text = part(browser.get(path_of(account), params={"lang": "ro"}), "signin")
+    assert "Un cod ar putea să ajungă totuși" in text and "10:01" in text
+
+
+@pytest.mark.parametrize("how", ["start_again", "other_session"])
+def test_a_new_sign_in_brings_no_second_code_at_once(
+    site: Site, browser: Browser, how: str
+) -> None:
+    connector = simulated(site, CODES)
+    account = to_the_code(site, browser)
+    if how == "start_again":
+        token = csrf_in(browser.get(path_of(account)))
+        browser.post(path_of(account) + "/restart", csrf_token=token)
+    else:
+        browser = site.browser()
+        browser.sign_in()
+    browser.follow(log_in(browser, account))
+    page = browser.follow(answer(browser, account, "0"))
+    assert TOO_SOON in part(page, "signin")
+    assert connector.provider.codes_sent == 1
+    site.wait(seconds=60)
+    browser.follow(answer(browser, account, "0"))
+    assert connector.provider.codes_sent == 2
+
+
+def test_the_question_for_the_address_is_never_counted_or_limited(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = asked_where(browser, site, provider)
+    provider.on_answer = result(CODE)
+    browser.follow(answer(browser, account, "0"))
+    provider.on_answer = result(ADDRESS)
+    browser.follow(answer(browser, account, "123456"))
+    provider.on_answer = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "http_status"))
+    text = part(browser.follow(answer(browser, account, "0")), "signin")
+    assert MAY_ARRIVE not in text
+    for _ in range(2):
+        site.services.runner.attempts.add(account)
+    provider.on_answer = result({"token": "new"})
+    done = answer(browser, account, "0")
+    assert done.headers["location"].startswith("/?notice=signed_in")
+    assert len(provider.answers) == 4 and counted(site, account) == 3
+
+
+def test_failed_sends_use_up_no_tries_for_the_code(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = asked_where(browser, site, provider)
+    provider.on_answer = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "http_status"))
+    for _ in range(2):
+        page = browser.follow(answer(browser, account, "0"))
+        assert "attempt" not in part(page, "signin").replace("sign in again", "")
+        site.wait(seconds=60)
+    provider.on_answer = result(CODE)
+    page = browser.follow(answer(browser, account, "0"))
+    assert "left" not in part(page, "signin")
+    provider.on_answer = result(REJECTED)
+    for left in ("2 attempts left", "1 attempt left"):
+        page = browser.follow(answer(browser, account, WRONG_CODE))
+        assert left in part(page, "signin")
+
+
+def test_a_third_failed_send_ends_the_sign_in(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = asked_where(browser, site, provider)
+    provider.on_answer = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "http_status"))
+    for _ in range(3):
+        page = browser.follow(answer(browser, account, "0"))
+        site.wait(seconds=60)
+    text = part(page, "signin")
+    assert "Start again" in text and MAY_ARRIVE in text
+    assert pending(site) == {} and len(provider.answers) == 3
+
+
+@pytest.mark.parametrize(
+    "first", [CODE, replace(ADDRESS, prompt_key="connector.simulated.choose_phone")]
+)
+def test_another_question_starts_with_all_its_tries(
+    site: Site, browser: Browser, provider: Scripted, first: Challenge
+) -> None:
+    account = add_account(site)
+    provider.on_login, provider.on_answer = result(first), result(ADDRESS)
+    browser.follow(log_in(browser, account))
+    page = browser.follow(answer(browser, account, "0"))
+    assert "Which address" in part(page, "signin")
+    assert "attempts left" not in part(page, "signin")
+
+
+def test_a_first_question_cannot_make_a_request(
+    site: Site, browser: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector = simulated(site, PASTE)
+
+    async def asks_the_provider(ctx: Context, credentials: Credentials) -> Challenge:
+        await ctx.http.post("https://simulated.invalid/login", json={})
+        return Challenge("paste", "connector.simulated.paste_tokens")
+
+    monkeypatch.setattr(connector, "login", asks_the_provider)
+    page = browser.get(path_of(add_account(site, PASTE)))
+    assert "unexpected" in part(page, "signin") and "<textarea" not in page.text
+    assert connector.provider.logins == 0
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"fields": ()},
+        {"keeps_credentials": False},
+    ],
+)
+def test_a_manifest_that_needs_the_owner_says_so(wrong: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="interactive_login"):
+        replace(Scripted.manifest, interactive_login=False, **wrong)
+    replace(Scripted.manifest, interactive_login=True, **wrong)
+
+
+def test_the_warning_after_failed_pastes_is_about_the_text(site: Site, browser: Browser) -> None:
+    account = add_account(site, PASTE)
+    for _ in range(2):
+        site.services.runner.attempts.add(account)
+        site.services.runner.attempts.fail(account)
+    text = part(browser.get(path_of(account)), "signin")
+    assert "may lock the account" in text and "password" not in text
+    assert "Copy the text again from the provider's site." in text
+
+
+def test_the_steps_are_shown_only_with_what_they_describe(site: Site, browser: Browser) -> None:
+    held, limited = add_account(site, PASTE), add_account(site, PASTE)
+    record(site, held, ErrorCategory.BLOCKED)
+    for _ in range(3):
+        site.services.runner.attempts.add(limited)
+    for account in (held, limited):
+        assert 'class="steps"' not in browser.get(path_of(account)).text
+    browser.follow(try_anyway(browser, held))
+    assert 'class="steps"' in browser.get(path_of(held)).text

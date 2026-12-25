@@ -293,7 +293,7 @@ class RealHostConnector(SimulatedConnector):
     def __init__(self) -> None:
         super().__init__()
         self.manifest = type(self.manifest)(
-            id="real", name="Real", hosts=frozenset({"ppcenergy.ro"}), fields=()
+            id="real", name="Real", hosts=frozenset({"ppcenergy.ro"}), fields=self.manifest.fields
         )
 
     @property

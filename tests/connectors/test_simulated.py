@@ -157,6 +157,21 @@ def test_the_paste_provider_asks_at_once_without_a_request() -> None:
     assert connector.manifest.fields == () and connector.manifest.instructions_key
 
 
+def test_the_contract_notices_a_choice_that_does_not_say_it_sends_a_code() -> None:
+    class Silent(SimulatedSmsConnector):
+        async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
+            choice = await super().login(ctx, credentials)
+            assert isinstance(choice, Challenge)
+            return replace(choice, sends_code=False)
+
+    class Broken(TestSimulatedSms):
+        def connector(self) -> Connector:
+            return Silent()
+
+    with pytest.raises(AssertionError, match="sends_code is missing"):
+        Broken().test_a_choice_that_sends_a_code_says_so()
+
+
 def harness_for(connector: SimulatedConnector) -> Harness:
     return Harness(connector, connector.provider.handle)
 

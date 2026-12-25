@@ -28,6 +28,7 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
+    Field,
     Manifest,
     Reply,
     Session,
@@ -410,7 +411,8 @@ class LocationHistory:
 class Provider:
     """Reports what the current step says."""
 
-    manifest = Manifest("scripted", "Scripted", frozenset({"scripted.invalid"}), ())
+    _FIELDS = (Field("username", "connector.simulated.username", secret=False),)
+    manifest = Manifest("scripted", "Scripted", frozenset({"scripted.invalid"}), _FIELDS)
     current: Check
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:

@@ -19,6 +19,7 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
+    Field,
     Manifest,
     Reply,
     Session,
@@ -81,7 +82,7 @@ class Scripted:
             id="scripted",
             name="Scripted",
             hosts=frozenset({"scripted.invalid"}),
-            fields=(),
+            fields=(Field("username", "connector.simulated.username", secret=False),),
             interactive_login=interactive,
         )
         self.calls: list[str] = []

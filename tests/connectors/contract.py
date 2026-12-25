@@ -210,6 +210,25 @@ class ConnectorContract:
         assert snapshot.complete
         assert any(location.bills for location in snapshot.locations)
 
+    def test_a_choice_that_sends_a_code_says_so(self) -> None:
+        harness = self._harness()
+        connector, answer = harness.connector, harness.connector.answer
+
+        async def watched(ctx: Context, challenge: Challenge, reply: str) -> Session | Challenge:
+            result = await answer(ctx, challenge, reply)
+            if challenge.kind == "choice" and isinstance(result, Challenge):
+                assert result.kind != "code" or challenge.sends_code, "sends_code is missing"
+            return result
+
+        setattr(connector, "answer", watched)  # noqa: B010
+        harness.run(lambda ctx: self.sign_in(connector, ctx, self.credentials()))
+
+    def test_a_sign_in_without_fields_starts_without_a_request(self) -> None:
+        harness = self._harness()
+        if not harness.connector.manifest.fields:
+            question = harness.run(lambda ctx: harness.connector.login(ctx, {}))
+            assert isinstance(question, Challenge) and harness.requests == []
+
     def test_wrong_password(self) -> None:
         harness = self._harness()
         with pytest.raises(ConnectorError) as caught:

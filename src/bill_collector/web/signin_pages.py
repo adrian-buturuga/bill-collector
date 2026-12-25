@@ -27,7 +27,7 @@ from bill_collector.web.present import (
     provider_name,
     whole_minute,
 )
-from bill_collector.web.signin import SignIns
+from bill_collector.web.signin import Pending, SignIns
 
 _LONGEST_VALUE = 1024
 # A character can take twelve bytes in a form, and the whole of it has to fit into a request;
@@ -158,6 +158,13 @@ async def _form(request: Request) -> dict[str, str]:
     return {name: value for name, value in form.items() if isinstance(value, str)}
 
 
+def _attempts_left(pending: Pending | None) -> int | None:
+    """The tries left at the question shown, once one has failed. Sending a code has none."""
+    if pending is None or pending.challenge.sends_code or not pending.failures:
+        return None
+    return pending.attempts_left
+
+
 def _page(
     request: Request,
     session: Admin,
@@ -193,7 +200,7 @@ def _page(
         resend=pending is not None and pending.sender is not None,
         instructions=manifest.instructions_key if manifest else None,
         keeps_credentials=manifest.keeps_credentials if manifest else True,
-        attempts_left=pending.attempts_left if pending and pending.failures else None,
+        attempts_left=_attempts_left(pending),
         step=pending.step if pending else signins.first_step(owner, account.id),
         note=texts,
         note_moment=note.moment if note else None,
