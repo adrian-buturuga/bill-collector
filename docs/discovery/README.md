@@ -95,6 +95,9 @@ and keep the computer awake; Ctrl+C stops it and keeps the file.
 - It stops if the provider refuses a request, says there were too many, or answers with bot
   protection or a captcha. It does not try to get around that. What it learned until then is
   still written.
+- If Digi refuses the sign-in and the script says its page has an invisible reCAPTCHA
+  (`invisible_captcha_seen` in the file), the refusal may be due to that and not to your
+  password. Do not run the script again.
 - Some Digi pages carry the mark of a protection service even when nothing is blocked: the
   script goes on only if the page holds the form, the address choice or the bills that this
   step expects, and notes `protection_mark_seen`.

@@ -97,6 +97,7 @@ class Facts:
 
     complete: bool = False
     captcha_asked: bool | None = None
+    invisible_captcha_seen: bool | None = None
     protection_mark_seen: bool = False
     steps: list[str] = field(default_factory=list)
     code_destinations: list[str] = field(default_factory=list)
@@ -227,11 +228,18 @@ def _own_site(page: Element) -> bool:
     )
 
 
+def _detail_title(page: Element) -> bool:
+    return bool(_TITLE.search(" ".join(" ".join(text.split()) for text in page.texts())))
+
+
 def _detail_text(page: Element) -> bool:
-    """The title of a bill's details, or a total with its value."""
-    texts = [" ".join(text.split()) for text in page.texts()]
-    total = _labelled(texts, "total")
-    return bool(_TITLE.search(" ".join(texts))) or any(c.isdigit() for c in total)
+    """The title of a bill's details, or a total with its value.
+
+    Any page header may show a total, so this only judges a page that has already been
+    found free of a captcha, a mark of bot protection and a sign-in form.
+    """
+    total = _labelled([" ".join(text.split()) for text in page.texts()], "total")
+    return _detail_title(page) or any(c.isdigit() for c in total)
 
 
 # What each step expects, also when the session or the code was not accepted.
@@ -242,7 +250,7 @@ _EXPECTED: dict[str, tuple[Callable[[Element], bool], ...]] = {
     ADDRESSES: (_login_form, _address_choice),
     CONFIRM: (_login_form, _address_choice),
     INVOICES: (_login_form, _bill_list),
-    DETAILS: (_login_form, _bill_details, _detail_text),
+    DETAILS: (_login_form, _bill_details, _detail_title),
 }
 
 
@@ -512,7 +520,7 @@ async def _read_details(
             headers={"X-Requested-With": "XMLHttpRequest"},
         )
         page = _page(found)
-        if _signed_out(page, paths, _bill_details, _detail_text):
+        if _signed_out(page, paths, _bill_details, _detail_title):
             raise StoppedError(Outcome.REFUSED)
         if recorder.calls[-1]["outcome"] is not Outcome.OK:
             facts.details_failed += 1
@@ -703,6 +711,7 @@ async def collect(recorder: Recorder) -> Facts:
     if recorder.challenged:
         facts.captcha_asked = True
     facts.protection_mark_seen = recorder.marked
+    facts.invisible_captcha_seen = recorder.unseen_captcha
     facts.complete = recorder.complete
     return facts
 

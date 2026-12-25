@@ -235,33 +235,60 @@ def _invisible(element: Element) -> bool:
     )
 
 
-def asks_captcha(page: Element) -> bool:
-    """A captcha the visitor has to solve, not only the script or the badge of one."""
-    widgets = ("g-recaptcha", "h-captcha", "cf-turnstile")
-    return any(
-        "data-sitekey" in element.attributes
-        or "captcha" in element.attributes.get("name", "").casefold()
-        or (element.tag == "iframe" and "captcha" in element.attributes.get("src", ""))
-        or any(widget in element.attributes.get("class", "").split() for widget in widgets)
-        for element in page.find_all()
-        if not _invisible(element)
+_WIDGETS = ("g-recaptcha", "h-captcha", "cf-turnstile")
+# On these, an id, class, name or source that names a captcha is one to be solved.
+_CHALLENGE_TAGS = ("img", "input", "iframe", "frame")
+
+
+def _captcha_element(element: Element) -> bool:
+    attributes = element.attributes
+    named = ["name"]
+    if element.tag in _CHALLENGE_TAGS:
+        named += ["id", "class", "src"]
+    return (
+        "data-sitekey" in attributes
+        or any("captcha" in attributes.get(key, "").casefold() for key in named)
+        or any(widget in attributes.get("class", "").split() for widget in _WIDGETS)
     )
 
 
+def asks_captcha(page: Element) -> bool:
+    """A captcha the visitor has to solve, not only the script or the badge of one."""
+    return any(_captcha_element(e) and not _invisible(e) for e in page.find_all())
+
+
+def has_invisible_captcha(page: Element) -> bool:
+    """A captcha that works unseen, and may refuse a script without saying so."""
+    for element in page.find_all():
+        if element.tag == "script":
+            source = element.attributes.get("src", "") + element.text
+            if "captcha" in source.casefold():
+                return True
+        elif _invisible(element) and _captcha_element(element):
+            return True
+    return False
+
+
 def reply_asks_captcha(reply: Any) -> bool:
-    """Whether a JSON reply asks for one: a key that says so, or a text that names it."""
+    """Whether a JSON reply asks for one: a key that says so, or a text that names it.
+
+    A reply that says it worked may well mention one; there only a key switched on counts.
+    """
+    worked = isinstance(reply, dict) and str(reply.get("success")).casefold() in ("true", "1")
     waiting = [reply]
     while waiting:
         value = waiting.pop()
         if isinstance(value, dict):
             for key, inner in value.items():
                 named = "captcha" in str(key).casefold()
-                if named and inner and str(inner).casefold() not in ("false", "0"):
+                said = str(inner).casefold()
+                asked = said in ("true", "1") if worked else inner and said not in ("false", "0")
+                if named and asked:
                     return True
                 waiting.append(inner)
         elif isinstance(value, list):
             waiting.extend(value)
-        elif isinstance(value, str) and "captcha" in value.casefold():
+        elif not worked and isinstance(value, str) and "captcha" in value.casefold():
             return True
     return False
 
@@ -368,6 +395,8 @@ class Recorder:
     marked: bool = False
     # Whether an unexpected page asked for a captcha.
     challenged: bool = False
+    # Whether a page carried a captcha that works unseen.
+    unseen_captcha: bool = False
     secrets: set[str] = field(default_factory=set, repr=False)
     received: set[str] = field(default_factory=set, repr=False)
     numbers: set[str] = field(default_factory=set, repr=False)
@@ -466,6 +495,8 @@ class Recorder:
     ) -> Outcome:
         """Note what a page showed, and let a missing one not stop a ``tolerant`` request."""
         status = response.status_code
+        if isinstance(payload, Element):
+            self.unseen_captcha |= has_invisible_captcha(payload)
         missing = 400 <= status < 500 and status not in (401, 403, 429)
         if outcome is Outcome.BOT_PROTECTION:
             page = isinstance(payload, Element)
@@ -657,6 +688,12 @@ def shown(path: Path) -> str:
 _INTRO = "It signs in once with your account and only reads; it never pays or submits anything."
 
 
+_UNSEEN_CAPTCHA_REFUSAL = (
+    "The provider refused the login. The page has an invisible reCAPTCHA, so the refusal\n"
+    "may be due to it and not to your password. Do not run this script again."
+)
+
+
 def _introduce(provider: Provider[Any], folder: Path) -> None:
     print(f"This script looks at how {provider.name} describes your bills.")
     print(provider.intro or _INTRO)
@@ -699,7 +736,10 @@ def _write(
     print()
     if outcome is not Outcome.OK:
         print(f"Stopped early: {outcome}.")
-        print(provider.explanations.get(outcome, _EXPLANATIONS[outcome]))
+        explanation = provider.explanations.get(outcome, _EXPLANATIONS[outcome])
+        if outcome is Outcome.LOGIN_REFUSED and recorder.unseen_captcha:
+            explanation = _UNSEEN_CAPTCHA_REFUSAL
+        print(explanation)
     checked = _checked(provider, recorder, build_report(provider, recorder, outcome, facts))
     if checked is None:
         print("The redaction check failed, so nothing was written. Please report this.")

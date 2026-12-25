@@ -1175,6 +1175,7 @@ def test_digi_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
     assert facts == {
         "complete": True,
         "captcha_asked": False,
+        "invisible_captcha_seen": True,
         "protection_mark_seen": False,
         "steps": ["two factor", "code sent", "code accepted", "address select", "account"],
         "code_destinations": ["sms", "sms", "email"],
@@ -2596,12 +2597,11 @@ def test_digi_a_bare_false_is_a_refusal(
     ],
     ids=["title", "total"],
 )
-@pytest.mark.parametrize("mark", ["", MARK], ids=["plain", "marked"])
 def test_digi_details_with_only_a_title_or_a_total(
-    start: Start, monkeypatch: pytest.MonkeyPatch, details: str, mark: str
+    start: Start, monkeypatch: pytest.MonkeyPatch, details: str
 ) -> None:
     typed(monkeypatch)
-    server = Digi(details=httpx.Response(200, html=details + mark))
+    server = Digi(details=httpx.Response(200, html=details))
     result = start(digi.PROVIDER, server)
     assert result.code == 0, result.terminal
     assert result.report["facts"]["details_current"]["checked"] == 1
@@ -2631,3 +2631,158 @@ def test_vodafone_stops_at_the_third_refusal(
     assert result.report["result"] == Outcome.REFUSED
     outcomes = [account["outcome"] for account in result.report["facts"]["accounts"]]
     assert outcomes[-1] == "refused"
+
+
+def test_digi_marked_details_with_a_title_go_on(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    details = "<h2>Factura DGI700800 din data de 15-12-2026</h2>" + MARK
+    result = start(digi.PROVIDER, Digi(details=httpx.Response(200, html=details)))
+    assert result.code == 0, result.terminal
+
+
+BASKET = "<header><div><span>Total</span><span>0 LEI</span></div></header>"
+
+
+@pytest.mark.parametrize(
+    ("body", "outcome"),
+    [
+        ('<div class="g-recaptcha" data-sitekey="6Lc"></div>', Outcome.BOT_PROTECTION),
+        (MARK, Outcome.BOT_PROTECTION),
+        (LOGIN_FORM, Outcome.REFUSED),
+    ],
+    ids=["captcha", "mark", "sign-in"],
+)
+def test_digi_a_total_does_not_make_a_page_bill_details(
+    start: Start, monkeypatch: pytest.MonkeyPatch, body: str, outcome: Outcome
+) -> None:
+    typed(monkeypatch)
+    server = Digi(details=page(OWN_LINK + BASKET + body))
+    result = start(digi.PROVIDER, server)
+    assert server.seen.count("POST /my-account/invoices/details") == 1
+    assert result.report["result"] == outcome
+    assert result.report["facts"]["details_current"]["checked"] == 0
+    assert_private(result)
+
+
+def bare(body: str) -> httpx.Response:
+    """A page without the captcha script that the other invented pages carry."""
+    return httpx.Response(200, html=f"<!DOCTYPE html><html><body>{body}</body></html>")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        CAPTCHA_SCRIPT,
+        BADGE,
+        '<input type="hidden" name="recaptcha_token" value="">',
+        '<button class="g-recaptcha" data-sitekey="6Lc">Intra</button>',
+        "<script>grecaptcha.execute()</script>",
+    ],
+    ids=["script", "badge", "hidden", "button", "inline"],
+)
+def test_digi_refused_login_beside_an_invisible_captcha(
+    start: Start, monkeypatch: pytest.MonkeyPatch, extra: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(login=bare(LOGIN_FORM + extra))
+    result = start(digi.PROVIDER, server)
+    assert result.report["result"] == Outcome.LOGIN_REFUSED
+    assert result.report["facts"]["captcha_asked"] is False
+    assert result.report["facts"]["invisible_captcha_seen"] is True
+    said = " ".join(result.terminal.split())
+    assert "may be due to it" in said
+    assert "Do not run this script again" in said
+    assert "check the email and password" not in said
+    assert_private(result)
+
+
+def test_digi_refused_login_without_any_captcha(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    plain = '<script src="/app.js"></script><input type="hidden" name="csrf" value="x">'
+    result = start(digi.PROVIDER, Digi(login=bare(LOGIN_FORM + plain)))
+    assert result.report["facts"]["invisible_captcha_seen"] is False
+    said = " ".join(result.terminal.split())
+    assert "check the email and password" in said
+    assert "may be due to it" not in said
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        '<img src="/captcha.php">',
+        '<img id="Captcha_image" src="/a.png">',
+        '<input type="text" class="form-captcha">',
+        '<input type="text" id="captcha">',
+        '<iframe name="x" id="captcha-frame"></iframe>',
+        '<frame src="/CAPTCHA">',
+    ],
+)
+def test_digi_a_captcha_element_on_an_unexpected_page_stops(
+    start: Start, monkeypatch: pytest.MonkeyPatch, element: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{"GET /auth/address-select": page(OWN_LINK + element)})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == "GET /auth/address-select"
+    assert result.report["result"] == Outcome.BOT_PROTECTION
+    assert result.report["facts"]["captcha_asked"] is True
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        '<input type="hidden" id="captcha-token">',
+        '<img class="grecaptcha-badge captcha" src="/a.png">',
+        '<iframe src="https://www.google.com/recaptcha/api2/anchor?size=invisible"></iframe>',
+        '<div class="captcha-note">Gata</div>',
+    ],
+)
+def test_digi_an_invisible_captcha_element_is_no_request(
+    start: Start, monkeypatch: pytest.MonkeyPatch, element: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{"GET /auth/address-select": page(OWN_LINK + element)})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+
+
+@pytest.mark.parametrize("step", ACTIONS[1:])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"success": True, "message": "protected by reCAPTCHA"},
+        {"success": True, "recaptchaSiteKey": "6Lc-site-key"},
+        {"success": True, "captcha": {"required": False}},
+        {"success": "true", "captchaProvider": "google", "errors": ["captcha"]},
+    ],
+)
+def test_digi_a_successful_reply_that_only_mentions_a_captcha_goes_on(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str, reply: Any
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{step: httpx.Response(200, json=reply)})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert result.report["facts"]["captcha_asked"] is False
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"success": True, "captcha": True},
+        {"success": True, "captchaRequired": 1},
+        {"success": True, "data": [{"showCaptcha": "true"}]},
+    ],
+)
+def test_digi_a_successful_reply_with_a_captcha_switch_stops(
+    start: Start, monkeypatch: pytest.MonkeyPatch, reply: Any
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{ACTIONS[1]: httpx.Response(200, json=reply)})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == ACTIONS[1]
+    assert result.report["result"] == Outcome.BOT_PROTECTION
