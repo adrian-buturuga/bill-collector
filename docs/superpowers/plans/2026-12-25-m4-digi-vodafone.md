@@ -39,7 +39,7 @@
 **Files:**
 - Create: `tools/discovery/digi.py`, `tools/discovery/vodafone.py`, `src/bill_collector/connectors/pages.py` (the parser only)
 - Modify: `tools/discovery/common.py`, `tools/discovery/shape.py`, `docs/discovery/README.md`, `THIRD_PARTY_NOTICES.md`
-- Test: `tests/tools/test_discovery.py`, `tests/connectors/test_pages.py`
+- Test: `tests/tools/test_discovery.py`, `tests/connectors/test_page_reader.py`
 
 **Interfaces:**
 - Produces: `discovery-output/digi-<date>.json`, `discovery-output/vodafone-<date>.json`, with the redaction rules of M1: field names, types, counts, yes/no facts and known status words only. For pages: tag names, class names and attribute names of the bill lists, never text or values.
@@ -73,10 +73,10 @@ Tasks 3 to 5 go on meanwhile.
 **Files:**
 - Create: `src/bill_collector/storage/migrations/versions/0005_login_attempts.py`
 - Modify: `src/bill_collector/connectors/{base,http,pages}.py`, `src/bill_collector/{attempts,runner,cli}.py`, `src/bill_collector/storage/{tables,repo}.py`, `tests/connectors/contract.py`
-- Test: `tests/connectors/test_pages.py`, `tests/connectors/test_http.py`, `tests/test_attempts.py`, `tests/storage/test_repo.py`
+- Test: `tests/connectors/test_page_reader.py`, `tests/connectors/test_http.py`, `tests/test_attempts.py`, `tests/storage/test_repo.py`
 
 **Interfaces:**
-- `send(..., own_page: Callable[[str], bool] | None = None)`: a page for which it is true is the provider's own, even if it contains the word captcha. Marks of Imperva and Cloudflare still mean `BLOCKED`.
+- `send(..., own_page: Callable[[str], bool] | None = None)`: a page for which it is true is the one this step expects, recognised by its parsed structure and never by words in its text; it is accepted even if it contains the word captcha or a mark of Imperva or Cloudflare. Every other page with one of these is `BLOCKED`.
 - `pages.cookies(client) -> list[dict]` and `pages.restore(client, cookies, hosts)`: name, value, domain, path, expiry; a cookie for another host is dropped.
 - `Attempts(clock, repo)`: the count survives a restart. Table `login_attempt`: `account_id`, `at`, `failed`; rows older than 24 hours are deleted.
 
