@@ -1207,6 +1207,10 @@ def test_digi_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
         "date_formats": ["str:date(dd-mm-yyyy)"],
         "addresses": 2,
         "address_keys": ["made from the address"],
+        "send_reply_json": True,
+        "check_reply_json": True,
+        "confirm_reply_json": None,
+        "details_failed": 0,
     }
     assert cookies == [
         {"name": "DIGI_SESSID", "lifetime_days": None},
@@ -1268,7 +1272,10 @@ def test_digi_single_phone_from_a_hidden_field_still_needs_a_choice(
     ("answer", "outcome"),
     [
         (httpx.Response(200, json={"success": False, "message": "Ioana"}), Outcome.CODE_REFUSED),
-        (httpx.Response(403, json={"message": "Ioana"}), Outcome.REFUSED),
+        (httpx.Response(403, json={"message": "Ioana"}), Outcome.CODE_REFUSED),
+        (httpx.Response(401, json={}), Outcome.CODE_REFUSED),
+        (httpx.Response(400, json={"success": False}), Outcome.CODE_REFUSED),
+        (httpx.Response(422, text="Ioana"), Outcome.CODE_REFUSED),
         (httpx.Response(500, json={}), Outcome.HTTP_ERROR),
     ],
 )
@@ -1706,9 +1713,13 @@ def test_vodafone_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> Non
         "found_in_contact_roles_only": 1,
         "found_in_both": 1,
         "roles_with_unknown_class": 1,
+        "renewal_returned_refresh_token": True,
         "accounts_read": 2,
         "accounts_refused": 0,
-        "bills_per_account": [2, 2],
+        "accounts": [
+            {"found_in": "both", "outcome": "ok", "bills": 2},
+            {"found_in": "contact roles", "outcome": "ok", "bills": 2},
+        ],
         "units": ["RON"],
         "status_words": ["paid", "str:unrecognised-status", "unpaid"],
         "left_to_pay_agrees_with_status": 2,
@@ -1836,9 +1847,11 @@ def test_vodafone_refused_renewal_is_not_repeated(
     assert_private(result)
 
 
-def test_vodafone_one_token_in_the_answer(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vodafone_no_access_token_in_the_answer(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
     paste(monkeypatch, TOKENS + "\r")
-    server = Vodafone(shopcbuweb=httpx.Response(200, json={"accessToken": VF_ACCESS_2}))
+    server = Vodafone(shopcbuweb=httpx.Response(200, json={"refreshToken": VF_REFRESH_2}))
     result = start(vodafone.PROVIDER, server)
     assert server.seen == ["shopcbuweb"]
     assert result.report["result"] == Outcome.NOT_UNDERSTOOD
@@ -1853,7 +1866,8 @@ def test_vodafone_a_refused_account_is_recorded_and_the_others_read(
     assert server.seen[-1] == f"customerBill{BAN_2}"
     facts = result.report["facts"]
     assert (facts["accounts_refused"], facts["accounts_read"]) == (1, 1)
-    assert facts["bills_per_account"] == [None, 2]
+    assert facts["accounts"][0] == {"found_in": "both", "outcome": "refused", "bills": None}
+    assert facts["accounts"][1]["bills"] == 2
     assert facts["complete"] is False
     assert result.report["requests"][3]["outcome"] == Outcome.REFUSED
     assert_private(result)
@@ -1937,6 +1951,9 @@ def test_vodafone_how_long_interrupted_keeps_the_file(
         ("1234567", "<id>"),
         ("Ionescu_123", "<key>"),
         ("x" * 50, "<key>"),
+        ("user_a1b2c3", "user"),
+        ("sess-ab12", "sess"),
+        ("visid_incap_2413658", "visid_incap"),
     ],
 )
 def test_cookie_names(name: str, shown: str) -> None:
@@ -1971,5 +1988,481 @@ def test_the_last_check_stops_data_in_an_outline(
     typed(monkeypatch)
     monkeypatch.setattr(digi, "page_name", lambda name: value)
     result = start(digi.PROVIDER, Digi())
+    assert value.casefold() not in str(result.text).casefold() + result.terminal.casefold()
+    assert result.report["facts"]["left_out"] == ["outlines"]
+    assert "outlines" not in result.report["facts"]
+    assert result.report["facts"]["current_rows"] == 1
+    assert "Left out" in result.terminal
+
+
+# --- Plausible replies that must not cost the run ---
+
+
+def two_fa(value: str) -> str:
+    return (
+        '<form><input type="hidden" name="has-email" value="1">'
+        '<input type="hidden" name="step" value="0">'
+        '<select name="form-my-account-2fa-send-phone">'
+        '<option value="0">Alege numarul</option><option value="">-</option>'
+        f'<option value="{value}">0721 *** 111</option></select></form>'
+    )
+
+
+def radio(value: str) -> str:
+    return (
+        f'<form><input type="radio" name="address" id="a1" value="{value}">'
+        '<label for="a1">Strada Înfrățirii 7</label></form>'
+    )
+
+
+@pytest.mark.parametrize("value", ["1", "12", "0", "true"])
+def test_digi_short_page_values_do_not_block_the_file(
+    start: Start, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(
+        **{"GET /auth/2fa": page(two_fa("12")), "GET /auth/address-select": page(radio(value))}
+    )
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert result.report["facts"]["code_destinations"] == ["sms"]
+    assert "left_out" not in result.report["facts"]
+    assert form_of(server.requests[2])["phone"] == ["12"]
+
+
+@pytest.mark.parametrize("value", ["1", "12"])
+def test_digi_short_phone_values(start: Start, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    typed(monkeypatch)
+    server = Digi(**{"GET /auth/2fa": page(two_fa(value))})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert "left_out" not in result.report["facts"]
+
+
+@pytest.mark.parametrize(
+    "cookie",
+    [
+        "ak_bmsc=0123456789Ak~zz; Path=/",
+        "page=my-account; Path=/",
+        "first=1; Path=/",
+        "bm_sv=my-account-tbl-row; Path=/",
+    ],
+)
+def test_digi_cookies_do_not_block_the_file(
+    start: Start, monkeypatch: pytest.MonkeyPatch, cookie: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi()
+    server.answers["GET /auth/2fa"] = page(TWO_FA, cookies=(cookie, "Ak=abcdefgh12; Path=/"))
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert "left_out" not in result.report["facts"]
+    assert result.report["facts"]["cookies"]
+
+
+def test_digi_a_cookie_value_in_the_file_drops_only_that_part(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    # A session value that happens to be a word of the outline and not of the vocabulary.
+    monkeypatch.setattr(digi, "page_name", lambda name: "zzsessionvaluezz")
+    server = Digi()
+    server.answers["GET /auth/2fa"] = page(TWO_FA, cookies=("a=zzsessionvaluezz; Path=/",))
+    result = start(digi.PROVIDER, server)
+    assert result.report["facts"]["left_out"] == ["outlines"]
+    assert "zzsessionvaluezz" not in str(result.text)
+    assert result.report["facts"]["cookies"]
+
+
+def test_digi_nothing_is_written_when_the_rest_fails_too(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "status")
+    result = start(digi.PROVIDER, Digi())
     assert result.text is None
     assert "redaction check failed" in result.terminal
+
+
+WIDGET_PAGE = (
+    '<a href="/my-account">Contul meu</a><div class="g-recaptcha" data-sitekey="6Lc"></div>'
+)
+STEPS = [
+    "POST /auth/login",
+    "GET /auth/2fa",
+    "POST /api-post-2fa-send-code",
+    "POST /api-post-2fa-validate-code",
+    "GET /auth/address-select",
+    "POST /store/address-confirm-existing",
+    "GET /my-account/invoices",
+    "POST /my-account/invoices/details",
+]
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_digi_a_captcha_widget_on_an_unexpected_page_stops(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{step: page(WIDGET_PAGE)})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == step
+    assert result.report["result"] == Outcome.BOT_PROTECTION
+    assert result.report["facts"]["captcha_asked"] is True
+
+
+def test_digi_a_captcha_widget_beside_the_expected_form_goes_on(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{"GET /auth/2fa": page(TWO_FA + WIDGET_PAGE)})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+
+
+def test_digi_an_unknown_home_page_after_the_password_passes(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    server = Digi(login=redirect("/"))
+    server.answers["GET /"] = page("<h1>Salut</h1>")
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert "POST /api-post-2fa-send-code" not in server.seen
+
+
+HEADER_ONLY = (
+    '<header><a href="/my-account">Contul meu</a></header><main class="ionescu">Ioana</main>'
+)
+
+
+@pytest.mark.parametrize("step", ["GET /my-account/invoices", "POST /my-account/invoices/details"])
+@pytest.mark.parametrize(
+    "answer",
+    [page(HEADER_ONLY), httpx.Response(200, json={"data": []}), httpx.Response(200, text="")],
+)
+def test_digi_an_unknown_bills_page_is_not_a_success(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str, answer: httpx.Response
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{step: answer})
+    result = start(digi.PROVIDER, server)
+    assert server.seen.count(step) == 1
+    assert (result.code, result.report["result"]) == (1, Outcome.NOT_UNDERSTOOD)
+    assert "unrecognised" in result.report["facts"]["outlines"]
+    assert_private(result)
+
+
+def test_digi_an_empty_list_of_bills_needs_its_configuration(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    empty = '<script id="client-invoices-cfg" type="application/json">[]</script>'
+    server = Digi(**{"GET /my-account/invoices": page(empty)})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert result.report["facts"]["current_rows"] == 0
+
+
+REPLIES = [
+    ("OK", False),
+    ("1", True),
+    ("true", True),
+    ('"ok"', True),
+    ("<p>Codul a fost trimis</p>", False),
+    ("{broken", False),
+    ('<script src="https://www.google.com/recaptcha/api.js"></script><p>Gata</p>', False),
+    ("", None),
+    ("null", None),
+]
+
+
+@pytest.mark.parametrize(("body", "was_json"), REPLIES)
+def test_digi_any_successful_reply_to_the_actions_goes_on(
+    start: Start, monkeypatch: pytest.MonkeyPatch, body: str, was_json: bool | None
+) -> None:
+    typed(monkeypatch)
+
+    def answer() -> httpx.Response:
+        return httpx.Response(200, html=body)
+
+    server = Digi(
+        api_post_2fa_send_code=answer(),
+        api_post_2fa_validate_code=answer(),
+        address_confirm_existing=answer(),
+    )
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    facts = result.report["facts"]
+    keys = ("send_reply_json", "check_reply_json", "confirm_reply_json")
+    assert [facts[key] for key in keys] == [was_json] * 3
+    assert_private(result)
+
+
+@pytest.mark.parametrize(
+    "step",
+    ["POST /api-post-2fa-send-code", "POST /store/address-confirm-existing"],
+)
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        (page(LOGIN_FORM), Outcome.REFUSED),
+        (redirect("/auth/login"), Outcome.REFUSED),
+        (httpx.Response(200, json={"success": False}), Outcome.PROVIDER_ERROR),
+        (httpx.Response(200, json={"success": "false"}), Outcome.PROVIDER_ERROR),
+    ],
+)
+def test_digi_actions_that_are_refused(
+    start: Start,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    answer: httpx.Response,
+    outcome: Outcome,
+) -> None:
+    prompts = typed(monkeypatch)
+    server = Digi(**{step: answer})
+    server.answers["GET /auth/login"] = page(LOGIN_FORM)
+    result = start(digi.PROVIDER, server)
+    assert result.report["result"] == outcome
+    if "send-code" in step:
+        assert not [p for p in prompts if "code you received" in p]
+        assert "no code was sent" in result.terminal
+
+
+def test_digi_no_false_code_question_on_the_home_page(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts = typed(monkeypatch)
+    home = (
+        f'<p>Primesti un SMS</p><a href="/x?id={PHONE_HASH}">x</a>'
+        '<input type="hidden" name="newsletter-mail" value="1">'
+    )
+    server = Digi(login=redirect("/"))
+    server.answers["GET /"] = page(home)
+    result = start(digi.PROVIDER, server)
+    assert len(prompts) == 1
+    assert result.report["facts"]["code_destinations"] == []
+
+
+def test_digi_phone_code_word_beside_a_phone_field_in_a_script(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    script = f"<script>send({{phone: '{PHONE_HASH}'}})</script><a href='/x?{MAIL_HASH}'>x</a>"
+    server = Digi(**{"GET /auth/2fa": page(script)})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert form_of(server.requests[2])["phone"] == [PHONE_HASH]
+
+
+def test_digi_spaces_in_the_typed_code(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+    typed(monkeypatch, code="493 817")
+    server = Digi()
+    assert start(digi.PROVIDER, server).code == 0
+    assert form_of(server.requests[3])["code"] == [SMS_CODE]
+
+
+@pytest.mark.parametrize("step", ["GET /auth/address-select", "POST /my-account/invoices/details"])
+def test_digi_a_missing_page_that_is_not_needed_does_not_end_the_run(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{step: page("<p>404</p>", status=404)})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == "POST /my-account/invoices/details"
+    facts = result.report["facts"]
+    assert facts["current_rows"] == 1
+    assert facts["details_failed"] == (4 if "details" in step else 0)
+    assert facts["complete"] is False
+    assert_private(result)
+
+
+def test_digi_address_choice_without_labels(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+    typed(monkeypatch)
+    choice = '<input type="radio" name="address" value="987654">'
+    server = Digi(**{"GET /auth/address-select": page(choice)})
+    result = start(digi.PROVIDER, server)
+    assert "POST /store/address-confirm-existing" in server.seen
+    assert result.code == 0, result.terminal
+
+
+@pytest.mark.parametrize("provider", ["digi", "vodafone"])
+def test_an_error_of_the_script_keeps_what_was_learned(
+    start: Start, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    def broken(*arguments: Any) -> None:
+        raise KeyError("Ioana")
+
+    if provider == "digi":
+        typed(monkeypatch)
+        monkeypatch.setattr(digi, "_compare", broken)
+        result = start(digi.PROVIDER, Digi())
+        assert result.report["facts"]["current_rows"] == 1
+    else:
+        paste(monkeypatch, TOKENS + "\r")
+        monkeypatch.setattr(vodafone, "_read_bill", broken)
+        result = start(vodafone.PROVIDER, Vodafone())
+        assert result.report["facts"]["billing_accounts"] == 2
+    assert (result.code, result.report["result"]) == (1, Outcome.NOT_UNDERSTOOD)
+    assert "KeyError" in result.terminal
+    assert_private(result)
+
+
+# --- Vodafone ---
+
+
+@pytest.mark.parametrize(
+    ("answer", "outcome", "bills"),
+    [
+        (httpx.Response(200, json=None), "ok", 0),
+        (httpx.Response(200, content=b""), "ok", 0),
+        (httpx.Response(204), "ok", 0),
+        (httpx.Response(404, json={"message": "Ioana"}), "http error", None),
+        (httpx.Response(404, html="<html><body>Ioana</body></html>"), "http error", None),
+        (httpx.Response(400, json={"error": True}), "provider reported an error", None),
+        (httpx.Response(200, json={"bills": []}), "answer not understood", None),
+        (httpx.Response(200, content=b"Ioana"), "answer not understood", None),
+    ],
+)
+def test_vodafone_one_account_does_not_end_the_run(
+    start: Start,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: httpx.Response,
+    outcome: str,
+    bills: int | None,
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    server = Vodafone(**{f"customerBill{BAN_1}": answer})
+    result = start(vodafone.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert server.seen[-1] == f"customerBill{BAN_2}"
+    facts = result.report["facts"]
+    assert facts["accounts"][0] == {"found_in": "both", "outcome": outcome, "bills": bills}
+    assert facts["accounts"][1]["bills"] == 2
+    assert_private(result)
+
+
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        (httpx.Response(429, json={}), Outcome.TOO_MANY),
+        (httpx.Response(500, json={}), Outcome.HTTP_ERROR),
+        (httpx.Response(503, html="<html></html>"), Outcome.WEB_PAGE),
+        (html(IMPERVA, 404), Outcome.BOT_PROTECTION),
+    ],
+)
+def test_vodafone_what_still_ends_the_run(
+    start: Start, monkeypatch: pytest.MonkeyPatch, answer: httpx.Response, outcome: Outcome
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    server = Vodafone(**{f"customerBill{BAN_1}": answer})
+    result = start(vodafone.PROVIDER, server)
+    assert server.seen[-1] == f"customerBill{BAN_1}"
+    assert result.report["result"] == outcome
+
+
+@pytest.mark.parametrize("name", ["contact-roles", "userinfo"])
+@pytest.mark.parametrize("status", [403, 404])
+def test_vodafone_one_source_of_accounts_is_enough(
+    start: Start, monkeypatch: pytest.MonkeyPatch, name: str, status: int
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    server = Vodafone(**{name: httpx.Response(status, json={"message": "Ioana"})})
+    result = start(vodafone.PROVIDER, server)
+    facts = result.report["facts"]
+    assert f"customerBill{BAN_1}" in server.seen
+    assert facts["accounts"][0]["bills"] == 2
+    assert facts["billing_accounts"] == (1 if name == "contact-roles" else 2)
+    assert facts["complete"] is False
+    assert_private(result)
+
+
+@pytest.mark.parametrize("status", [{"code": "Ioana"}, ["Ioana"], None, 7, True])
+def test_vodafone_a_status_that_is_not_text(
+    start: Start, monkeypatch: pytest.MonkeyPatch, status: Any
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    server = Vodafone()
+    server.bills[BAN_1] = [vf_bill("paid", 0) | {"paymentStatus": status}]
+    result = start(vodafone.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert "left_out" not in result.report["facts"]
+    assert_private(result)
+
+
+def test_vodafone_a_number_that_is_also_received_drops_only_that_fact(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    server = Vodafone()
+    server.bills[BAN_1] = [vf_bill("paid", 0) | {"billNo": "1440"}]
+    result = start(vodafone.PROVIDER, server)
+    facts = result.report["facts"]
+    assert facts["left_out"] == ["refresh_token_minutes"]
+    assert facts["access_token_minutes"] == 30
+    assert result.report["shapes"]
+
+
+def test_vodafone_a_renewal_without_a_new_refresh_token_still_reads(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    server = Vodafone(shopcbuweb=httpx.Response(200, json={"accessToken": VF_ACCESS_2}))
+    result = start(vodafone.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert result.report["facts"]["renewal_returned_refresh_token"] is False
+    assert result.report["facts"]["accounts_read"] == 2
+    assert_private(result)
+
+
+def test_vodafone_control_characters_in_the_paste_are_ignored(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paste(monkeypatch, "\x16" + TOKENS[:5] + "\x16\x00" + TOKENS[5:] + "\x16\r")
+    server = Vodafone()
+    assert start(vodafone.PROVIDER, server).code == 0
+    assert json.loads(server.requests[0].content) == json.loads(TOKENS)
+
+
+def test_vodafone_an_error_while_waiting_does_not_deny_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+
+    async def pause(seconds: float) -> None:
+        if seconds > 1:
+            raise RuntimeError("Ioana")
+
+    transport = httpx.MockTransport(Vodafone())
+    code = run(vodafone.with_how_long(), transport=transport, pause=pause, folder=tmp_path)
+    out = capfd.readouterr().out
+    assert code == 1
+    assert len(list(tmp_path.iterdir())) == 1
+    assert "RuntimeError" in out and "The result file stays" in out
+    assert "No result was written" not in out and "Ioana" not in out
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "POST /api-post-2fa-send-code",
+        "GET /my-account/invoices",
+        "POST /my-account/invoices/details",
+    ],
+)
+def test_digi_an_expected_page_with_a_hidden_sign_in_box_goes_on(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi()
+    box = '<div hidden><input type="password" name="signin-input-password"></div>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = server(request)
+        if f"{request.method} {request.url.path}" != step:
+            return answer
+        content = TWO_FA if "send-code" in step else answer.text
+        return httpx.Response(200, html=content + box)
+
+    result = start(digi.PROVIDER, handler)
+    assert result.code == 0, result.terminal

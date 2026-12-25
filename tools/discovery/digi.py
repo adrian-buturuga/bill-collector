@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 from common import Outcome, Provider, Recorder, Redirect, StoppedError, UnreadableError
-from common import amount, cookie_name, prompt, run, text_of
+from common import amount, asks_captcha, attempt, cookie_name, prompt, run, text_of
 from shape import OTHER_KEY, PAGE_TAGS, STATUS_FIELDS, page_name, shape, words
 
 from bill_collector.connectors.pages import Element, PageError, parse
@@ -51,18 +51,12 @@ _FORM = "application/x-www-form-urlencoded; charset=UTF-8"
 _FOLLOW_ALL = frozenset({LOGIN, INVOICES, DETAILS})
 _MAX_REDIRECTS = 5
 _ARCHIVED_CHECKED = 3
-# Something that Digi's own pages have; a challenge from bot protection has none of it.
-_OWN_MARKS = (
-    "signin-input",
-    "my-account",
-    "myaccount2fa",
-    "2fa",
-    "address-",
-    "client-invoices",
-    "data-invoice",
-    "factura",
-    "popup-content",
-)
+# Answers to an address step or for one bill that do not end the run.
+_MISSING = (404, 405, 410)
+_MAY_BE_MISSING = frozenset({ADDRESSES, CONFIRM, DETAILS})
+# Values of options and hidden fields that are flags or placeholders, not destinations.
+_NO_VALUE = frozenset({"", "0", "-1"})
+_FLAGS = _NO_VALUE | {"1", "true", "false"}
 _PHONE_SELECTS = frozenset(
     {
         "form-my-account-2fa-send-phone",
@@ -72,6 +66,10 @@ _PHONE_SELECTS = frozenset(
     }
 )
 _HASH = re.compile(r"\b[a-f0-9]{32}\b", re.IGNORECASE)
+_NEAR_PHONE = re.compile(
+    r"(?:phone|form-phone-number-confirm|phone-number-confirm)[^a-f0-9]{0,40}([a-f0-9]{32})",
+    re.IGNORECASE,
+)
 _TITLE = re.compile(r"Factura ([^<]{1,60}?) din data de ([0-9./-]{6,10})", re.IGNORECASE)
 
 
@@ -117,6 +115,11 @@ class Facts:
     date_formats: list[str] = field(default_factory=list)
     addresses: int | None = None
     address_keys: list[str] = field(default_factory=list)
+    # Whether the replies to the three actions were JSON; ``None`` for no body.
+    send_reply_json: bool | None = None
+    check_reply_json: bool | None = None
+    confirm_reply_json: bool | None = None
+    details_failed: int = 0
     cookies: list[CookieFact] = field(default_factory=list)
     outlines: dict[str, list[Any]] = field(default_factory=dict)
 
@@ -144,21 +147,19 @@ class _Row:
 
 
 def read_reply(body: bytes) -> tuple[Any, bool]:
-    """A JSON reply or a page, and whether the reply says that it did not work."""
+    """A JSON reply or else a page, and whether the reply says that it did not work."""
     text = body.decode("utf-8", errors="replace").removeprefix("\ufeff")
     if not text.strip():
         return None, False
     try:
-        if text.lstrip().startswith(("{", "[")):
-            data = json.loads(text)
-            return data, isinstance(data, dict) and not data.get("success", True)
-        return parse(text), False
-    except (PageError, ValueError, RecursionError):
-        raise UnreadableError from None
-
-
-def _own_page(body: str) -> bool:
-    return not body.lstrip().startswith(("{", "[")) and any(mark in body for mark in _OWN_MARKS)
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        try:
+            return parse(text), False
+        except PageError:
+            raise UnreadableError from None
+    success = data.get("success", True) if isinstance(data, dict) else True
+    return data, not success or str(success).casefold() in ("false", "0")
 
 
 def _step(path: str) -> str:
@@ -218,10 +219,10 @@ def _bill_details(page: Element) -> bool:
 # What each step expects, also when the session or the code was not accepted.
 _EXPECTED: dict[str, tuple[Callable[[Element], bool], ...]] = {
     LOGIN: (_login_form, _code_form, _address_choice, _bill_list),
-    SEND: (_code_form,),
+    SEND: (_login_form, _code_form),
     CHECK: (_login_form, _code_form, _address_choice),
     ADDRESSES: (_login_form, _address_choice),
-    CONFIRM: (_address_choice,),
+    CONFIRM: (_login_form, _address_choice),
     INVOICES: (_login_form, _bill_list),
     DETAILS: (_login_form, _bill_details),
 }
@@ -243,7 +244,8 @@ async def _visit(
     """Make a request and follow its redirects, one at a time.
 
     Returns the answer and the paths that were redirected to. A redirect that is not followed
-    gives no answer, only its path. Anything that did not work stops the run.
+    gives no answer, only its path, and neither does a missing page that the run can do
+    without. Anything else that did not work stops the run.
     """
     paths: list[str] = []
     for _ in range(_MAX_REDIRECTS + 1):
@@ -254,12 +256,14 @@ async def _visit(
             url,
             reader=read_reply,
             login=login,
-            own_page=_own_page,
             recognised=_recognised(operation),
             headers=headers | request.get("headers", {}),
             **{key: value for key, value in request.items() if key != "headers"},
         )
-        outcome = recorder.calls[-1]["outcome"]
+        outcome, status = recorder.calls[-1]["outcome"], recorder.calls[-1]["http_status"]
+        missing = outcome is Outcome.HTTP_ERROR and status in _MISSING
+        if missing and operation in _MAY_BE_MISSING:
+            return None, paths
         if outcome is not Outcome.OK:
             raise StoppedError(outcome)
         if not isinstance(found, Redirect):
@@ -286,54 +290,41 @@ def _is_login_page(page: Element) -> bool:
     return bool(page.find_all("input", name="signin-input-password"))
 
 
-def _asks_captcha(page: Element) -> bool:
-    """A captcha the visitor has to solve, not only the script of one."""
-    widgets = ("g-recaptcha", "h-captcha", "cf-turnstile")
-    return any(
-        "data-sitekey" in element.attributes
-        or "captcha" in element.attributes.get("name", "").casefold()
-        or any(widget in element.attributes.get("class", "").split() for widget in widgets)
-        for element in page.find_all()
-        if element.tag != "script"
-    )
-
-
 def _destinations(page: Element) -> list[_Destination]:
+    """Where the code page offers to send a code."""
     hidden = page.find_all("input", type="hidden")
     phones: dict[str, _Destination] = {}
     for select in page.find_all("select"):
         if {select.attributes.get("name"), select.attributes.get("id")} & _PHONE_SELECTS:
             for option in select.find_all("option"):
                 value = option.attributes.get("value", "").strip()
-                if value and _text(option):
+                disabled = "disabled" in option.attributes
+                if value not in _NO_VALUE and not disabled and _text(option):
                     phones[value] = _Destination("sms", "phone", value, _text(option))
-    if not phones:
-        value = _hidden_phone(page, hidden)
-        if value:
-            phones[value] = _Destination("sms", "phone", value)
+    if not phones and (value := _hidden_phone(page, hidden)):
+        phones[value] = _Destination("sms", "phone", value)
     mails = [
         _Destination("email", element.attributes["name"], element.attributes["value"])
         for element in hidden
         if "mail" in element.attributes.get("name", "").casefold()
-        and element.attributes.get("value")
+        and element.attributes.get("value", "") not in _FLAGS
     ]
     return [*phones.values(), *mails[:1]]
 
 
 def _hidden_phone(page: Element, hidden: list[Element]) -> str:
-    """The phone's code word from a hidden field, or else the only one near the word "sms"."""
+    """The phone's code word from a hidden field, or else one written beside a phone field."""
     for element in hidden:
         name = element.attributes.get("name", "").casefold()
         value = element.attributes.get("value", "")
         if ("phone" in name or "telefon" in name) and _HASH.fullmatch(value):
             return value
-    elements = list(page.iter())
-    everything = " ".join(
-        text for e in elements for text in (e.text, e.tail, *e.attributes.values())
-    )
-    found = set(_HASH.findall(everything))
-    mail = any("mail" in e.attributes.get("name", "").casefold() for e in hidden)
-    return found.pop() if len(found) == 1 and not mail and "sms" in everything.casefold() else ""
+    for element in page.iter():
+        attributes = " ".join(f"{key}={value}" for key, value in element.attributes.items())
+        for text in (attributes, element.text):
+            if found := _NEAR_PHONE.search(text):
+                return found.group(1)
+    return ""
 
 
 def _offer(number: int, place: _Destination) -> str:
@@ -344,13 +335,13 @@ def _offer(number: int, place: _Destination) -> str:
     return f"  {number}) text message to the number{ending}"
 
 
-def _radios(page: Element) -> list[tuple[str, str]]:
-    labels = {e.attributes.get("for"): _text(e) for e in page.find_all("label")}
-    return [
-        (radio.attributes["value"], labels[radio.attributes.get("id")])
-        for radio in page.find_all("input", type="radio")
-        if radio.attributes.get("value") and labels.get(radio.attributes.get("id"))
-    ]
+def _radios(page: Element) -> list[str]:
+    """The values of the address choices: radios named so, or else those with a label."""
+    radios = [r for r in page.find_all("input", type="radio") if r.attributes.get("value")]
+    labels = {e.attributes.get("for") for e in page.find_all("label") if _text(e)}
+    named = [r for r in radios if "address" in r.attributes.get("name", "")]
+    chosen = named or [r for r in radios if r.attributes.get("id") in labels]
+    return [radio.attributes["value"] for radio in chosen]
 
 
 def _cell(row: Element, name: str) -> str:
@@ -391,7 +382,7 @@ def _outline(element: Element, depth: int = 0) -> dict[str, Any]:
             dict.fromkeys(page_name(name) for name in element.attributes if name != "class")
         ),
     }
-    if element.children and depth < 8:
+    if element.children and depth < 16:
         found["children"] = _distinct([_outline(child, depth + 1) for child in element.children])
     return found
 
@@ -502,8 +493,13 @@ async def _read_details(
             headers={"X-Requested-With": "XMLHttpRequest"},
         )
         page = _page(found)
-        if any(path.startswith("/auth/") for path in paths) or _is_login_page(page):
+        if _signed_out(page, paths, _bill_details):
             raise StoppedError(Outcome.REFUSED)
+        if recorder.calls[-1]["outcome"] is not Outcome.OK:
+            facts.details_failed += 1
+            continue
+        if not _bill_details(page):
+            _unrecognised(facts, page)
         texts = _compare(match, row, page)
         _record_details(facts, page, texts)
         if match is facts.details_archived:
@@ -528,14 +524,35 @@ def _record_details(facts: Facts, page: Element, texts: list[str]) -> None:
         facts.outlines["details"] = _distinct([_outline(child) for child in page.children])
 
 
+def _unrecognised(facts: Facts, page: Element) -> None:
+    """Keep the outline of a page that is not what the step expects, and stop."""
+    facts.outlines["unrecognised"] = _distinct([_outline(child) for child in page.children])
+    raise StoppedError(Outcome.NOT_UNDERSTOOD)
+
+
 # --- The run ---
+
+
+def _was_json(found: Any) -> bool | None:
+    return None if found is None else not isinstance(found, Element)
+
+
+def _signed_out(page: Element, paths: list[str], *expected: Callable[[Element], bool]) -> bool:
+    """Whether Digi answered with its sign-in page instead of what was expected.
+
+    A page with the expected content may well carry a sign-in box of its own.
+    """
+    if any(path.startswith("/auth/login") for path in paths):
+        return True
+    return _is_login_page(page) and not any(check(page) for check in expected)
 
 
 async def _send_code(recorder: Recorder, facts: Facts, page: Element) -> None:
     """Send one code where the owner says, and check the one code the owner types."""
     places = _destinations(page)
     facts.code_destinations = [place.kind for place in places]
-    recorder.secrets.update(place.value for place in places)
+    for place in places:
+        recorder.protect(place.value)
     if not places:
         facts.outlines["forms"] = _distinct([_outline(form) for form in page.find_all("form")])
         raise StoppedError(Outcome.NOT_UNDERSTOOD)
@@ -547,11 +564,24 @@ async def _send_code(recorder: Recorder, facts: Facts, page: Element) -> None:
         raise StoppedError(Outcome.NO_CODE)
     place = places[int(choice) - 1]
     target = {place.name: place.value}
-    _, paths = await _visit(
-        recorder, SEND, "POST", SEND_URL, data={"action": "myAccount2FASend"} | target
-    )
+    try:
+        found, paths = await _visit(
+            recorder, SEND, "POST", SEND_URL, data={"action": "myAccount2FASend"} | target
+        )
+    except StoppedError as stopped:
+        if stopped.outcome is Outcome.PROVIDER_ERROR:
+            print("Digi answered that this did not work, so no code was sent.")
+        raise
+    if _signed_out(_page(found), paths, _code_form):
+        print("Digi answered with the sign-in page, so no code was sent.")
+        raise StoppedError(Outcome.REFUSED)
+    facts.send_reply_json = _was_json(found)
     facts.steps += [*map(_step, paths), "code sent"]
-    code = prompt("Type the code you received (nothing stops): ")
+    await _check_code(recorder, facts, target)
+
+
+async def _check_code(recorder: Recorder, facts: Facts, target: dict[str, str]) -> None:
+    code = "".join(prompt("Type the code you received (nothing stops): ").split())
     if not code:
         raise StoppedError(Outcome.NO_CODE)
     recorder.secrets.add(code)
@@ -564,10 +594,16 @@ async def _send_code(recorder: Recorder, facts: Facts, page: Element) -> None:
             data={"action": "myAccount2FAVerify"} | target | {"code": code},
         )
     except StoppedError as stopped:
-        refused = stopped.outcome is Outcome.PROVIDER_ERROR
-        raise StoppedError(Outcome.CODE_REFUSED if refused else stopped.outcome) from None
-    if isinstance(found, Element) and (_is_login_page(found) or _destinations(found)):
+        status = recorder.calls[-1]["http_status"]
+        rejected = stopped.outcome in (Outcome.REFUSED, Outcome.HTTP_ERROR)
+        if stopped.outcome is Outcome.PROVIDER_ERROR or (
+            rejected and status in (400, 401, 403, 422)
+        ):
+            raise StoppedError(Outcome.CODE_REFUSED) from None
+        raise
+    if _signed_out(_page(found), paths) or _code_form(_page(found)):
         raise StoppedError(Outcome.CODE_REFUSED)
+    facts.check_reply_json = _was_json(found)
     facts.steps += [*map(_step, paths), "code accepted"]
 
 
@@ -588,10 +624,10 @@ async def _sign_in(recorder: Recorder, facts: Facts) -> None:
     page = _page(found)
     facts.steps += map(_step, paths)
     if _is_login_page(page) or paths[-1:] == ["/auth/login"]:
-        facts.captcha_asked = _asks_captcha(page)
+        facts.captcha_asked = asks_captcha(page)
         raise StoppedError(Outcome.LOGIN_REFUSED)
     facts.captcha_asked = False
-    if (paths and paths[-1] == "/auth/2fa") or _destinations(page):
+    if paths[-1:] == ["/auth/2fa"] or _code_form(page):
         await _send_code(recorder, facts, page)
 
 
@@ -604,12 +640,14 @@ async def _choose_address(recorder: Recorder, facts: Facts) -> int:
     if not radios:
         facts.steps += map(_step, paths)
         return 0
-    value = radios[0][0]
-    recorder.secrets.add(value)
+    recorder.protect(radios[0])
     facts.steps.append("address select")
-    _, paths = await _visit(
-        recorder, CONFIRM, "POST", CONFIRM_URL, data={"address": value, "order-btn-id": ""}
+    found, paths = await _visit(
+        recorder, CONFIRM, "POST", CONFIRM_URL, data={"address": radios[0], "order-btn-id": ""}
     )
+    if _signed_out(_page(found), paths, _address_choice):
+        raise StoppedError(Outcome.REFUSED)
+    facts.confirm_reply_json = _was_json(found)
     facts.steps += map(_step, paths)
     return len(radios)
 
@@ -619,19 +657,21 @@ async def _read(recorder: Recorder, facts: Facts) -> None:
     radios = await _choose_address(recorder, facts)
     found, paths = await _visit(recorder, INVOICES, "GET", INVOICES_URL)
     page = _page(found)
-    if any(path.startswith("/auth/") for path in paths) or _is_login_page(page):
+    if _signed_out(page, paths, _bill_list):
         raise StoppedError(Outcome.REFUSED)
+    if not _bill_list(page):
+        _unrecognised(facts, page)
     current, archived = _read_bills(facts, page, radios)
     await _read_details(recorder, facts, current, archived[:_ARCHIVED_CHECKED])
 
 
 def _record_cookies(recorder: Recorder, facts: Facts) -> None:
-    for cookie in recorder.client.cookies.jar:
-        value = cookie.value or ""
-        if len(value) >= 8:
-            recorder.secrets.add(value)
-        recorder.received.update(words(value))
+    cookies = list(recorder.client.cookies.jar)
+    # All values first: a name is judged against everything that was received.
+    for cookie in cookies:
+        recorder.protect(cookie.value or "")
         recorder.cookie_names.add(cookie.name)
+    for cookie in cookies:
         days = None if cookie.expires is None else round((cookie.expires - time.time()) / 86400)
         facts.cookies.append(CookieFact(cookie_name(cookie.name, recorder.private), days))
 
@@ -639,11 +679,10 @@ def _record_cookies(recorder: Recorder, facts: Facts) -> None:
 async def collect(recorder: Recorder) -> Facts:
     """Sign in once, with at most one code, and read the bills; keep what was learned."""
     facts = Facts()
-    try:
-        await _read(recorder, facts)
-    except StoppedError as stopped:
-        recorder.ended = stopped.outcome
+    await attempt(recorder, _read(recorder, facts))
     _record_cookies(recorder, facts)
+    if recorder.challenged:
+        facts.captcha_asked = True
     facts.protection_mark_seen = recorder.marked
     facts.complete = recorder.complete
     return facts
@@ -679,8 +718,10 @@ PROVIDER = Provider(
         "details",
         "lists",
         "forms",
+        "unrecognised",
     ),
     pages=True,
+    partial=True,
     intro=(
         "It signs in once, asks Digi for at most one code, sent where you say, and only reads\n"
         "your bills. It never pays anything. If Digi asks which address, it takes the first."

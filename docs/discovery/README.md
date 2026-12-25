@@ -65,7 +65,7 @@ holds after you sign in.
    console.
 4. **Close the vodafone.ro tab without signing out.** Signing out ends the session, and a tab
    left open renews the same tokens, which spoils the copy.
-5. Run the script, paste the text at the prompt (Ctrl+V, or right click) and press Enter.
+5. Run the script, paste the text at the prompt (right click, or Ctrl+V) and press Enter.
    Nothing appears while you paste.
 6. Then copy something else, so that the tokens do not stay in the clipboard. If Windows
    keeps a clipboard history (Win+V), delete the entry there.
@@ -93,11 +93,16 @@ and keep the computer awake; Ctrl+C stops it and keeps the file.
   names itself `DiscoveryScript/1.0`, not a browser, and says that the request belongs to their
   own site (`Origin` and `Referer`).
 - It stops if the provider refuses a request, says there were too many, or answers with bot
-  protection or an unexpected web page. It does not try to get around that. What it learned
-  until then is still written. Some Digi pages carry the mark of a protection service even
-  when nothing is blocked: the script goes on only if the page holds the form, the address
-  choice or the bills that this step expects, and notes `protection_mark_seen`. One exception: if Vodafone refuses the bills of one billing
-  account with "forbidden" (403), that is recorded and the other accounts are still read.
+  protection or a captcha. It does not try to get around that. What it learned until then is
+  still written.
+- Some Digi pages carry the mark of a protection service even when nothing is blocked: the
+  script goes on only if the page holds the form, the address choice or the bills that this
+  step expects, and notes `protection_mark_seen`.
+- An empty or unknown page where the bills belong is not taken as "no bills": the run ends as
+  not understood, with an outline of that page.
+- Some failures do not end the run: a missing address page or bill details at Digi, and at
+  Vodafone one billing account that is refused (403), not found or not understood, or one of
+  the two lists of accounts. They are recorded and the rest is still read.
 
 ## What is stored
 
@@ -126,6 +131,9 @@ Digi answers with web pages, so for it the file has no shapes of them. Instead `
 A class or attribute name is kept only if it is made of words from a fixed list, else it
 becomes `<key>`. `cookies` holds the names of the cookies, without numbers and with `_` for
 `-`, and how many days each one lasts.
+
+For Digi and Vodafone, a part that fails the check below is left out, the file says which in
+`left_out`, and nothing is written only if the rest fails too.
 
 Before writing, the script checks the finished text again: every word in it must be one
 of the script's own, a safe field name or a status text, and your email, password and session

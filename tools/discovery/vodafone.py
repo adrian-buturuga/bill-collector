@@ -17,9 +17,10 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any
 
-from common import Outcome, Provider, Recorder, StoppedError, amount, dicts, run, text_of
+from common import Outcome, Provider, Recorder, StoppedError, amount, attempt, dicts, run
+from common import text_of
 from engie import read_json
-from shape import STATUS_FIELDS, shape, words
+from shape import STATUS_FIELDS, UNRECOGNISED, shape, words
 
 BASE = "https://authprime.vodafone.ro"
 REFRESH_URL = f"{BASE}/dxl-aws-sso/refresh/shopcbuweb"
@@ -120,7 +121,7 @@ def read_pasted(key: Callable[[], str]) -> str:
             if _closed("".join(typed)):
                 break
             typed.append("\n")
-        else:
+        elif character >= " " or character == "\t":  # not Ctrl+V and other control keys
             typed.append(character)
     return "".join(typed)
 
@@ -163,6 +164,15 @@ def ask() -> dict[str, str] | None:
 # --- The run ---
 
 
+@dataclass(frozen=True, slots=True)
+class Account:
+    """One billing account, without its ID."""
+
+    found_in: str
+    outcome: Outcome
+    bills: int | None
+
+
 @dataclass(slots=True)
 class Facts:
     """Counts, yes/no answers and known words; ``None`` means not determined."""
@@ -173,9 +183,10 @@ class Facts:
     found_in_contact_roles_only: int | None = None
     found_in_both: int | None = None
     roles_with_unknown_class: int | None = None
+    renewal_returned_refresh_token: bool | None = None
     accounts_read: int = 0
     accounts_refused: int = 0
-    bills_per_account: list[int | None] = field(default_factory=list)
+    accounts: list[Account] = field(default_factory=list)
     units: list[str] = field(default_factory=list)
     status_words: list[str] = field(default_factory=list)
     left_to_pay_agrees_with_status: int = 0
@@ -196,8 +207,11 @@ def lifetime_minutes(token: str) -> int | None:
         return None
 
 
-async def _renew(recorder: Recorder) -> None:
-    """Exchange the pair for a new one, which stays in memory only."""
+async def _renew(recorder: Recorder) -> bool:
+    """Exchange the pair for a new one, which stays in memory only.
+
+    Returns whether a new refresh token came; without one the old one is kept.
+    """
     answer = await recorder.call(
         REFRESH,
         "POST",
@@ -207,56 +221,71 @@ async def _renew(recorder: Recorder) -> None:
         headers=_HEADERS,
         json=recorder.entered,
     )
-    tokens = parse_tokens(answer)
-    if tokens is None:
+    data = answer.get("baseSSO", answer) if isinstance(answer, dict) else None
+    access = data.get("accessToken") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not isinstance(access, str) or not access:
         raise StoppedError(Outcome.NOT_UNDERSTOOD)
-    recorder.secrets.update(tokens.values())
-    recorder.entered = tokens
+    refresh = data.get("refreshToken")
+    renewed = isinstance(refresh, str) and bool(refresh)
+    recorder.entered = {
+        "accessToken": access,
+        "refreshToken": str(refresh) if renewed else recorder.entered["refreshToken"],
+    }
+    recorder.secrets.update(recorder.entered.values())
+    return renewed
 
 
-async def _get(
-    recorder: Recorder, operation: str, url: str, *, may_refuse: bool = False, **request: Any
-) -> Any:
+async def _get(recorder: Recorder, operation: str, url: str, **request: Any) -> tuple[Any, Outcome]:
+    """Read one part. Returns why it could not be read, if that concerns this part only.
+
+    A refusal of the whole session, protection, too many requests, a server error and a
+    failing network stop the run.
+    """
     headers = _HEADERS | {"Authorization": f"Bearer {recorder.entered['accessToken']}"}
-    return await recorder.call(
+    answer = await recorder.call(
         operation,
         "GET",
         url,
         reader=read_json,
-        may_refuse=may_refuse,
+        may_refuse=True,
+        tolerant=True,
         headers=headers,
         **request,
     )
-
-
-def _last_outcome(recorder: Recorder) -> Outcome:
     outcome: Outcome = recorder.calls[-1]["outcome"]
-    return outcome
+    status = recorder.calls[-1]["http_status"]
+    only_this = 200 <= status < 300 or (400 <= status < 500 and status != 401)
+    if outcome is not Outcome.OK and not only_this:
+        raise StoppedError(outcome)
+    return answer, outcome
 
 
-async def _accounts(recorder: Recorder, facts: Facts) -> list[str]:
-    user = await _get(recorder, USERINFO, USERINFO_URL)
-    if _last_outcome(recorder) is not Outcome.OK:
-        raise StoppedError(_last_outcome(recorder))
-    roles = await _get(recorder, ROLES, ROLES_URL)
-    if _last_outcome(recorder) is not Outcome.OK:
-        raise StoppedError(_last_outcome(recorder))
+async def _accounts(recorder: Recorder, facts: Facts) -> list[tuple[str, str]]:
+    """The billing accounts and where each was found. One of the two sources is enough."""
+    user, user_read = await _get(recorder, USERINFO, USERINFO_URL)
+    roles, roles_read = await _get(recorder, ROLES, ROLES_URL)
+    if Outcome.OK not in (user_read, roles_read):
+        raise StoppedError(roles_read)
     own = {text_of(user.get("vfOdsBan"))} - {""} if isinstance(user, dict) else set()
     named = {
         text_of(role.get("entityId"))
         for role in dicts(roles)
         if role.get("entityClass") in _ACCOUNT_CLASSES
     } - {""}
-    # Counted only: a class name is the provider's text.
-    facts.roles_with_unknown_class = sum(
-        isinstance(role, dict) and role.get("entityClass") not in _ACCOUNT_CLASSES
-        for role in (roles if isinstance(roles, list) else [roles])
-    )
+    if roles_read is Outcome.OK:
+        # Counted only: a class name is the provider's text.
+        facts.roles_with_unknown_class = sum(
+            isinstance(role, dict) and role.get("entityClass") not in _ACCOUNT_CLASSES
+            for role in (roles if isinstance(roles, list) else [roles])
+        )
     facts.billing_accounts = len(own | named)
     facts.found_in_userinfo_only = len(own - named)
     facts.found_in_contact_roles_only = len(named - own)
     facts.found_in_both = len(own & named)
-    return sorted(own | named)
+    return [
+        (account, "both" if account in own & named else USERINFO if account in own else ROLES)
+        for account in sorted(own | named)
+    ]
 
 
 def _part(bill: dict[str, Any], name: str) -> dict[str, Any]:
@@ -282,8 +311,10 @@ def _read_bill(facts: Facts, bill: dict[str, Any]) -> None:
     units = {_unit(_part(bill, name)) for name in ("amountDue", "leftToPay")}
     facts.units = sorted({*facts.units, *units})
     if "paymentStatus" in bill:
-        status = {"paymentStatus": bill["paymentStatus"]}
-        shown = str(shape(status, keep=STATUS_FIELDS)["paymentStatus"])
+        status = bill["paymentStatus"]
+        shown = UNRECOGNISED
+        if not isinstance(status, dict | list):
+            shown = str(shape({"paymentStatus": status}, keep=STATUS_FIELDS)["paymentStatus"])
         facts.status_words = sorted({*facts.status_words, shown})
     value = _part(bill, "leftToPay").get("value")
     left: Decimal | None = amount(value)
@@ -297,27 +328,26 @@ def _read_bill(facts: Facts, bill: dict[str, Any]) -> None:
         facts.left_to_pay_contradicts_status += 1
 
 
-async def _read_bills(recorder: Recorder, facts: Facts, account: str) -> None:
-    """Read one account. A 403 is recorded and the others are still read."""
-    answer = await _get(recorder, BILLS, BILLS_URL, may_refuse=True, params={"banId": account})
-    if recorder.calls[-1]["http_status"] == 403 and _last_outcome(recorder) is Outcome.REFUSED:
-        facts.accounts_refused += 1
-        facts.bills_per_account.append(None)
+async def _read_bills(recorder: Recorder, facts: Facts, account: str, found_in: str) -> None:
+    """Read one account. What concerns only it is recorded, and the others are still read."""
+    answer, outcome = await _get(recorder, BILLS, BILLS_URL, params={"banId": account})
+    # No body at all means no bills; any other shape is not understood.
+    if outcome is Outcome.OK and answer is not None and not isinstance(answer, list):
+        outcome = Outcome.NOT_UNDERSTOOD
+    if outcome is not Outcome.OK:
+        facts.accounts_refused += outcome is Outcome.REFUSED
+        facts.accounts.append(Account(found_in, outcome, None))
         return
-    if _last_outcome(recorder) is not Outcome.OK:
-        raise StoppedError(_last_outcome(recorder))
-    if not isinstance(answer, list):
-        raise StoppedError(Outcome.NOT_UNDERSTOOD)
-    bills = [bill for bill in answer if isinstance(bill, dict)]
+    bills = [bill for bill in answer or [] if isinstance(bill, dict)]
     facts.accounts_read += 1
-    facts.bills_per_account.append(len(bills))
+    facts.accounts.append(Account(found_in, outcome, len(bills)))
     for bill in bills:
         _read_bill(facts, bill)
 
 
 async def _read(recorder: Recorder, facts: Facts) -> None:
     pasted = recorder.entered
-    await _renew(recorder)
+    facts.renewal_returned_refresh_token = await _renew(recorder)
     for name, key in (("access", "accessToken"), ("refresh", "refreshToken")):
         minutes = lifetime_minutes(recorder.entered[key])
         setattr(
@@ -325,18 +355,16 @@ async def _read(recorder: Recorder, facts: Facts) -> None:
             f"{name}_token_minutes",
             lifetime_minutes(pasted[key]) if minutes is None else minutes,
         )
-    for account in await _accounts(recorder, facts):
-        await _read_bills(recorder, facts, account)
+    for account, found_in in await _accounts(recorder, facts):
+        await _read_bills(recorder, facts, account, found_in)
 
 
 async def collect(recorder: Recorder) -> Facts:
     """Renew the tokens once and read the bills; keep what was learned."""
     facts = Facts()
-    try:
-        await _read(recorder, facts)
-    except StoppedError as stopped:
-        recorder.ended = stopped.outcome
-    facts.complete = recorder.complete
+    await attempt(recorder, _read(recorder, facts))
+    unread = any(account.outcome is not Outcome.OK for account in facts.accounts)
+    facts.complete = recorder.complete and not unread
     return facts
 
 
@@ -362,9 +390,10 @@ PROVIDER = Provider(
     name="Vodafone",
     hosts=frozenset({"authprime.vodafone.ro"}),
     operations=(REFRESH, USERINFO, ROLES, BILLS),
-    facts=(Facts,),
+    facts=(Facts, Account),
     collect=collect,
-    words=(*_UNITS, "missing", "other"),
+    words=(*_UNITS, "missing", "other", "both"),
+    partial=True,
     ask=ask,
     intro=(
         "It never asks for your password. It takes the two tokens of your browser session,\n"
