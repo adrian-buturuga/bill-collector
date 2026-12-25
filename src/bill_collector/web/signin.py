@@ -178,21 +178,27 @@ class SignIns:
         runner: Runner,
         scheduler: Scheduler,
         clock: Callable[[], datetime],
+        monotonic: Callable[[], float],
     ) -> None:
-        """Start with none. Attempts are counted together with those of the checks."""
+        """Start with none. Attempts are counted together with those of the checks.
+
+        ``monotonic`` gives seconds that pass evenly, whatever the ``clock`` is set to.
+        """
         self._repo = repo
         self._vault = vault
         self._runner = runner
         self._scheduler = scheduler
         self._clock = clock
+        self._monotonic = monotonic
         self._history = runner.attempts
         # By account: a second sign-in for the same one replaces the first.
         self._pending: dict[str, Pending] = {}
         # By web session and account.
         self._notes: dict[tuple[str, str], Note] = {}
         self._confirmed: dict[tuple[str, str], _Confirmation] = {}
-        # When a code was last asked for, by account: whatever becomes of the sign-in.
-        self._code_sent: dict[str, datetime] = {}
+        # When a code was last asked for, by account and in monotonic seconds: it stays,
+        # whatever becomes of the sign-in.
+        self._code_sent: dict[str, float] = {}
         # Accounts whose last credentials were rejected, so that none are sent again untyped.
         self._rejected: set[str] = set()
         self._key = secrets.token_bytes(32)
@@ -346,7 +352,8 @@ class SignIns:
 
     async def answer(self, pending: Pending, reply: Reply) -> bool:
         """Send an answer once, after :meth:`may_send`; whether that finished the sign-in."""
-        if pending.challenge.sends_code:
+        sending = pending.challenge.sends_code
+        if sending:
             owner, account_id = pending.owner, pending.account_id
             if self._is_too_soon(owner, account_id):
                 return False
@@ -355,7 +362,7 @@ class SignIns:
                 return False
             # Before the request: the code may go out whatever becomes of it.
             pending.code_asked = True
-            self._code_sent[account_id] = self._clock()
+            self._code_sent[account_id] = self._monotonic()
         pending.step = secrets.token_urlsafe(32)
         pending.in_use = True
         self._notes.pop((pending.owner, pending.account_id), None)
@@ -371,6 +378,10 @@ class SignIns:
             raise
         finally:
             pending.in_use = False
+            # The wait runs from the end of the request, which may have taken as long. A
+            # deleted account has been forgotten by now.
+            if sending and pending.account_id in self._code_sent:
+                self._code_sent[pending.account_id] = self._monotonic()
         # Signed out meanwhile, unless this is still the one.
         wanted = self._pending.get(pending.account_id) is pending
         if isinstance(result, _Done):
@@ -417,16 +428,17 @@ class SignIns:
     def _next_code(self, account_id: str) -> datetime | None:
         """From when another code may be asked for, if that is not now."""
         sent = self._code_sent.get(account_id)
-        # A clock set back by more than the wait must not make it longer.
-        if sent is None or not -_BETWEEN_CODES < self._clock() - sent < _BETWEEN_CODES:
+        if sent is None:
             return None
-        return whole_minute(sent + _BETWEEN_CODES)
+        left = sent + _BETWEEN_CODES.total_seconds() - self._monotonic()
+        return self._clock() + timedelta(seconds=left) if left > 0 else None
 
     def _is_too_soon(self, owner: str, account_id: str) -> bool:
         """Whether the last code was asked for just now; then a note says so."""
-        moment = self._next_code(account_id)
-        if moment is None:
+        earliest = self._next_code(account_id)
+        if earliest is None:
             return False
+        moment = whole_minute(earliest)
         self._write(owner, account_id, "connect.another_soon", moment=moment)
         return True
 
@@ -439,8 +451,10 @@ class SignIns:
             same = (result.kind, result.prompt_key) == asked
             failed_sends = pending.failed_sends + (same and sending)
             if sending or result.sends_code:
-                # The tries at typing a code stay, also while another one is asked for.
-                failures = pending.failures
+                # The tries at typing a code stay, also while another one is asked for;
+                # those at another question are not tries at the code.
+                of_code = sending or pending.challenge.kind == "code"
+                failures = pending.failures if of_code else 0
             else:
                 failures = pending.failures + 1 if same else 0
             self._drop(pending.account_id)
@@ -472,8 +486,16 @@ class SignIns:
             self._drop(pending.account_id)
             self._history.fail(pending.account_id)
             texts = tuple(dict.fromkeys((*texts, "connect.start_again")))
-        if sending and (moment := self._next_code(pending.account_id)):
+        if sending and (wait_ends := self._next_code(pending.account_id)):
             texts = (*texts, "connect.code_may_arrive")
+            # The limit, or a refusal by the provider, may hold longer than the wait.
+            limit = self.limit(pending.account_id)
+            ends = (
+                wait_ends,
+                limit and limit.until,
+                self._scheduler.held_until(pending.account_id),
+            )
+            moment = whole_minute(max(end for end in ends if end))
         self._write(pending.owner, pending.account_id, *texts, moment=moment)
 
     async def _contact(

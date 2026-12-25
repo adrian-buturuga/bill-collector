@@ -2292,6 +2292,8 @@ def test_a_third_failed_send_ends_the_sign_in(
         site.wait(seconds=60)
     text = part(page, "signin")
     assert "Start again" in text and MAY_ARRIVE in text
+    # Three have counted, so that is when the next one can be asked for.
+    assert "new one from 23 Dec 2026, 10:15" in text
     assert pending(site) == {} and len(provider.answers) == 3
 
 
@@ -2356,3 +2358,117 @@ def test_the_steps_are_shown_only_with_what_they_describe(site: Site, browser: B
         assert 'class="steps"' not in browser.get(path_of(account)).text
     browser.follow(try_anyway(browser, held))
     assert 'class="steps"' in browser.get(path_of(held)).text
+
+
+def send_that_takes(site: Site, seconds: int, then: Session | Challenge | Exception) -> Step:
+    """A send during which the clock moves."""
+
+    async def send(ctx: Context, reply: Reply) -> Session | Challenge:
+        site.wait(seconds=seconds)
+        return await result(then)(ctx, reply)
+
+    return send
+
+
+@pytest.mark.parametrize("seconds", [59, 60])
+def test_the_wait_starts_when_a_slow_send_ends(
+    site: Site, browser: Browser, provider: Scripted, seconds: int
+) -> None:
+    account = asked_where(browser, site, provider)
+    failure = error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
+    provider.on_answer = send_that_takes(site, seconds, failure)
+    text = part(browser.follow(answer(browser, account, "0")), "signin")
+    assert MAY_ARRIVE in text and "new one from 23 Dec 2026, 10:02" in text
+    site.wait(seconds=1)
+    provider.on_answer = result(CODE)
+    text = part(browser.follow(answer(browser, account, "0")), "signin")
+    assert TOO_SOON in text and len(provider.answers) == 1
+    site.wait(seconds=59)
+    browser.follow(answer(browser, account, "0"))
+    assert len(provider.answers) == 2
+
+
+def test_a_slow_success_starts_the_wait_too(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = asked_where(browser, site, provider)
+    provider.on_answer = send_that_takes(site, 50, CODE)
+    browser.follow(answer(browser, account, "0"))
+    site.wait(seconds=11)
+    text = part(browser.follow(another(browser, account)), "signin")
+    assert TOO_SOON in text
+    site.wait(seconds=49)
+    text = part(browser.follow(another(browser, account)), "signin")
+    assert "Where should the code be sent?" in text
+
+
+def test_no_wait_is_kept_for_an_account_deleted_during_the_send(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = asked_where(browser, site, provider)
+
+    async def deleted_meanwhile(ctx: Context, reply: Reply) -> Challenge:
+        site.repo.delete_account(account)
+        return CODE
+
+    provider.on_answer = deleted_meanwhile
+    assert answer(browser, account, "0").status_code == 404
+    assert site.app.state.signins._code_sent == {}
+
+
+@pytest.mark.parametrize("hours", [-1, 1])
+def test_a_clock_that_jumps_neither_skips_nor_prolongs_the_wait(
+    site: Site, browser: Browser, provider: Scripted, hours: int
+) -> None:
+    account = asked_where(browser, site, provider)
+    provider.on_answer = result(CODE)
+    browser.follow(answer(browser, account, "0"))
+    site.now += timedelta(hours=hours)
+    browser = signed_in_browser(site)
+    browser.follow(log_in(browser, account))
+    text = part(browser.follow(answer(browser, account, "0")), "signin")
+    # The moment shown is that of the clock as it is now.
+    assert TOO_SOON in text and f"from 23 Dec 2026, {10 + hours:02}:01" in text
+    site.elapsed += 60
+    browser.follow(answer(browser, account, "0"))
+    assert len(provider.answers) == 2
+
+
+@pytest.mark.parametrize(
+    ("category", "moment"),
+    [
+        (ErrorCategory.BLOCKED, "23 Dec 2026, 16:00"),
+        (ErrorCategory.PROVIDER_UNAVAILABLE, "23 Dec 2026, 10:15"),
+    ],
+)
+def test_the_next_code_is_promised_only_when_it_can_be_asked_for(
+    site: Site,
+    browser: Browser,
+    provider: Scripted,
+    category: ErrorCategory,
+    moment: str,
+) -> None:
+    account = asked_where(browser, site, provider)
+    # With these the limit is reached; a refusal by the provider holds longer still.
+    for _ in range(2):
+        site.services.runner.attempts.add(account)
+    provider.on_answer = result(error(category, "http_status"))
+    text = part(browser.follow(answer(browser, account, "0")), "signin")
+    assert MAY_ARRIVE in text and f"new one from {moment}" in text
+
+
+def test_tries_used_at_an_earlier_question_do_not_reduce_those_for_the_code(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login, provider.on_answer = result(ADDRESS), result(REJECTED)
+    browser.follow(log_in(browser, account))
+    browser.follow(answer(browser, account, "0"))
+    provider.on_answer = result(CHOICE)
+    browser.follow(answer(browser, account, "0"))
+    provider.on_answer = result(CODE)
+    page = browser.follow(answer(browser, account, "0"))
+    assert "left" not in part(page, "signin")
+    provider.on_answer = result(REJECTED)
+    page = browser.follow(answer(browser, account, WRONG_CODE))
+    assert "2 attempts left" in part(page, "signin")

@@ -115,6 +115,8 @@ class Site:
     ) -> None:
         """``providers`` names the real ones to offer beside the simulated ones."""
         self.now = NOW
+        # The seconds that have passed, whatever the clock is set to.
+        self.elapsed = 0.0
         self.providers = providers
         # How the scheduler waits between two looks.
         self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -149,6 +151,7 @@ class Site:
             scheduler=scheduler,
             clock=clock,
             setup_token=SETUP_CODE,
+            monotonic=lambda: self.elapsed,
         )
         self.services = services
         return create_app(self.settings, services)
@@ -166,7 +169,9 @@ class Site:
         self.run(wait())
 
     def wait(self, **time: float) -> None:
-        self.now += timedelta(**time)
+        passed = timedelta(**time)
+        self.now += passed
+        self.elapsed += passed.total_seconds()
 
     def browser(self, url: str = LOCAL, peer: str = "192.0.2.7") -> Browser:
         return Browser(self.app, url, peer, self.loop)

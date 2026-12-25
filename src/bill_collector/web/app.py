@@ -1,6 +1,7 @@
 """Puts the web application together and describes the server that runs it."""
 
 import mimetypes
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -46,6 +47,8 @@ class Services:
     clock: Callable[[], datetime]
     # From new_setup_token; the caller shows it to the owner.
     setup_token: str | None = field(default=None, repr=False)
+    # Seconds that pass evenly, for waits that live in memory only.
+    monotonic: Callable[[], float] = time.monotonic
 
 
 @health.get("/healthz")
@@ -101,7 +104,12 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
     app.state.renderer = renderer
     app.state.auth = Auth(services.repo, services.clock, services.setup_token)
     app.state.signins = SignIns(
-        services.repo, services.vault, services.runner, services.scheduler, services.clock
+        services.repo,
+        services.vault,
+        services.runner,
+        services.scheduler,
+        services.clock,
+        services.monotonic,
     )
 
     for router in (health, auth.public):
