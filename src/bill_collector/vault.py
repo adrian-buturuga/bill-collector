@@ -313,10 +313,15 @@ class Vault:
         if not _opens(self._cipher, marker):
             raise VaultError("the key does not match the database")
 
-    def store(self, account_id: str, kind: SecretKind, value: dict[str, Any]) -> None:
-        """Encrypt and store a JSON object, replacing the previous one."""
+    def store(
+        self, account_id: str, kind: SecretKind, value: dict[str, Any], at: datetime | None = None
+    ) -> None:
+        """Encrypt and store a JSON object, replacing the previous one.
+
+        ``at`` is when it was obtained, if that was not just now.
+        """
         self._repo.put_secret(
-            account_id, kind, self._sealed(account_id, kind, value), self._clock()
+            account_id, kind, self._sealed(account_id, kind, value), at or self._clock()
         )
 
     def store_sign_in(

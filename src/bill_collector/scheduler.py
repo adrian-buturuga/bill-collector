@@ -8,7 +8,8 @@ switched off. A check that the login limit stopped is made once the limit allows
 session has been saved; until then asking for one does not start it either.
 
 A clock that was set back leaves runs dated ahead. They must not cause checks, or end what
-holds checks back.
+holds checks back. A refusal among them counts from when it was first seen ahead, so that its
+hold ends.
 
 A session that is kept alive is renewed once it is older than the interval of its connector,
 also right after the computer slept. After an attempt that brought no new session, the pause
@@ -18,6 +19,7 @@ of the runner counts instead. A session that the provider refused to renew is no
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from typing import Literal
@@ -370,6 +372,8 @@ class Scheduler:
         # When a keep-alive was last started, and the session it was started for.
         self._refreshed: dict[str, tuple[datetime, datetime | None]] = {}
         self._seen: dict[str, datetime | None] = {}
+        # From when each refused run that is dated ahead counts, by its ID.
+        self._redated: dict[str, datetime] = {}
         self._held: dict[str, datetime] = {}
         self._stopping = False
 
@@ -480,6 +484,8 @@ class Scheduler:
         return account_id in self._tasks or self._runner.lock(account_id).locked()
 
     def _start_due(self) -> None:
+        # No request: only what a full disk or a locked database held back.
+        self._runner.save_unsaved(idle_only=True)
         try:
             accounts = self._repo.list_accounts()
         except Exception as error:
@@ -547,8 +553,16 @@ class Scheduler:
             believable = _believable(runs, now)
             # Runs from a wrong clock sort first and must not crowd out the others.
             if len(_sent(believable)) >= _ENOUGH or len(runs) < limit:
-                return believable
+                return [self._dated(run, now) for run in believable]
             limit *= 4
+
+    def _dated(self, run: CheckRun, now: datetime) -> CheckRun:
+        """The run, or for a refusal from a clock that was ahead, one dated when first seen."""
+        ahead = run.started_at > now + CLOCK_SLACK
+        if run.category not in REFUSALS or not (ahead or run.id in self._redated):
+            return run
+        seen = self._redated[run.id] = min(self._redated.get(run.id, now), now)
+        return replace(run, started_at=seen, finished_at=seen)
 
     def _start(self, account: Account, action: Action) -> None:
         self._turn += 1

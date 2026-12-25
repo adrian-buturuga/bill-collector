@@ -2072,10 +2072,10 @@ def test_stopping_tries_once_more_to_save_a_held_session(
     store = world.vault.store
     full = True
 
-    def guarded(account: str, kind: Any, value: dict[str, Any]) -> None:
+    def guarded(account: str, kind: Any, value: dict[str, Any], **at: datetime) -> None:
         if full:
             raise OperationalError("insert", {}, Exception("disk full"))
-        store(account, kind, value)
+        store(account, kind, value, **at)
 
     async def script() -> None:
         nonlocal full
@@ -2088,5 +2088,60 @@ def test_stopping_tries_once_more_to_save_a_held_session(
         full = False
         await world.finish(task)
         assert world.vault.load(account_id, "session") == {"token": "new-kept"}
+
+    play(world, script)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_a_held_session_is_saved_at_the_next_look_of_an_idle_account(
+    world: World, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    account_id = half_hourly(world)
+    restart(world)
+    store = world.vault.store
+    full = True
+
+    def guarded(account: str, kind: Any, value: dict[str, Any], **at: datetime) -> None:
+        if full:
+            raise OperationalError("insert", {}, Exception("disk full"))
+        store(account, kind, value, **at)
+
+    async def script() -> None:
+        nonlocal full
+        world.time.now += HOUR
+        world.keeping.refreshing = asyncio.Event()
+        world.keeping.refreshing.set()
+        monkeypatch.setattr(world.vault, "store", guarded)
+        task = await world.start()
+        full = False
+        lock = world.runner.lock(account_id)
+        if busy:
+            await lock.acquire()
+        await world.time.advance(30)
+        saved = world.vault.load(account_id, "session")
+        assert saved == {"token": "kept" if busy else "new-kept"}
+        assert world.keeping.refreshed == ["kept"]
+        if busy:
+            lock.release()
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_a_refused_run_dated_ahead_holds_for_six_hours_at_most(world: World) -> None:
+    account_id = half_hourly(world)
+    record(world, account_id, NOW + 10 * HOUR, ErrorCategory.RATE_LIMITED)
+
+    async def script() -> None:
+        until = world.scheduler.held_until(account_id)
+        assert until == NOW + 6 * HOUR
+        task = await world.start()
+        await world.time.advance(6 * 3600 - 30)
+        assert world.keeping.refreshed == []
+        assert world.scheduler.held_until(account_id) == until
+        await world.time.advance(30)
+        assert world.scheduler.held_until(account_id) is None
+        assert world.keeping.refreshed == ["kept"]
+        await world.finish(task)
 
     play(world, script)

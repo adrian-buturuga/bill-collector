@@ -10,7 +10,7 @@ import asyncio
 import sys
 import time
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -72,10 +72,16 @@ class KillingVault(Vault):
 
     point: str | None = None
 
-    def store(self, account_id: str, kind: SecretKind, value: dict[str, object]) -> None:
+    def store(
+        self,
+        account_id: str,
+        kind: SecretKind,
+        value: dict[str, object],
+        at: datetime | None = None,
+    ) -> None:
         if kind == "session" and self.point == "before_saving":
             stop_here()
-        super().store(account_id, kind, value)
+        super().store(account_id, kind, value, at)
         if kind == "session" and self.point == "after_saving":
             stop_here()
 

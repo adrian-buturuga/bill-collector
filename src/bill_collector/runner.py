@@ -52,8 +52,9 @@ _TIME_LIMIT = timedelta(minutes=5)
 _GRACE = timedelta(seconds=10)
 # The pause after the first renewal that met an outage; it doubles with each further one.
 _FIRST_PAUSE = timedelta(minutes=5)
-# Between the attempts to save a renewed session. Together less than the grace after a
-# cancellation.
+# Between the attempts to save a renewed session. SQLite itself lets each attempt wait about
+# 5 seconds for a lock, so together they can outlast the grace after a cancellation; they are
+# left out then, as :meth:`Runner.save_unsaved` follows.
 _SAVE_WAITS = (timedelta(seconds=0.2), timedelta(seconds=1), timedelta(seconds=3))
 # A renewal that goes on as before is logged this seldom.
 _REPEAT_NOTE = timedelta(days=1)
@@ -84,6 +85,8 @@ class Refresh(StrEnum):
     SKIPPED = auto()
     # The provider no longer takes the session.
     REFUSED = auto()
+    # The new session could not be saved: our own fault, not the provider's.
+    UNSAVED = auto()
 
 
 type KeepAlive = Refresh | ErrorCategory
@@ -157,6 +160,10 @@ class _Unsaved:
     at: datetime
 
 
+class _UnsavedError(Exception):
+    """A session that is kept alive could not be saved."""
+
+
 class _LoginLimitError(Exception):
     """A check would have to sign in, and that was done too often of late."""
 
@@ -197,6 +204,7 @@ def _failed(category: ErrorCategory) -> _Result:
 
 # Our own fault, not the provider's, so it gets no category.
 _VAULT_FAILED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_vault_error")
+_SAVE_FAILED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_save_error")
 _INTERRUPTED = _Result(RunOutcome.INTERRUPTED, None)
 _NOT_COUNTED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_count_error")
 # Nothing was sent, so there is nothing new to say about the account.
@@ -213,6 +221,8 @@ def _unclear_login(error: Exception) -> _Result:
     """Keep the category, but do not send the password again without the owner."""
     if isinstance(error, VaultError):
         result = _VAULT_FAILED
+    elif isinstance(error, _UnsavedError):
+        result = _SAVE_FAILED
     elif isinstance(error, ConnectorError):
         result = _failed(category_of(error))
     else:
@@ -245,6 +255,9 @@ async def _told(work: Coroutine[Any, Any, None], tell: Callable[[KeepAlive], Non
         raise
     except SessionExpired:
         tell(Refresh.REFUSED)
+        raise
+    except _UnsavedError:
+        tell(Refresh.UNSAVED)
         raise
     except ConnectorError as error:
         tell(category_of(error))
@@ -315,7 +328,8 @@ class Runner:
         self._locks: dict[str, asyncio.Lock] = {}
         self._save_waits = tuple(wait.total_seconds() for wait in save_waits)
         # As noted last; also where the notes cannot be written.
-        self._renewals: dict[str, _Renewal] = {}
+        # ``None`` for a note that cannot be made sense of.
+        self._renewals: dict[str, _Renewal | None] = {}
         self._unsaved: dict[str, _Unsaved] = {}
 
     @property
@@ -382,27 +396,41 @@ class Runner:
         """Forget a session held in memory: the owner signed in or deleted the account."""
         self._unsaved.pop(account_id, None)
 
-    def save_unsaved(self) -> None:
-        """Try once more to save every session held in memory, before the process ends."""
+    def save_unsaved(self, *, idle_only: bool = False) -> None:
+        """Try to save every session held in memory.
+
+        ``idle_only`` is for while the application runs: an account that something is being done
+        with is left to that. Without it the process ends, so this is the last try.
+        """
         for account_id in list(self._unsaved):
+            if idle_only and self.lock(account_id).locked():
+                continue
             try:
                 self._save_held(account_id)
             except NotFoundError:
                 pass
             except Exception as error:
-                _log.error("a renewed session could not be saved and is lost", exc_info=error)
+                # While running, it was logged when it happened and is tried again.
+                if not idle_only:
+                    _log.error("a renewed session could not be saved and is lost", exc_info=error)
 
     def _renewal(self, account_id: str) -> _Renewal | None:
-        if (known := self._renewals.get(account_id)) is not None:
-            return known
+        if account_id in self._renewals:
+            return self._renewals[account_id]
         try:
             stored = self._repo.load_renewal(account_id)
-            if stored is None:
-                return None
-            found = self._renewals[account_id] = _Renewal.decode(stored)
         except Exception as error:
             _log.warning("could not read the note about a renewal", exc_info=error)
             return None
+        if stored is None:
+            return None
+        try:
+            found = _Renewal.decode(stored)
+        except Exception as error:
+            # It will not read any better next time.
+            _log.warning("cannot make sense of the note about a renewal", exc_info=error)
+            found = None
+        self._renewals[account_id] = found
         return found
 
     def _keep(self, account_id: str, note: _Renewal) -> bool:
@@ -421,25 +449,32 @@ class Runner:
         if held is None:
             return
         try:
-            self._vault.store(account_id, "session", held.session)
+            self._vault.store(account_id, "session", held.session, at=held.at)
         except NotFoundError:
             self.drop_unsaved(account_id)
             raise
+        except Exception as error:
+            raise _UnsavedError from error
         self.drop_unsaved(account_id)
 
-    async def _save_again(self, account_id: str) -> None:
-        """Save the held session, trying a few times; raise the error of the last attempt."""
-        for wait in self._save_waits[:-1]:
-            await asyncio.sleep(wait)
+    async def _save_again(self, account_id: str, given_up: asyncio.Event, error: Exception) -> None:
+        """Save the held session, trying a few times unless nobody waits for it any more.
+
+        Raises the error of the last attempt, which is ``error`` if there is none here.
+        """
+        for wait in self._save_waits:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(wait):
+                    await given_up.wait()
+            if given_up.is_set():
+                break
             try:
                 self._save_held(account_id)
                 return
-            except NotFoundError:
-                raise
-            except Exception as error:
-                _log.warning("could not save a renewed session", exc_info=error)
-        await asyncio.sleep(self._save_waits[-1] if self._save_waits else 0)
-        self._save_held(account_id)
+            except _UnsavedError as again:
+                _log.warning("could not save a renewed session", exc_info=again)
+                error = again
+        raise error
 
     def _load_session(self, account_id: str) -> Session | None:
         """The session to use: one that is held in memory goes before the stored one."""
@@ -520,6 +555,8 @@ class Runner:
     async def _keep_alive(self, account: Account, connector: Connector) -> KeepAlive:
         try:
             refreshed = await self._refresh_stored(account, connector)
+        except _UnsavedError:
+            return Refresh.UNSAVED
         except SessionExpired:
             # Without a person the others sign in with the stored password at the next check.
             if connector.manifest.interactive_login:
@@ -555,11 +592,12 @@ class Runner:
                 self._vault.store(account_id, "session", session)
             except NotFoundError:
                 raise
-            except Exception:
+            except Exception as error:
+                if connector.manifest.keep_alive is None:
+                    raise
                 # The one before may be spent, so this one must not get lost.
-                if connector.manifest.keep_alive is not None:
-                    self._unsaved[account_id] = _Unsaved(session, self._clock())
-                raise
+                self._unsaved[account_id] = _Unsaved(session, self._clock())
+                raise _UnsavedError from error
             self.drop_unsaved(account_id)
 
         # A client keeps cookies, so none is shared or reused.
@@ -589,6 +627,8 @@ class Runner:
             return _unclear_login(unclear.error)
         except VaultError:
             return _VAULT_FAILED
+        except _UnsavedError:
+            return _SAVE_FAILED
         except NotCountedError:
             return _NOT_COUNTED
         except TimeoutError:
@@ -603,19 +643,14 @@ class Runner:
         if session is None:
             session = await self._login(account, connector, ctx)
         elif self._outdated(account.id, connector):
-            try:
-                session = await self._renew_kept(account, connector, ctx, session)
-            except SessionExpired:
-                if connector.manifest.interactive_login:
-                    # Only the owner can help, so nothing more is sent.
-                    raise _needs_owner() from None
-                session = await self._login(account, connector, ctx)
-                signed_in = True
+            session, signed_in = await self._renew_first(account, connector, ctx, session)
             renewed_first = True
         try:
             return await connector.fetch(ctx, session)
         except SessionExpired:
-            pass
+            # Signed in a moment ago, after a refused renewal: a check does that only once.
+            if signed_in and renewed_first:
+                raise
         # A session that was just renewed is not renewed again.
         if not renewed_first:
             try:
@@ -630,6 +665,18 @@ class Runner:
                 if signed_in:
                     raise
         return await connector.fetch(ctx, await self._login(account, connector, ctx))
+
+    async def _renew_first(
+        self, account: Account, connector: Connector, ctx: Context, session: Session
+    ) -> tuple[Session, bool]:
+        """The session to fetch with in place of an old one, and whether it was signed in."""
+        try:
+            return await self._renew_kept(account, connector, ctx, session), False
+        except SessionExpired:
+            if connector.manifest.interactive_login:
+                # Only the owner can help, so nothing more is sent.
+                raise _needs_owner() from None
+        return await self._login(account, connector, ctx), True
 
     def _outdated(self, account_id: str, connector: Connector) -> bool:
         """Whether a session that is kept alive is due for renewal."""
@@ -753,6 +800,8 @@ class Runner:
             self._note("keep_alive_recovered" if recovered else "keep_alive_ok", account)
         elif result is Refresh.REFUSED:
             self._note("keep_alive_expired", account)
+        elif result is Refresh.UNSAVED:
+            self._note("keep_alive_unsaved", account)
         else:
             self._note("keep_alive_failed", account, category=result)
 
@@ -769,17 +818,18 @@ class Runner:
         ``done`` is told how it went, whether or not somebody still waits for it.
         """
         renewed: list[Session] = []
+        given_up = asyncio.Event()
 
         async def refresh_and_save() -> None:
             before = self._unsaved.get(account_id)
             try:
                 renewed.append(await connector.refresh(ctx, session))
                 ctx.save_session(renewed[0])
-            except Exception:
+            except Exception as error:
                 held = self._unsaved.get(account_id)
                 if held is None or held is before:
                     raise
-                await self._save_again(account_id)
+                await self._save_again(account_id, given_up, error)
                 renewed[:] = [held.session]
 
         work = refresh_and_save()
@@ -787,6 +837,7 @@ class Runner:
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
+            given_up.set()
             await _finish_within(task, self._grace)
             raise
         return renewed[0]

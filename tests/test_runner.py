@@ -1387,12 +1387,12 @@ class FullDisk:
         self.refused = 0
         store = world.vault.store
 
-        def guarded(account_id: str, kind: Any, value: dict[str, Any]) -> None:
+        def guarded(account_id: str, kind: Any, value: dict[str, Any], **at: datetime) -> None:
             if kind == "session" and (self.full or self.failures):
                 self.failures = max(self.failures - 1, 0)
                 self.refused += 1
                 raise OperationalError("insert", {}, Exception("disk full"))
-            store(account_id, kind, value)
+            store(account_id, kind, value, **at)
 
         monkeypatch.setattr(world.vault, "store", guarded)
 
@@ -1434,7 +1434,7 @@ def test_a_session_that_cannot_be_saved_is_held_and_used(
     world.scripted.fetches = [fetch]
     runner = world.runner()
     for _ in range(3):
-        assert asyncio.run(runner.keep_alive(account_id)) is ErrorCategory.FORMAT_CHANGED
+        assert asyncio.run(runner.keep_alive(account_id)) is Refresh.UNSAVED
     # Each time the newest one is sent, never the spent one.
     assert sent == ["stored", "pair-1", "pair-2"]
     # The held session is young, so a check uses it as it is.
@@ -1592,3 +1592,118 @@ def test_a_restart_writes_no_second_line_and_knows_of_a_failure(
     assert renew() == []
     world.scripted.refreshes = [returns({"token": "again"})]
     assert renew() == ["keep_alive_recovered"]
+
+
+def test_a_check_signs_in_at_most_once_after_a_refused_renewal(world: World) -> None:
+    account_id = kept(world, interactive=False)
+    world.scripted.refreshes = [raises(SessionExpired())]
+    world.scripted.fetches = [raises(SessionExpired())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.scripted.calls == ["refresh", "login", "fetch"]
+    assert world.state(account_id) is AccountState.ACTION_REQUIRED
+
+
+def test_a_session_saved_late_keeps_the_time_it_was_obtained(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = kept(world)
+    world.vault = Vault(world.repo, bytes(range(32)), lambda: world.now)
+    disk = FullDisk(world, monkeypatch)
+    disk.full = True
+    runner = world.runner(now=lambda: world.now)
+    asyncio.run(runner.keep_alive(account_id))
+    disk.full = False
+    world.now += timedelta(minutes=20)
+    runner.save_unsaved()
+    assert world.repo.secret_updated_at(account_id, "session") == NOW
+
+
+@pytest.mark.parametrize("operation", ["check", "keep_alive"])
+def test_a_session_that_cannot_be_saved_is_our_own_fault(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    operation: str,
+) -> None:
+    caplog.set_level(logging.INFO)
+    account_id = kept(world)
+    FullDisk(world, monkeypatch).full = True
+    result = asyncio.run(getattr(world.runner(), operation)(account_id))
+    assert world.state(account_id) is not AccountState.ACTION_REQUIRED
+    if operation == "check":
+        assert result is RunOutcome.FAILED
+        assert_failed(world, account_id, None, AccountState.FAILING)
+        assert events(caplog) == ["keep_alive_unsaved", "check_save_error"]
+    else:
+        assert result is Refresh.UNSAVED
+        assert events(caplog) == ["keep_alive_unsaved"]
+
+
+def test_a_new_login_that_cannot_be_saved_is_our_own_fault_too(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = kept(world, interactive=False)
+    world.scripted.refreshes = [raises(SessionExpired())]
+    FullDisk(world, monkeypatch).full = True
+    assert world.check(account_id) is RunOutcome.FAILED
+    # The password is not sent again by itself.
+    assert_failed(world, account_id, None, AccountState.ACTION_REQUIRED)
+
+
+def count_note_reads(world: World, monkeypatch: pytest.MonkeyPatch, *, fail: bool) -> list[str]:
+    reads: list[str] = []
+    load = world.repo.load_renewal
+
+    def counted(account_id: str) -> bytes | None:
+        reads.append(account_id)
+        if fail:
+            raise OperationalError("select", {}, Exception("locked"))
+        return load(account_id)
+
+    monkeypatch.setattr(world.repo, "load_renewal", counted)
+    return reads
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["unreadable", "not_read"])
+def test_only_a_read_that_failed_is_tried_again(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fail: bool,
+) -> None:
+    account_id = kept(world)
+    world.repo.save_renewal(account_id, b"junk")
+    reads = count_note_reads(world, monkeypatch, fail=fail)
+    runner = world.runner()
+    for _ in range(3):
+        assert runner.last_attempt(account_id) is None
+    assert len(reads) == (3 if fail else 1)
+    assert caplog.text.count("the note about a renewal") == len(reads)
+
+
+def test_a_cancelled_renewal_does_not_try_to_save_again(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = kept(world)
+    disk = FullDisk(world, monkeypatch)
+    disk.full = True
+
+    async def run() -> None:
+        started, answer = asyncio.Event(), asyncio.Event()
+
+        async def slow(ctx: Context, session: Session) -> Session:
+            started.set()
+            await answer.wait()
+            return {"token": "rotated"}
+
+        world.scripted.refreshes = [slow]
+        task = asyncio.create_task(world.runner().keep_alive(account_id))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0.01)
+        answer.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert disk.refused == 1
