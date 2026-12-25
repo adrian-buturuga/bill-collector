@@ -26,7 +26,7 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
-from bill_collector.connectors.common import format_changed, rejected
+from bill_collector.connectors.common import check_refusal, format_changed, rejected
 from bill_collector.connectors.digi_pages import (
     Details,
     Listing,
@@ -37,12 +37,13 @@ from bill_collector.connectors.digi_pages import (
     bill_list,
     code_page,
     destinations,
+    has_radios,
     login_form,
     own_site,
     read_bills,
     read_details,
 )
-from bill_collector.connectors.http import is_html, send
+from bill_collector.connectors.http import is_html, is_markup, send
 from bill_collector.connectors.pages import Element, PageError, cookies, parse, restore
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
@@ -69,6 +70,9 @@ _HEADERS = {
     "Accept-Language": "ro-RO,ro;q=0.9,en;q=0.8",
 }
 _MAX_REDIRECTS = 5
+# Besides a captcha that is asked for, what shows that bot protection answered.
+_PROTECTION = ("incapsula", "imperva", "cf-chl")
+_PAID_COMPARED = 3
 # For one check, redirects included.
 _MOST_REQUESTS = 40
 
@@ -80,6 +84,18 @@ def _page(response: httpx.Response) -> Element:
         return parse(response.content.decode("utf-8", errors="replace"))
     except PageError:
         raise format_changed("bad_response") from None
+
+
+def _is_digis(text: str, expected: tuple[Check, ...]) -> bool:
+    """Whether a page is Digi's own, whatever it names, and not one of bot protection.
+
+    Digi's pages load a captcha nobody sees, so a page that has merely changed names one too.
+    """
+    page = parse(text)
+    if any(check(page) for check in expected):
+        return True
+    marked = any(mark in text.casefold() for mark in _PROTECTION)
+    return not marked and not asks_captcha(page)
 
 
 async def _send(
@@ -98,13 +114,11 @@ async def _send(
         _BASE + path,
         headers=headers,
         follow_redirects=False,
-        own_page=lambda text: any(check(parse(text)) for check in expected),
+        own_page=lambda text: _is_digis(text, expected),
         **request,
     )
-    if not response.has_redirect_location and response.status_code in (401, 403):
-        if is_html(response):
-            raise ConnectorError(ErrorCategory.BLOCKED, "http_status")
-        raise refusal
+    if not response.has_redirect_location:
+        check_refusal(response, refusal)
     return response
 
 
@@ -216,7 +230,7 @@ def _ask_address(ctx: Context, found: list[tuple[str, str]]) -> Challenge:
 
 async def _after_sign_in(ctx: Context) -> Session | Challenge:
     """Ask for the address if Digi wants one chosen, or else the sign-in is done."""
-    expected = (login_form, lambda page: bool(addresses(page)), own_site)
+    expected = (login_form, code_page, lambda page: bool(addresses(page)), own_site)
     response, moved = await _visit(ctx, "GET", _ADDRESSES, expected, SessionExpired())
     if moved == "/auth/2fa":
         raise SessionExpired
@@ -225,7 +239,7 @@ async def _after_sign_in(ctx: Context) -> Session | Challenge:
         return _session(ctx)
     if found := addresses(page):
         return _ask_address(ctx, found)
-    if not own_site(page):
+    if has_radios(page) or not own_site(page):
         raise format_changed()
     return _session(ctx)
 
@@ -240,10 +254,14 @@ async def _send_code(ctx: Context, challenge: Challenge, reply: Reply) -> Challe
         SessionExpired(),
         data={"action": "myAccount2FASend"} | target,
     )
-    _ended(response, moved)
-    # The answer is not JSON; if it is after all, it may say that nothing was sent.
-    if response is not None and _success(_json(response)) is False:
-        raise _not_done()
+    page = _ended(response, moved)
+    if response is not None:
+        # A page that is not known is no proof that a code is on its way.
+        if is_markup(response) and not (code_page(page) or own_site(page)):
+            raise format_changed()
+        # The answer is not JSON; if it is after all, it may say that nothing was sent.
+        if _success(_json(response)) is False:
+            raise _not_done()
     state = {"cookies": cookies(ctx.http), "target": target}
     return Challenge("code", _CODE, state=state)
 
@@ -289,12 +307,27 @@ async def _confirm(ctx: Context, challenge: Challenge, reply: Reply) -> Session:
         SessionExpired(),
         data={"address": address, "order-btn-id": ""},
     )
+    if moved == "/auth/2fa":
+        raise SessionExpired
     page = _ended(response, moved)
-    if addresses(page):
-        raise format_changed()
-    if response is not None and _success(_json(response)) is False:
-        raise _not_done()
+    if response is not None:
+        _require_confirmed(response, page)
     return _session(ctx)
+
+
+def _require_confirmed(response: httpx.Response, page: Element) -> None:
+    """Accept an empty answer, a reply that does not say it failed, or a page of the site."""
+    if not response.content.strip():
+        return
+    if is_html(response):
+        if has_radios(page) or not own_site(page):
+            raise format_changed()
+        return
+    data = _json(response)
+    if data is None:
+        raise format_changed()
+    if _success(data) is False:
+        raise _not_done()
 
 
 # --- reading ---
@@ -313,7 +346,12 @@ class _Reader:
         for _ in range(_MAX_REDIRECTS + 1):
             self.requests += 1
             response = await _send(
-                self.ctx, method, path, (expected, login_form), SessionExpired(), **request
+                self.ctx,
+                method,
+                path,
+                (expected, login_form, own_site),
+                SessionExpired(),
+                **request,
             )
             if not response.has_redirect_location:
                 break
@@ -384,14 +422,14 @@ def _open_bill(row: Row, details: Details) -> BillFacts:
 
 
 async def _newest_paid(reader: _Reader, listing: Listing) -> dict[str, str]:
-    """Check that the IDs of the paid bills stand beside their rows; the newest one's number."""
-    if not listing.paid:
-        return {}
-    newest = max(listing.paid, key=lambda row: row.issued)
-    details = _agreeing(newest, await reader.details(newest.bill_id))
-    if details.rest.minor != 0:
-        raise format_changed("conflicting_entries")
-    return {newest.bill_id: details.number}
+    """Check that the IDs of the paid bills stand beside their rows; the newest ones' numbers."""
+    numbers = {}
+    for row in sorted(listing.paid, key=lambda row: row.issued, reverse=True)[:_PAID_COMPARED]:
+        details = _agreeing(row, await reader.details(row.bill_id))
+        if details.rest.minor != 0 or not details.says_paid:
+            raise format_changed("conflicting_entries")
+        numbers[row.bill_id] = details.number
+    return numbers
 
 
 def _label(listing: Listing, location: str) -> str:
@@ -481,7 +519,7 @@ class DigiConnector:
         raise SessionExpired
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
-        """Read the list of bills, the newest paid one and every current one."""
+        """Read the list of bills, the newest paid ones and every current one."""
         stored = session.get("cookies")
         if isinstance(stored, list):
             restore(ctx.http, stored, {_HOST})

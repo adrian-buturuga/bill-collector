@@ -20,8 +20,10 @@ from bill_collector.connectors.pages import Element
 from bill_collector.domain.money import Money
 
 _CURRENCY = "RON"
-_CURRENT = "facturi curente"
-_PAID = "facturi achitate"
+_SECTION = re.compile(r"facturi (curente|achitate)", re.IGNORECASE)
+_TITLES = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_LONGEST_HEADING = 80
+_MOST_HEADING_WORDS = 6
 _PAID_WORDS = frozenset({"achitat\u0103", "achitata"})
 _PHONE_SELECTS = frozenset(
     {
@@ -42,7 +44,10 @@ _FLAGS = _NO_VALUE | {"1", "true", "false"}
 _WIDGETS = ("g-recaptcha", "h-captcha", "cf-turnstile")
 # On these, an id, class, name or source that names a captcha is one to be solved.
 _CHALLENGE_TAGS = ("img", "input", "iframe", "frame")
-_AMOUNT = re.compile(r"(-?[0-9]+\.[0-9]{2})\s*(?:LEI|RON)", re.IGNORECASE)
+# Commas are taken only where they stand exactly at the thousands, so none can be misread.
+_AMOUNT = re.compile(
+    r"(-?(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)\.[0-9]{2})\s*(?:LEI|RON)", re.IGNORECASE
+)
 _DATE = re.compile(r"([0-9]{2})-([0-9]{2})-([0-9]{4})")
 # The due date alone, or behind a word such as "Scadenta".
 _DUE = re.compile(r"(?:[^0-9]*scaden[^0-9]*)?([0-9]{2}-[0-9]{2}-[0-9]{4})", re.IGNORECASE)
@@ -148,16 +153,25 @@ def _hidden_phone(page: Element, hidden: list[Element]) -> str:
     return ""
 
 
+def has_radios(page: Element) -> bool:
+    """Whether there is something to choose, understood or not."""
+    return bool(page.find_all("input", type="radio"))
+
+
 def addresses(page: Element) -> list[tuple[str, str]]:
-    """The addresses to choose from, each as its value and its label."""
-    labels = {e.attributes.get("for"): _text(e) for e in page.find_all("label")}
-    found: list[tuple[str, str]] = []
-    for radio in page.find_all("input", type="radio"):
-        value = radio.attributes.get("value", "")
-        if "address" in radio.attributes.get("name", "") and value:
-            label = labels.get(radio.attributes.get("id", "")) or str(len(found) + 1)
-            found.append((value, label))
-    return found
+    """The addresses to choose from, each as its value and its label.
+
+    The radios are those named for an address, or else those that have a label.
+    """
+    labels = {e.attributes.get("for", ""): _text(e) for e in page.find_all("label")}
+    labels.pop("", None)
+    radios = [r for r in page.find_all("input", type="radio") if r.attributes.get("value")]
+    named = [r for r in radios if "address" in r.attributes.get("name", "")]
+    chosen = named or [r for r in radios if labels.get(r.attributes.get("id", ""))]
+    return [
+        (radio.attributes["value"], labels.get(radio.attributes.get("id", "")) or str(number))
+        for number, radio in enumerate(chosen, 1)
+    ]
 
 
 def _invisible(element: Element) -> bool:
@@ -223,40 +237,117 @@ class Listing:
     labels: dict[str, str] = field(repr=False)
 
 
-def _in_order(page: Element) -> Iterator[str | Element]:
-    """The texts and the rows of bills, as they stand on the page; no scripts."""
-    waiting: list[str | Element] = [page]
+def _short_texts(page: Element) -> dict[int, str]:
+    """The joined text of each element that is short enough to be a heading and holds no bill."""
+    found: dict[int, str] = {}
+    for element in reversed(list(page.iter())):
+        if element.tag == "script":
+            found[id(element)] = ""
+        elif all(id(child) in found and not _is_row(child) for child in element.children):
+            parts = [element.text]
+            for child in element.children:
+                parts += (found[id(child)], child.tail)
+            text = " ".join(" ".join(parts).split())
+            if len(text) <= _LONGEST_HEADING:
+                found[id(element)] = text
+    return found
+
+
+def _announces(text: str | None, titled: bool) -> str | None:
+    """Which list a heading with this text announces, if any; a sentence announces none.
+
+    Outside the elements for headings it has to be written with a capital, as headings are.
+    """
+    if text is None or len(text.split()) > _MOST_HEADING_WORDS or text.endswith((".", "!", "?")):
+        return None
+    match = _SECTION.search(text)
+    if match is None or not (titled or match[0].startswith("F")):
+        return None
+    return match[1].casefold()
+
+
+@dataclass(frozen=True, slots=True)
+class _Item:
+    """A bill's row, the heading of a list, another heading or a loose text."""
+
+    kind: str
+    element: Element | None = None
+    parent: Element | None = None
+    text: str = ""
+
+
+def _in_order(page: Element) -> Iterator[_Item]:
+    """What matters for the lists, as it stands on the page; no scripts."""
+    short = _short_texts(page)
+    waiting: list[_Item | tuple[Element, Element | None, bool]] = [(page, None, False)]
     while waiting:
-        item = waiting.pop()
-        if isinstance(item, str) or _is_row(item):
-            yield item
-        elif item.tag != "script":
-            for child in reversed(item.children):
-                waiting += (child.tail, child)
-            waiting.append(item.text)
+        current = waiting.pop()
+        if isinstance(current, _Item):
+            yield current
+            continue
+        element, parent, titled = current
+        titled = titled or element.tag in _TITLES
+        if _is_row(element):
+            yield _Item("row", element, parent)
+            continue
+        if element.tag == "script":
+            continue
+        kind = _announces(short.get(id(element)), titled)
+        # The innermost element that says it is the heading.
+        if kind and not any(_announces(short.get(id(c)), titled) for c in element.children):
+            yield _Item(kind)
+            continue
+        if element.tag in _TITLES and not _SECTION.search(_text(element)):
+            yield _Item("title")
+        for child in reversed(element.children):
+            waiting += (_loose(child.tail, titled), (child, element, titled))
+        waiting.append(_loose(element.text, titled))
+
+
+def _loose(text: str, titled: bool) -> _Item:
+    """A text beside elements, which may be a heading of its own."""
+    text = " ".join(text.split())
+    return _Item(_announces(text, titled) or "text", text=text)
+
+
+def _says_something(item: _Item) -> bool:
+    return item.kind != "text" or bool(item.text)
+
+
+def _is_other_heading(item: _Item) -> bool:
+    return item.kind == "title" or item.text.casefold().startswith("facturi")
 
 
 def _sections(page: Element) -> tuple[list[Element], list[Element]]:
-    """The rows under the heading of the current bills, and those under that of the paid ones."""
+    """The rows under the heading of the current bills, and those of the list of the paid ones.
+
+    A paid row belongs to the one list that follows the heading for the paid bills: another
+    heading, another text or another list may announce bills that are still to be paid.
+    """
     current: list[Element] = []
     paid: list[Element] = []
     section: list[Element] | None = None
-    words: list[str] = []
+    paid_list: Element | None = None
+    announced = interrupted = False
     for item in _in_order(page):
-        if isinstance(item, Element):
+        if item.element is not None:
             if section is None:
                 raise format_changed()
-            section.append(item)
+            if section is paid:
+                if interrupted or (paid and item.parent is not paid_list):
+                    raise format_changed()
+                paid_list = item.parent
+            section.append(item.element)
             continue
-        text = " ".join(item.split()).casefold()
-        words.append(text)
-        if text.startswith(_CURRENT):
-            section = current
-        elif text.startswith(_PAID):
+        if item.kind == "curente":
+            section, announced = current, True
+        elif item.kind == "achitate":
             section = paid
+        # Whatever follows a paid row, or looks like another heading, ends the list of the paid.
+        if section is paid and _says_something(item):
+            interrupted = interrupted or bool(paid) or _is_other_heading(item)
     # A section that is announced but whose rows are not found is not an empty one.
-    everything = " ".join(" ".join(words).split()).casefold()
-    if (_CURRENT in everything) is not bool(current):
+    if announced and not current:
         raise format_changed()
     return current, paid
 

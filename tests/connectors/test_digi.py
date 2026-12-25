@@ -128,11 +128,19 @@ def row(bill: Bill, current: bool, **changes: str) -> str:
             f'<div class="my-account-tbl-col description">Servicii <span>{bill.due}</span></div>'
         ),
         "amount": f'<div class="my-account-tbl-col amount">{bill.amount} LEI</div>',
+        "button": (
+            '<div class="my-account-tbl-col actions">'
+            '<button class="invoice-details" type="button">Detalii</button></div>'
+        ),
     } | changes
     return (
         f'<div class="my-account-tbl-row" data-invoice-address="{bill.address}">'
         f"{''.join(shown.values())}</div>"
     )
+
+
+def listed(rows: str) -> str:
+    return f'<div class="my-account-tbl invented">{rows}</div>'
 
 
 class Site:
@@ -160,8 +168,8 @@ class Site:
         if ids is None:
             ids = [bill.key for bill in (*self.current, *self.archived)]
         config = html.escape(json.dumps([{"id": key} for key in ids]))
-        current = "".join(row(bill, True) for bill in self.current)
-        archived = "".join(row(bill, False) for bill in self.archived)
+        current = listed("".join(row(bill, True) for bill in self.current))
+        archived = listed("".join(row(bill, False) for bill in self.archived))
         heading = f"<h3>Facturi curente</h3>{current}" if self.current else ""
         options = (
             '<select><option id="address-all">Toate adresele</option>'
@@ -237,12 +245,20 @@ class Site:
 
 def detail(bill: Bill, **changes: str) -> str:
     shown = {
-        "title": f"<h2>Factura INV-{bill.number} din data de {bill.issued}</h2>",
-        "total": f"<div><span>Total</span><span>{bill.amount} LEI</span></div>",
-        "rest": f"<div><span>Rest</span><span>{bill.rest} LEI</span></div>",
-        "status": f"<div><span>Status</span><span>{bill.status}</span></div>",
+        "title": f"<h4>Factura INV-{bill.number}<br>din data de {bill.issued}</h4>",
+        "address": f'<div class="x">Adresa: <span>{STREET}</span></div>',
+        "item": (
+            '<div class="popup-content-item"><h5 class="popup-content-item-header">Internet '
+            f'<span class="popup-content-item-price">{bill.amount} LEI</span></h5></div>'
+        ),
+        "total": f'<div class="x total">Total: <span>{bill.amount} LEI</span></div>',
+        "rest": f'<div class="x remaining">Rest: <span>{bill.rest} LEI</span></div>',
+        "status": f'<div class="x status">Status: <span>{bill.status}</span></div>',
     } | changes
-    return f'<div class="popup-content">{"".join(shown.values())}</div>'
+    return (
+        '<div class="invented popup-overlay popup-invoices"><div class="popup-content">'
+        f'<div class="popup-content-details">{"".join(shown.values())}</div></div></div>'
+    )
 
 
 # --- the contract ---
@@ -543,8 +559,8 @@ def test_a_code_that_was_not_sent(answer: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     "change",
     [
-        lambda s: setattr(s, "code_page", document("<form></form>", head="")),
-        lambda s: setattr(s, "code_page", document("", head="")),
+        lambda s: setattr(s, "code_page", document("<form></form>")),
+        lambda s: setattr(s, "code_page", document("")),
         lambda s: setattr(s, "after_login", "/auth/other"),
     ],
     ids=["no destination", "empty", "unknown step"],
@@ -552,7 +568,7 @@ def test_a_code_that_was_not_sent(answer: dict[str, Any]) -> None:
 def test_a_page_that_is_none_of_these(change: Callable[[Site], None]) -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/auth/other":
-            return httpx.Response(200, html=document("Maintenance", head=""))
+            return httpx.Response(200, html=document("Maintenance"))
         return site.handle(request)
 
     site, harness = start(change)
@@ -623,7 +639,7 @@ def test_what_the_bills_say() -> None:
         remaining=ron(6050),
         provider_status="Neachitat\u0103",
     )
-    # The newest paid one was looked at, so its number is known.
+    # The newest paid ones were looked at, so their numbers are known.
     assert bills["90003"] == BillFacts(
         provider_bill_id="90003",
         number="INV-003",
@@ -636,7 +652,7 @@ def test_what_the_bills_say() -> None:
     assert bills["90002"] == replace(
         bills["90003"],
         provider_bill_id="90002",
-        number=None,
+        number="INV-002",
         issue_date=date(2026, 1, 1),
     )
     assert cabin.bills == (bills["90002"],)
@@ -647,7 +663,7 @@ def test_only_what_is_needed_is_asked_for() -> None:
     session = signed_in(harness)
     site.calls.clear()
     fetch(harness, session)
-    assert site.calls == [INVOICES, DETAIL, DETAIL]
+    assert site.calls == [INVOICES, DETAIL, DETAIL, DETAIL]
 
 
 def test_an_address_without_a_name_in_the_list() -> None:
@@ -861,16 +877,345 @@ def many(count: int) -> list[Bill]:
 def test_at_most_40_requests() -> None:
     site, harness = start()
     session = signed_in(harness)
-    site.current = many(38)
+    site.current = many(36)
+    site.archived = [*PAID, Bill("001", "01-12-2025"), Bill("000", "01-11-2025")]
     site.calls.clear()
     snapshot = fetch(harness, session)
     assert snapshot.complete and len(site.calls) == 40
-    site.current = [*many(38), replace(OWED, number="500", address=CABIN)]
+    site.current = [*many(36), replace(OWED, number="500", address=CABIN)]
     site.calls.clear()
     snapshot = fetch(harness, session)
     assert not snapshot.complete and len(site.calls) == 40
     # An address that could not be read in full is left out.
     assert [item.provider_location_id for item in snapshot.locations] == [HOME]
+
+
+# --- the page that was seen, and pages that are not as expected ---
+
+
+def test_the_page_that_was_seen() -> None:
+    """Nothing to pay: no current section, as many IDs as rows, an unseen captcha."""
+    paid = [Bill(f"{n:03}", f"01-{n:02}-2026") for n in range(5, 0, -1)]
+    site, harness = start()
+    site.current, site.archived = [], paid
+    page = site.bills_page()
+    assert "Facturi curente" not in page and "recaptcha" in page
+    snapshot = fetch(harness, signed_in(harness))
+    assert snapshot.complete
+    assert [(bill.number, bill.remaining) for bill in bills_of(snapshot).values()] == [
+        ("INV-005", ron(0)),
+        ("INV-004", ron(0)),
+        ("INV-003", ron(0)),
+        (None, ron(0)),
+        (None, ron(0)),
+    ]
+    assert site.calls.count(DETAIL) == 3
+
+
+CHANGED = document('<a href="/my-account/x">Cont</a><p>Nou</p>')
+
+
+@pytest.mark.parametrize(
+    "page", [CHANGED, document("<p>Nou</p>")], ids=["of the site", "without links"]
+)
+def test_a_changed_list_is_not_bot_protection(page: str) -> None:
+    format_changed(lambda s: setattr(s, "page", page))
+
+
+@pytest.mark.parametrize(
+    "page",
+    [CHANGED, document("<p>nou</p>"), "<div><p>nou</p></div>"],
+    ids=["of the site", "without links", "fragment"],
+)
+def test_changed_details_are_not_bot_protection(page: str) -> None:
+    format_changed(lambda s: s.details.update({OWED.key: page}))
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        document("<p>Nou</p>" + ASKED),
+        document("<p>Nou</p>Incapsula"),
+        document("<p>Nou</p>", head='<script src="/cf-chl.js"></script>'),
+    ],
+    ids=["captcha", "incapsula", "cloudflare"],
+)
+def test_bot_protection_is_still_blocked(page: str) -> None:
+    site, harness = start()
+    session = signed_in(harness)
+    harness.handler = lambda request: httpx.Response(200, html=page)
+    assert refused(lambda: fetch(harness, session)) is ErrorCategory.BLOCKED
+
+
+def test_a_page_of_the_site_may_name_a_captcha() -> None:
+    format_changed(lambda s: setattr(s, "page", document('<a href="/auth/logout">x</a>' + ASKED)))
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (httpx.Response(200, html=code_page()), SessionExpired),
+        (httpx.Response(200, html=document("<p>Nou</p>")), SessionExpired),
+    ],
+    ids=["code page", "changed"],
+)
+def test_a_code_asked_for_again_after_the_address_steps(
+    answer: httpx.Response, expected: type[Exception]
+) -> None:
+    site, harness = start()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/address-select":
+            return httpx.Response(302, headers={"location": "/auth/2fa"})
+        if request.url.path == "/auth/2fa" and CHECK in site.calls:
+            return answer
+        return site.handle(request)
+
+    harness.handler = handle
+    with pytest.raises(expected):
+        signed_in(harness)
+
+
+def under(heading: str) -> Callable[[Site], None]:
+    """An unpaid bill, listed with its ID in its place, under a heading after the paid ones."""
+
+    def change(site: Site) -> None:
+        old = Bill("001", "01-12-2025", "99.00", rest="99.00", status="Neachitat&abreve;")
+        site.current, site.archived = [], [*PAID, old]
+        page = site.bills_page()
+        site.page = page.replace(row(old, False), heading + row(old, False))
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "<h3>Facturi restante</h3>",
+        "<div>Restante</div>",
+        '</div><h3>Facturi restante</h3><div class="my-account-tbl">',
+        '</div><div class="my-account-tbl">',
+    ],
+    ids=["in the list", "other words", "own list", "second list"],
+)
+def test_an_unpaid_bill_under_another_heading_is_not_paid(heading: str) -> None:
+    format_changed(under(heading))
+
+
+def test_another_heading_before_the_first_paid_row() -> None:
+    def change(site: Site) -> None:
+        site.current = []
+        page = site.bills_page()
+        site.page = page.replace("Facturi achitate</h3>", "Facturi achitate</h3><h3>Altele</h3>")
+
+    format_changed(change)
+
+
+@pytest.mark.parametrize("which", [0, 1, 2])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "<div>Status: <span>Neachitat&abreve;</span></div>"},
+        {"status": ""},
+        {"rest": "<div>Rest: <span>1.00 LEI</span></div>"},
+    ],
+    ids=["called unpaid", "no status", "something left"],
+)
+def test_the_newest_three_paid_have_to_be_paid(which: int, changes: dict[str, str]) -> None:
+    paid = [*PAID, Bill("001", "01-12-2025")]
+
+    def change(site: Site) -> None:
+        site.current, site.archived = [], paid
+        site.details[paid[which].key] = detail(paid[which], **changes)
+
+    format_changed(change)
+
+
+def nothing_current(replacement: str) -> Callable[[Site], None]:
+    def change(site: Site) -> None:
+        site.current = []
+        page = site.bills_page()
+        assert "<h3>Facturi achitate</h3>" in page
+        site.page = page.replace("<h3>Facturi achitate</h3>", replacement)
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "<h3>Facturi <b>achitate</b></h3>",
+        "<h3><span>Facturi</span> <span>achitate</span></h3>",
+        "<div>Istoric Facturi achitate</div>",
+        "<h3>FACTURI ACHITATE (2)</h3>",
+        "<h3><span>facturi achitate</span></h3>",
+        "<p>Nu aveti facturi curente</p><h3>Facturi achitate</h3>",
+        "<p>Facturi curente apar aici in trei zile de la emitere.</p><h3>Facturi achitate</h3>",
+        "<p>Nu aveti <b>facturi curente</b></p><h3>Facturi achitate</h3>",
+    ],
+)
+def test_headings_that_are_understood(heading: str) -> None:
+    assert [bill.remaining for bill in bills_of(read(nothing_current(heading))).values()] == [
+        ron(0),
+        ron(0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "<h3>Facturi <b>curente</b></h3><h3>Facturi achitate</h3>",
+        "<div>Facturi curente (1)</div><h3>Facturi achitate</h3>",
+        "<p>Facturile dvs. facturi achitate apar mai jos, dupa procesare.</p>",
+    ],
+    ids=["split", "with a count", "only a sentence"],
+)
+def test_headings_without_their_rows(heading: str) -> None:
+    format_changed(nothing_current(heading))
+
+
+def confirming(response: httpx.Response) -> Callable[[], Session]:
+    site, harness = start(lambda s: setattr(s, "addresses", ("71001",)))
+    harness.handler = lambda request: (
+        response if request.url.path.endswith("confirm-existing") else site.handle(request)
+    )
+    return lambda: signed_in(harness)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(302, headers={"location": "/"}),
+        httpx.Response(200, json={"success": True}),
+        httpx.Response(200, json={}),
+        httpx.Response(200),
+        httpx.Response(200, html=CHANGED),
+    ],
+    ids=["moved", "json", "empty json", "empty", "page of the site"],
+)
+def test_an_address_that_is_confirmed(response: httpx.Response) -> None:
+    site, harness = start(lambda s: setattr(s, "addresses", ("71001",)))
+    cookie = {"set-cookie": "DGSESS=invented-9999; Path=/; Secure"}
+    harness.handler = lambda request: (
+        httpx.Response(
+            response.status_code, headers={**response.headers, **cookie}, content=response.content
+        )
+        if request.url.path.endswith("confirm-existing")
+        else site.handle(request)
+    )
+    assert signed_in(harness)["cookies"]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (httpx.Response(200, html=MAINTENANCE), ErrorCategory.FORMAT_CHANGED),
+        (httpx.Response(200, html=document("<p>Nou</p>")), ErrorCategory.FORMAT_CHANGED),
+        (httpx.Response(200, text="OK"), ErrorCategory.FORMAT_CHANGED),
+        (
+            httpx.Response(200, html=document('<a href="/auth/logout">x</a><input type="radio">')),
+            ErrorCategory.FORMAT_CHANGED,
+        ),
+    ],
+    ids=["maintenance", "changed", "text", "radios"],
+)
+def test_an_address_that_is_not_confirmed(
+    response: httpx.Response, expected: ErrorCategory
+) -> None:
+    assert refused(confirming(response)) is expected
+
+
+def test_a_code_asked_for_after_the_address_was_confirmed() -> None:
+    site, harness = start(lambda s: setattr(s, "addresses", ("71001",)))
+    harness.handler = lambda request: (
+        httpx.Response(302, headers={"location": "/auth/2fa"})
+        if request.url.path.endswith("confirm-existing")
+        else site.handle(request)
+    )
+    with pytest.raises(SessionExpired):
+        signed_in(harness)
+
+
+def address_select(body: str) -> tuple[Site, Harness]:
+    site, harness = start()
+    page = document('<a href="/auth/logout">x</a>' + body)
+    harness.handler = lambda request: (
+        httpx.Response(200, html=page)
+        if "address-select" in request.url.path
+        else site.handle(request)
+    )
+    return site, harness
+
+
+def test_addresses_named_only_by_their_labels() -> None:
+    _, harness = address_select(
+        '<form><input type="radio" name="loc" id="a" value="7"><label for="a">S1</label></form>'
+    )
+    question = reply(harness, reply(harness, log_in(harness), "0"), CODE)
+    assert isinstance(question, Challenge) and [label for _, label in question.options] == ["S1"]
+
+
+@pytest.mark.parametrize(
+    "radios",
+    [
+        '<input type="radio" name="loc" value="7">',
+        '<input type="radio" name="address">',
+    ],
+    ids=["no label", "no value"],
+)
+def test_radios_that_are_not_understood(radios: str) -> None:
+    _, harness = address_select(f"<form>{radios}</form>")
+    assert refused(lambda: signed_in(harness)) is ErrorCategory.FORMAT_CHANGED
+
+
+def sending(response: httpx.Response) -> tuple[Harness, Challenge]:
+    _, harness = start()
+    channel = log_in(harness)
+    assert isinstance(channel, Challenge)
+    harness.requests.clear()
+    harness.handler = lambda request: response
+    return harness, channel
+
+
+@pytest.mark.parametrize(
+    "page", [MAINTENANCE, CHANGED.replace("my-account", "other")], ids=["maintenance", "changed"]
+)
+def test_a_page_that_is_no_proof_of_a_code(page: str) -> None:
+    harness, channel = sending(httpx.Response(200, html=page))
+    assert refused(lambda: reply(harness, channel, "0")) is ErrorCategory.FORMAT_CHANGED
+    assert len(harness.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [httpx.Response(200, html="OK"), httpx.Response(200), httpx.Response(200, html=code_page())],
+    ids=["text", "empty", "code page"],
+)
+def test_an_answer_after_which_the_code_is_asked_for(response: httpx.Response) -> None:
+    harness, channel = sending(response)
+    assert isinstance(reply(harness, channel, "0"), Challenge)
+
+
+@pytest.mark.parametrize(
+    ("written", "minor"), [("1,234.50", 123450), ("12,345,678.00", 1234567800)]
+)
+def test_thousands(written: str, minor: int) -> None:
+    bill = replace(OWED, amount=written, rest=written)
+    found = bills_of(read(lambda s: setattr(s, "current", [bill])))["90004"]
+    assert (found.total, found.remaining) == (ron(minor), ron(minor))
+
+
+@pytest.mark.parametrize(
+    "written", ["1,23.40", "1,23.4", "1.234,50", "12,34.00", "0,123.00", "1,234", "1234"]
+)
+def test_thousands_that_could_be_misread(written: str) -> None:
+    format_changed(lambda s: setattr(s, "current", [replace(OWED, amount=written)]))
+
+
+@pytest.mark.parametrize("key", ["detail.captcha", "detail.wrong_code"])
+def test_the_texts_name_no_provider(key: str) -> None:
+    for language in ("en", "ro"):
+        assert "Digi" not in load_texts(language)[key]
 
 
 # --- sessions ---
@@ -882,7 +1227,8 @@ def test_cookies_are_saved_as_they_are_renewed() -> None:
     before = session["cookies"][0]["value"]
     harness.saved.clear()
     fetch(harness, session)
-    assert [made for made, _ in harness.saved] == [len(harness.requests) - n for n in (2, 1, 0)]
+    made_so_far = len(harness.requests)
+    assert [made for made, _ in harness.saved] == [made_so_far - n for n in (3, 2, 1, 0)]
     latest = harness.saved[-1][1]["cookies"][0]["value"]
     assert latest == f"invented-{site.renewals:04}" != before
 
