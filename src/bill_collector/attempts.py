@@ -2,6 +2,11 @@
 
 Providers lock accounts after too many attempts, and each one may cost a text message, so
 successful ones count as well. Kept in the database, so that a restart forgets none.
+
+A clock may be wrong for a while, so the time of an attempt is never changed. While it is
+later than the clock, the attempt counts from when it was first seen like that, and afterwards
+from its own time again. So if the clock was up to a day ahead when a password was sent, the
+wait can last up to 48 hours.
 """
 
 import logging
@@ -90,11 +95,16 @@ class Attempts:
             _log.error("could not update the count of sign-ins", exc_info=error)
 
     def _recent(self, account_id: str) -> list[LoginAttempt]:
+        """Those of the last day, each at the time it counts from, the earliest first."""
         now = self._clock()
         made = self._repo.list_login_attempts(account_id)
-        # Later than now if the clock was set back, and might then count for too long.
-        if any(attempt.at > now for attempt in made):
-            self._note(lambda: self._repo.limit_login_attempts_to(now))
-        return [
-            replace(attempt, at=min(attempt.at, now)) for attempt in made if now - attempt.at < _DAY
-        ]
+        if any(a.at > now and (a.seen_ahead_at is None or a.seen_ahead_at > now) for a in made):
+            self._note(lambda: self._repo.see_login_attempts_ahead(now))
+        counted = [replace(a, at=_counts_from(a, now)) for a in made]
+        return sorted((a for a in counted if now - a.at < _DAY), key=lambda a: a.at)
+
+
+def _counts_from(attempt: LoginAttempt, now: datetime) -> datetime:
+    if attempt.at <= now:
+        return attempt.at
+    return min(attempt.seen_ahead_at or now, now)

@@ -158,8 +158,9 @@ Repeated wrong passwords or too many requests could lock the owner out at the pr
   "Check now" works at most once in 15 minutes. After a provider refuses requests, nothing is
   sent to it automatically for at least 6 hours.
 - **What remains:** the limits of the providers are not known. The same login added as two
-  accounts, or used in another program, is counted apart, and a clock that is set wrong and then
-  corrected can end the wait early. A provider may block the account for automated access at all.
+  accounts, or used in another program, is counted apart. A clock that is set ahead ends the wait
+  early, and if it was up to a day ahead when a password was sent, the wait can last up to 48
+  hours. A provider may block the account for automated access at all.
 
 ## Not defended against
 

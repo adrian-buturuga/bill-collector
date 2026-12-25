@@ -16,6 +16,7 @@ def upgrade() -> None:
         sa.Column("account_id", sa.String(), nullable=False),
         sa.Column("at", sa.DateTime(), nullable=False),
         sa.Column("failed", sa.Boolean(), nullable=False),
+        sa.Column("seen_ahead_at", sa.DateTime()),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_login_attempt")),
         sa.ForeignKeyConstraint(
             ["account_id"],

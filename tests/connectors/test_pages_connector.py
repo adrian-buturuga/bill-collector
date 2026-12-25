@@ -49,13 +49,13 @@ class PagesConnector:
             raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "missing_fields")
         return page
 
-    async def _signed_in_page(
-        self, ctx: Context, session: Session, path: str, mark: str
-    ) -> Element:
-        restore(ctx.http, session["cookies"], self.manifest.hosts)
+    async def _signed_in_page(self, ctx: Context, path: str, mark: str) -> Element:
+        before = cookies(ctx.http)
         page = await self._page(ctx, path, mark)
         if _sign_in_form(page):
             raise SessionExpired
+        if cookies(ctx.http) != before:
+            ctx.save_session({"cookies": cookies(ctx.http)})
         return page
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
@@ -68,17 +68,18 @@ class PagesConnector:
         raise AssertionError("this provider asks nothing")
 
     async def refresh(self, ctx: Context, session: Session) -> Session:
-        await self._signed_in_page(ctx, session, "/keep", "account")
-        renewed = {"cookies": cookies(ctx.http)}
-        ctx.save_session(renewed)
-        return renewed
+        restore(ctx.http, session["cookies"], self.manifest.hosts)
+        await self._signed_in_page(ctx, "/keep", "account")
+        return {"cookies": cookies(ctx.http)}
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
-        page = await self._signed_in_page(ctx, session, "/addresses", "addresses")
+        # Once: restoring again would undo what the provider renews on the way.
+        restore(ctx.http, session["cookies"], self.manifest.hosts)
+        page = await self._signed_in_page(ctx, "/addresses", "addresses")
         locations = []
         for address in page.find_all("li"):
             number = address.attributes["data-address"]
-            bills = await self._signed_in_page(ctx, session, f"/bills/{number}", "bills")
+            bills = await self._signed_in_page(ctx, f"/bills/{number}", "bills")
             found = tuple(
                 BillFacts(row.attributes["data-bill"], None, None, None, None, None)
                 for row in bills.find_all("tr")
@@ -105,8 +106,6 @@ def _session_cookie(token: str) -> dict[str, str]:
 
 
 class TestPages(ConnectorContract):
-    fetch_rotates_tokens = False
-
     def connector(self) -> Connector:
         return PagesConnector()
 
@@ -128,7 +127,10 @@ class TestPages(ConnectorContract):
         if path == "/keep":
             return _html('<div id="account"></div>', headers=_session_cookie("renewed"))
         if path == "/addresses":
-            return _html('<ul id="addresses"><li data-address="1">Home</li></ul>')
+            page = '<ul id="addresses"><li data-address="1">Home</li></ul>'
+            return _html(page, headers=_session_cookie("fetched"))
+        if "sid=fetched" not in request.headers["cookie"]:
+            return _html(SIGN_IN_PAGE)
         return _html('<table id="bills"><tr data-bill="b1"></tr></table>')
 
     def respond_expired(self, connector: Connector, request: httpx.Request) -> httpx.Response:

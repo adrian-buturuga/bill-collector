@@ -148,7 +148,8 @@ def parse(text: str) -> Element:
 def cookies(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     """The client's cookies as plain values, to be stored with a session.
 
-    A domain that starts with a dot includes the hosts under it; any other is of one host.
+    A domain that starts with a dot includes the hosts under it. Any other was set by one
+    host, but the jar is lenient and sends such a cookie to the hosts under that one as well.
     """
     return [
         {
@@ -172,16 +173,32 @@ def _belongs(domain: str, hosts: Collection[str]) -> bool:
     return "." in parent and any(host == parent or host.endswith(domain) for host in hosts)
 
 
+def _is_whole(stored: object) -> bool:
+    """Whether an entry has all that :func:`cookies` writes, each of its type."""
+    return (
+        isinstance(stored, dict)
+        and all(isinstance(stored.get(key), str) for key in ("name", "domain", "path"))
+        and "value" in stored
+        and isinstance(stored["value"], str | None)
+        and "expiry" in stored
+        and type(stored["expiry"]) in (int, type(None))
+    )
+
+
 def restore(
     client: httpx.AsyncClient, cookies: list[dict[str, Any]], hosts: Collection[str]
 ) -> None:
     """Give a client the cookies that :func:`cookies` returned.
 
-    Those of another host and the expired ones are dropped.
+    Those of another host, the expired ones and damaged entries are dropped. To be called once,
+    before the first request of an operation: it overwrites, so a later call would put back
+    what the provider has renewed meanwhile.
     """
     allowed = {host.lower() for host in hosts}
     now = time.time()
     for stored in cookies:
+        if not _is_whole(stored):
+            continue
         domain, expiry = stored["domain"], stored["expiry"]
         if not _belongs(domain, allowed) or (expiry is not None and expiry <= now):
             continue

@@ -240,6 +240,7 @@ class LoginAttempt:
 
     at: datetime
     failed: bool
+    seen_ahead_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -946,11 +947,12 @@ class Repo:
     # Sign-ins
 
     def add_login_attempt(self, account_id: str, now: datetime, *, older_than: datetime) -> None:
-        """Add one, and delete those of every account made at ``older_than`` or before."""
+        """Add one, and delete those of the account made at ``older_than`` or before."""
         require_aware(now)
         with self._writer.begin() as connection:
             _require(connection, account, account_id)
-            connection.execute(delete(login_attempt).where(login_attempt.c.at <= older_than))
+            old = and_(login_attempt.c.account_id == account_id, login_attempt.c.at <= older_than)
+            connection.execute(delete(login_attempt).where(old))
             connection.execute(
                 insert(login_attempt).values(account_id=account_id, at=now, failed=False)
             )
@@ -958,15 +960,20 @@ class Repo:
     def list_login_attempts(self, account_id: str) -> list[LoginAttempt]:
         """Those of an account, in the order in which they were made."""
         query = (
-            select(login_attempt.c.at, login_attempt.c.failed)
+            select(login_attempt.c.at, login_attempt.c.failed, login_attempt.c.seen_ahead_at)
             .where(login_attempt.c.account_id == account_id)
             .order_by(login_attempt.c.id)
         )
         return [LoginAttempt(**row) for row in self._rows(query)]
 
-    def limit_login_attempts_to(self, now: datetime) -> None:
-        """Move those of every account that are later than ``now`` back to it."""
-        statement = update(login_attempt).where(login_attempt.c.at > now).values(at=now)
+    def see_login_attempts_ahead(self, now: datetime) -> None:
+        """Note ``now`` on those later than it that have no note, or a later one."""
+        seen = login_attempt.c.seen_ahead_at
+        statement = (
+            update(login_attempt)
+            .where(login_attempt.c.at > now, or_(seen.is_(None), seen > now))
+            .values(seen_ahead_at=now)
+        )
         with self._writer.begin() as connection:
             connection.execute(statement)
 

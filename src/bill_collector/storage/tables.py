@@ -183,6 +183,8 @@ login_attempt = Table(
     _owner("account_id", "account.id"),
     Column("at", UTCDateTime, nullable=False),
     Column("failed", Boolean, nullable=False),
+    # When it was first found to be later than the clock, which was wrong then or before.
+    Column("seen_ahead_at", UTCDateTime),
     Index(None, "account_id"),
 )
 

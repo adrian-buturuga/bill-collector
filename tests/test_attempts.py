@@ -82,16 +82,76 @@ def test_the_fourth_in_a_quarter_hour_is_refused_after_a_restart(world: World) -
     assert limit is not None and limit.until == NOW + timedelta(minutes=15)
 
 
-def test_a_clock_set_back_neither_frees_nor_blocks_for_longer_than_a_day(world: World) -> None:
+def made(world: World, at: datetime, count: int = 8) -> None:
+    """Attempts of a process whose clock shows ``at``."""
+    world.now = at
     attempts = world.start()
-    for _ in range(8):
+    for _ in range(count):
         attempts.add(world.account)
-    world.now = NOW - timedelta(days=30)
+
+
+def until(world: World, at: datetime) -> datetime | None:
+    """A look by a new process whose clock shows ``at``: until when it has to wait."""
+    world.now = at
     limit = world.start().limit(world.account)
-    assert limit is not None and limit.until == world.now + timedelta(hours=24)
-    # The new time of those attempts is remembered, so it does not move on with the clock.
-    world.now += timedelta(hours=24)
-    assert world.start().limit(world.account) is None
+    return None if limit is None else limit.until
+
+
+SECOND = timedelta(seconds=1)
+DAY = timedelta(hours=24)
+
+
+@pytest.mark.parametrize(
+    ("wrong", "count", "wait"),
+    [
+        # A computer without a clock battery starts like that.
+        (datetime(1970, 1, 1, tzinfo=UTC), 8, DAY),
+        (NOW - timedelta(minutes=40), 3, timedelta(minutes=15)),
+    ],
+)
+def test_a_clock_that_was_behind_for_a_while_erases_nothing(
+    world: World, wrong: datetime, count: int, wait: timedelta
+) -> None:
+    made(world, NOW, count)
+    assert until(world, wrong) is not None
+    assert until(world, NOW + timedelta(minutes=1)) == NOW + wait
+
+
+def test_a_clock_set_back_for_good_neither_frees_nor_blocks_for_longer_than_a_day(
+    world: World,
+) -> None:
+    made(world, NOW)
+    back = NOW - timedelta(days=30)
+    assert until(world, back) == back + DAY
+    assert until(world, back + DAY - SECOND) == back + DAY
+    assert until(world, back + DAY) is None
+
+
+def test_a_clock_that_was_years_ahead_does_not_block_for_longer_than_a_day(world: World) -> None:
+    made(world, NOW + timedelta(days=5 * 365))
+    assert until(world, NOW) == NOW + DAY
+    assert until(world, NOW + DAY - SECOND) == NOW + DAY
+    assert until(world, NOW + DAY) is None
+
+
+def test_a_clock_that_was_hours_ahead_frees_never_early_and_at_the_latest_a_day_after_it(
+    world: World,
+) -> None:
+    ahead = timedelta(hours=10)
+    made(world, NOW + ahead)
+    assert until(world, NOW) == NOW + DAY
+    assert until(world, NOW + DAY - SECOND) is not None
+    assert until(world, NOW + ahead + DAY - SECOND) == NOW + ahead + DAY
+    assert until(world, NOW + ahead + DAY) is None
+
+
+def test_attempts_are_limited_in_the_order_of_their_times(world: World) -> None:
+    ahead = NOW + timedelta(hours=10)
+    made(world, ahead, 2)
+    assert until(world, NOW) is None
+    made(world, ahead - timedelta(minutes=1), 1)
+    # The one made last is the earliest once the others count from their own times again.
+    assert until(world, ahead) == ahead + timedelta(minutes=14)
 
 
 def test_a_count_that_cannot_be_corrected_is_still_applied(world: World) -> None:
@@ -104,13 +164,16 @@ def test_a_count_that_cannot_be_corrected_is_still_applied(world: World) -> None
     assert limit is not None and limit.until == world.now + timedelta(minutes=15)
 
 
-def test_attempts_older_than_a_day_are_deleted(world: World) -> None:
+def test_adding_deletes_the_old_attempts_of_that_account_only(world: World) -> None:
     attempts = world.start()
     attempts.add(world.account)
     attempts.add(world.other)
+    # As a clock that is wrong by more than a day would have it.
     world.now = NOW + timedelta(hours=24)
     attempts.add(world.account)
-    assert world.query("SELECT count(*) FROM login_attempt") == [(1,)]
+    rows = world.query("SELECT account_id, count(*) FROM login_attempt GROUP BY account_id")
+    assert set(rows) == {(world.account, 1), (world.other, 1)}
+    assert world.query("SELECT count(*) FROM login_attempt WHERE at < '2026-12-24'") == [(1,)]
 
 
 def test_failures_survive_a_restart_and_a_success_clears_them(world: World) -> None:

@@ -201,3 +201,33 @@ def test_restored_cookies_are_not_sent_without_encryption() -> None:
     http = client()
     restore(http, [stored_cookie("www.digi.ro")], HOSTS)
     assert all(cookie.secure for cookie in http.cookies.jar)
+
+
+GOOD = stored_cookie("www.digi.ro")
+DAMAGED: list[object] = [
+    None,
+    "sid=1",
+    ["n", "v"],
+    {},
+    *({k: v for k, v in GOOD.items() if k != missing} for missing in GOOD),
+    GOOD | {"name": None},
+    GOOD | {"name": 1},
+    GOOD | {"value": 5},
+    GOOD | {"domain": None},
+    GOOD | {"path": 3},
+    GOOD | {"expiry": "4000000000"},
+    GOOD | {"expiry": True},
+]
+
+
+@pytest.mark.parametrize("entry", DAMAGED)
+def test_a_damaged_entry_is_skipped(entry: object) -> None:
+    http = client()
+    restore(http, [entry, GOOD | {"name": "kept"}], HOSTS)  # type: ignore[list-item]
+    assert [c["name"] for c in cookies(http)] == ["kept"]
+
+
+def test_a_cookie_may_be_without_a_value() -> None:
+    http = client()
+    restore(http, [GOOD | {"value": None}], HOSTS)
+    assert [c["value"] for c in cookies(http)] == [None]
