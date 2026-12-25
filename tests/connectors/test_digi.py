@@ -882,7 +882,14 @@ def test_at_most_40_requests() -> None:
     site.calls.clear()
     snapshot = fetch(harness, session)
     assert snapshot.complete and len(site.calls) == 40
-    site.current = [*many(36), replace(OWED, number="500", address=CABIN)]
+    # One more, and the paid bills can no longer be compared with their details.
+    site.current = many(37)
+    site.calls.clear()
+    assert refused(lambda: fetch(harness, session)) is ErrorCategory.FORMAT_CHANGED
+    assert len(site.calls) <= 40
+    # Without paid bills, what was not read is left out.
+    site.current = [*many(39), replace(OWED, number="500", address=CABIN)]
+    site.archived = []
     site.calls.clear()
     snapshot = fetch(harness, session)
     assert not snapshot.complete and len(site.calls) == 40
@@ -947,6 +954,22 @@ def test_bot_protection_is_still_blocked(page: str) -> None:
     assert refused(lambda: fetch(harness, session)) is ErrorCategory.BLOCKED
 
 
+@pytest.mark.parametrize(
+    "body",
+    ["<p>Rezolvati CAPTCHA pentru a continua</p>", "<p><br>captcha</p>"],
+    ids=["text", "tail"],
+)
+@pytest.mark.parametrize("head", [SCRIPTS, ""], ids=["with the script", "without"])
+def test_a_captcha_named_in_words_is_blocked(body: str, head: str) -> None:
+    page = document(body, head=head)
+    assert refused(lambda: read(lambda s: setattr(s, "page", page))) is ErrorCategory.BLOCKED
+
+
+def test_a_captcha_named_only_in_a_script_is_a_changed_page() -> None:
+    page = document("<p>Nou</p><script>var captcha = 1;</script>")
+    format_changed(lambda s: setattr(s, "page", page))
+
+
 def test_a_page_of_the_site_may_name_a_captcha() -> None:
     format_changed(lambda s: setattr(s, "page", document('<a href="/auth/logout">x</a>' + ASKED)))
 
@@ -980,8 +1003,9 @@ def under(heading: str) -> Callable[[Site], None]:
     """An unpaid bill, listed with its ID in its place, under a heading after the paid ones."""
 
     def change(site: Site) -> None:
+        # Older than the newest three, which are compared whatever the layout.
         old = Bill("001", "01-12-2025", "99.00", rest="99.00", status="Neachitat&abreve;")
-        site.current, site.archived = [], [*PAID, old]
+        site.current, site.archived = [], [*PAID, Bill("000", "15-12-2025"), old]
         page = site.bills_page()
         site.page = page.replace(row(old, False), heading + row(old, False))
 
@@ -1002,13 +1026,111 @@ def test_an_unpaid_bill_under_another_heading_is_not_paid(heading: str) -> None:
     format_changed(under(heading))
 
 
-def test_another_heading_before_the_first_paid_row() -> None:
+YEARS = [Bill(f"{n:03}", f"01-{n:02}-2026") for n in range(6, 0, -1)]
+
+
+def wrapped(rows: list[str]) -> str:
+    return "".join(map(listed, rows))
+
+
+LAYOUTS: dict[str, Callable[[list[str]], str]] = {
+    "year": lambda r: listed("".join(r[:4]) + "<div>2025</div>" + "".join(r[4:])),
+    "two lists": lambda r: listed("".join(r[:4])) + listed("".join(r[4:])),
+    "own wrappers": wrapped,
+    "bare heading": lambda r: listed("".join(r)),
+    "sentence": lambda r: (
+        "<p>Facturile achitate online apar in 24 de ore.</p>" + listed("".join(r))
+    ),
+    "column titles": lambda r: "<h5>Data</h5><h5>Suma</h5>" + listed("".join(r)),
+}
+
+
+def paid_history(layout: str, bills: list[Bill]) -> Callable[[Site], None]:
     def change(site: Site) -> None:
-        site.current = []
+        site.current, site.archived = [], bills
         page = site.bills_page()
-        site.page = page.replace("Facturi achitate</h3>", "Facturi achitate</h3><h3>Altele</h3>")
+        rows = [row(bill, False) for bill in bills]
+        heading, shown = "<h3>Facturi achitate</h3>", LAYOUTS[layout](rows)
+        replaced = heading + shown
+        if layout == "bare heading":
+            replaced = f"<div>Facturi achitate{shown}</div>"
+        assert heading + listed("".join(rows)) in page
+        site.page = page.replace(heading + listed("".join(rows)), replaced)
+
+    return change
+
+
+def fetched(change: Callable[[Site], None]) -> tuple[Site, Snapshot]:
+    site, harness = start()
+    session = signed_in(harness)
+    change(site)
+    site.calls.clear()
+    return site, fetch(harness, session)
+
+
+@pytest.mark.parametrize(
+    ("layout", "reads"),
+    [
+        ("year", 5),
+        ("two lists", 5),
+        ("own wrappers", 6),
+        ("bare heading", 3),
+        ("sentence", 6),
+        ("column titles", 6),
+    ],
+)
+def test_layouts_of_the_paid_history(layout: str, reads: int) -> None:
+    site, snapshot = fetched(paid_history(layout, YEARS))
+    assert snapshot.complete
+    assert [bill.remaining for bill in bills_of(snapshot).values()] == [ron(0)] * 6
+    # The newest three, and every row after the first interruption.
+    assert site.calls.count(DETAIL) == reads
+
+
+@pytest.mark.parametrize("layout", [name for name in LAYOUTS if name != "bare heading"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "<div>Status: <span>Neachitat&abreve;</span></div>"},
+        {"rest": "<div>Rest: <span>45.00 LEI</span></div>"},
+        {"total": "<div>Total: <span>46.00 LEI</span></div>"},
+        {"title": "<h4>Factura INV-001 din data de 02-01-2026</h4>"},
+    ],
+    ids=["called unpaid", "something left", "amount", "date"],
+)
+def test_every_row_after_an_interruption_has_to_agree(layout: str, changes: dict[str, str]) -> None:
+    def change(site: Site) -> None:
+        paid_history(layout, YEARS)(site)
+        site.details[YEARS[-1].key] = detail(YEARS[-1], **changes)
 
     format_changed(change)
+
+
+def many_paid(count: int) -> list[Bill]:
+    return [Bill(f"{100 + n}", "01-01-2026") for n in range(count)]
+
+
+def test_an_interrupted_history_has_to_fit_in_the_requests() -> None:
+    site, snapshot = fetched(paid_history("sentence", many_paid(39)))
+    assert snapshot.complete and len(site.calls) == 40
+    format_changed(paid_history("sentence", many_paid(40)))
+    # Uninterrupted, its length does not matter.
+    site, snapshot = fetched(paid_history("bare heading", many_paid(60)))
+    assert snapshot.complete and len(site.calls) == 4
+
+
+def test_current_bills_are_read_first() -> None:
+    site, harness = start()
+    session = signed_in(harness)
+    asked: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.extend(request.url.params.get_list("invoice_id"))
+        return site.handle(request)
+
+    harness.handler = handle
+    fetch(harness, session)
+    assert asked == [OWED.key, PAID[0].key, PAID[1].key]
 
 
 @pytest.mark.parametrize("which", [0, 1, 2])
@@ -1177,8 +1299,19 @@ def sending(response: httpx.Response) -> tuple[Harness, Challenge]:
     return harness, channel
 
 
+CODE_FIELD = document('<form><input name="code"></form>')
+
+
 @pytest.mark.parametrize(
-    "page", [MAINTENANCE, CHANGED.replace("my-account", "other")], ids=["maintenance", "changed"]
+    "page",
+    [
+        MAINTENANCE,
+        CHANGED.replace("my-account", "other"),
+        CHANGED,
+        document('<form><input type="hidden" name="code"></form>'),
+        "<html><p>Nou</p></html>",
+    ],
+    ids=["maintenance", "changed", "of the site", "hidden field", "html only"],
 )
 def test_a_page_that_is_no_proof_of_a_code(page: str) -> None:
     harness, channel = sending(httpx.Response(200, html=page))
@@ -1188,12 +1321,53 @@ def test_a_page_that_is_no_proof_of_a_code(page: str) -> None:
 
 @pytest.mark.parametrize(
     "response",
-    [httpx.Response(200, html="OK"), httpx.Response(200), httpx.Response(200, html=code_page())],
-    ids=["text", "empty", "code page"],
+    [
+        httpx.Response(200, html="OK"),
+        httpx.Response(200, text="OK"),
+        httpx.Response(200),
+        httpx.Response(200, html="<div><p>Trimis</p></div>"),
+        httpx.Response(200, html="<script>location='/auth/2fa'</script>"),
+        httpx.Response(200, html="<script>grecaptcha.reset()</script>"),
+        httpx.Response(200, html=CODE_FIELD),
+        httpx.Response(200, html=document('<input autocomplete="one-time-code">')),
+        httpx.Response(200, html=code_page()),
+    ],
+    ids=[
+        "text",
+        "plain",
+        "empty",
+        "fragment",
+        "script",
+        "captcha in script",
+        "field",
+        "one time",
+        "code page",
+    ],
 )
 def test_an_answer_after_which_the_code_is_asked_for(response: httpx.Response) -> None:
     harness, channel = sending(response)
     assert isinstance(reply(harness, channel, "0"), Challenge)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, html=document('<input name="code">' + ASKED)),
+        httpx.Response(200, html="<div class='g-recaptcha'></div>"),
+        httpx.Response(200, text="<div class='g-recaptcha'></div>"),
+        httpx.Response(200, html="Captcha invalid"),
+    ],
+    ids=["page", "fragment", "unlabelled", "words"],
+)
+def test_a_captcha_instead_of_a_code(response: httpx.Response) -> None:
+    harness, channel = sending(response)
+    assert refused(lambda: reply(harness, channel, "0")) is ErrorCategory.BLOCKED
+
+
+def test_a_refusal_to_send_a_code() -> None:
+    harness, channel = sending(httpx.Response(401))
+    with pytest.raises(SessionExpired):
+        reply(harness, channel, "0")
 
 
 @pytest.mark.parametrize(

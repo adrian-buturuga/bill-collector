@@ -204,6 +204,27 @@ def asks_captcha(page: Element) -> bool:
     return any(_captcha_element(e) and not _invisible(e) for e in page.find_all())
 
 
+def names_captcha(page: Element) -> bool:
+    """Whether a text that is shown names a captcha."""
+    return any(
+        "captcha" in text.casefold()
+        for element in page.iter()
+        for text in (element.tail, "" if element.tag in ("script", "style") else element.text)
+    )
+
+
+def code_field(page: Element) -> bool:
+    """Whether there is a field to type a code into."""
+    return any(
+        element.attributes.get("type") not in ("hidden", "submit", "button")
+        and (
+            element.attributes.get("autocomplete") == "one-time-code"
+            or any("cod" in element.attributes.get(key, "").casefold() for key in ("name", "id"))
+        )
+        for element in page.find_all("input")
+    )
+
+
 # --- the list of bills ---
 
 
@@ -234,6 +255,8 @@ class Listing:
 
     current: list[Row]
     paid: list[Row]
+    # The paid rows that do not stand directly under their heading; each has to be compared.
+    doubtful: list[Row]
     labels: dict[str, str] = field(repr=False)
 
 
@@ -268,7 +291,7 @@ def _announces(text: str | None, titled: bool) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class _Item:
-    """A bill's row, the heading of a list, another heading or a loose text."""
+    """A bill's row, the heading of a list or a loose text."""
 
     kind: str
     element: Element | None = None
@@ -297,8 +320,6 @@ def _in_order(page: Element) -> Iterator[_Item]:
         if kind and not any(_announces(short.get(id(c)), titled) for c in element.children):
             yield _Item(kind)
             continue
-        if element.tag in _TITLES and not _SECTION.search(_text(element)):
-            yield _Item("title")
         for child in reversed(element.children):
             waiting += (_loose(child.tail, titled), (child, element, titled))
         waiting.append(_loose(element.text, titled))
@@ -310,32 +331,25 @@ def _loose(text: str, titled: bool) -> _Item:
     return _Item(_announces(text, titled) or "text", text=text)
 
 
-def _says_something(item: _Item) -> bool:
-    return item.kind != "text" or bool(item.text)
+def _sections(page: Element) -> tuple[list[Element], list[Element], int]:
+    """The current rows, the paid rows, and how many of the latter the layout proves to be paid.
 
-
-def _is_other_heading(item: _Item) -> bool:
-    return item.kind == "title" or item.text.casefold().startswith("facturi")
-
-
-def _sections(page: Element) -> tuple[list[Element], list[Element]]:
-    """The rows under the heading of the current bills, and those of the list of the paid ones.
-
-    A paid row belongs to the one list that follows the heading for the paid bills: another
-    heading, another text or another list may announce bills that are still to be paid.
+    Paid rows that stand in one run directly under their heading are paid by where they are.
+    Once anything comes between, such as a text or another list, only their details can tell.
     """
     current: list[Element] = []
     paid: list[Element] = []
     section: list[Element] | None = None
     paid_list: Element | None = None
     announced = interrupted = False
+    proven = 0
     for item in _in_order(page):
         if item.element is not None:
             if section is None:
                 raise format_changed()
             if section is paid:
-                if interrupted or (paid and item.parent is not paid_list):
-                    raise format_changed()
+                interrupted = interrupted or (bool(paid) and item.parent is not paid_list)
+                proven += not interrupted
                 paid_list = item.parent
             section.append(item.element)
             continue
@@ -343,13 +357,15 @@ def _sections(page: Element) -> tuple[list[Element], list[Element]]:
             section, announced = current, True
         elif item.kind == "achitate":
             section = paid
-        # Whatever follows a paid row, or looks like another heading, ends the list of the paid.
-        if section is paid and _says_something(item):
-            interrupted = interrupted or bool(paid) or _is_other_heading(item)
+            if not paid:
+                interrupted = False
+                continue
+        if section is paid and (item.kind != "text" or item.text):
+            interrupted = True
     # A section that is announced but whose rows are not found is not an empty one.
     if announced and not current:
         raise format_changed()
-    return current, paid
+    return current, paid, proven
 
 
 def _cell(row: Element, name: str) -> Element:
@@ -445,7 +461,7 @@ def read_bills(page: Element) -> Listing:
     A paid row has no ID, so it takes the one at its place in the configuration, without those
     of the current rows. That is only done if both lists are of the same length.
     """
-    current_elements, paid_elements = _sections(page)
+    current_elements, paid_elements, proven = _sections(page)
     current = [_current_row(element) for element in current_elements]
     named = {row.bill_id for row in current}
     others = [number for number in _configured_ids(page) if number not in named]
@@ -462,7 +478,7 @@ def read_bills(page: Element) -> Listing:
         for option in page.find_all("option")
         if "id" in option.attributes
     }
-    return Listing(current, paid, labels)
+    return Listing(current, paid, paid[proven:], labels)
 
 
 # --- the details of a bill ---

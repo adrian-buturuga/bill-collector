@@ -35,15 +35,17 @@ from bill_collector.connectors.digi_pages import (
     asks_captcha,
     bill_details,
     bill_list,
+    code_field,
     code_page,
     destinations,
     has_radios,
     login_form,
+    names_captcha,
     own_site,
     read_bills,
     read_details,
 )
-from bill_collector.connectors.http import is_html, is_markup, send
+from bill_collector.connectors.http import is_html, send
 from bill_collector.connectors.pages import Element, PageError, cookies, parse, restore
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
@@ -95,7 +97,7 @@ def _is_digis(text: str, expected: tuple[Check, ...]) -> bool:
     if any(check(page) for check in expected):
         return True
     marked = any(mark in text.casefold() for mark in _PROTECTION)
-    return not marked and not asks_captcha(page)
+    return not marked and not asks_captcha(page) and not names_captcha(page)
 
 
 async def _send(
@@ -189,6 +191,10 @@ def _not_done() -> ConnectorError:
     return ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "http_status")
 
 
+def _captcha() -> ConnectorError:
+    return ConnectorError(ErrorCategory.BLOCKED, "captcha")
+
+
 def _wrong_code() -> ConnectorError:
     return ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "wrong_code")
 
@@ -250,20 +256,31 @@ async def _send_code(ctx: Context, challenge: Challenge, reply: Reply) -> Challe
         ctx,
         "POST",
         _SEND,
-        (login_form, code_page, own_site),
+        (login_form, code_page, code_field, own_site),
         SessionExpired(),
         data={"action": "myAccount2FASend"} | target,
     )
     page = _ended(response, moved)
     if response is not None:
-        # A page that is not known is no proof that a code is on its way.
-        if is_markup(response) and not (code_page(page) or own_site(page)):
-            raise format_changed()
+        _require_sent(page)
         # The answer is not JSON; if it is after all, it may say that nothing was sent.
         if _success(_json(response)) is False:
             raise _not_done()
     state = {"cookies": cookies(ctx.http), "target": target}
     return Challenge("code", _CODE, state=state)
+
+
+def _require_sent(page: Element) -> None:
+    """Refuse an answer after which no code can be expected.
+
+    The form of the answer is not known, and every error may cost a further text message: only
+    a captcha, or a whole page that has no place for the code, counts against it.
+    """
+    if asks_captcha(page):
+        raise _captcha()
+    whole = any(page.find_all(tag) for tag in ("html", "head", "body"))
+    if whole and not (code_field(page) or code_page(page)):
+        raise format_changed()
 
 
 async def _check_code(ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
@@ -421,14 +438,22 @@ def _open_bill(row: Row, details: Details) -> BillFacts:
     )
 
 
-async def _newest_paid(reader: _Reader, listing: Listing) -> dict[str, str]:
-    """Check that the IDs of the paid bills stand beside their rows; the newest ones' numbers."""
+async def _compare_paid(reader: _Reader, listing: Listing) -> dict[str, str]:
+    """Check paid bills against their details; the numbers of those that were.
+
+    The newest ones show that the IDs stand beside their rows. Those that the layout does not
+    prove to be paid are all compared, or the check fails: none is called paid unseen.
+    """
+    newest = sorted(listing.paid, key=lambda row: row.issued, reverse=True)[:_PAID_COMPARED]
+    rows = {row.bill_id: row for row in (*newest, *listing.doubtful)}
+    if reader.requests + len(rows) > _MOST_REQUESTS:
+        raise format_changed()
     numbers = {}
-    for row in sorted(listing.paid, key=lambda row: row.issued, reverse=True)[:_PAID_COMPARED]:
-        details = _agreeing(row, await reader.details(row.bill_id))
+    for bill_id, row in rows.items():
+        details = _agreeing(row, await reader.details(bill_id))
         if details.rest.minor != 0 or not details.says_paid:
             raise format_changed("conflicting_entries")
-        numbers[row.bill_id] = details.number
+        numbers[bill_id] = details.number
     return numbers
 
 
@@ -485,7 +510,7 @@ class DigiConnector:
         page = _page(response)
         if login_form(page):
             if asks_captcha(page):
-                raise ConnectorError(ErrorCategory.BLOCKED, "captcha")
+                raise _captcha()
             raise rejected()
         if moved == "/auth/2fa" or code_page(page):
             return _ask_channel(ctx, page)
@@ -519,7 +544,7 @@ class DigiConnector:
         raise SessionExpired
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
-        """Read the list of bills, the newest paid ones and every current one."""
+        """Read the list of bills, every current one and the paid ones to be compared."""
         stored = session.get("cookies")
         if isinstance(stored, list):
             restore(ctx.http, stored, {_HOST})
@@ -527,13 +552,15 @@ class DigiConnector:
             raise SessionExpired
         reader = _Reader(ctx)
         listing = read_bills(await reader.read("GET", _INVOICES, bill_list))
-        numbers = await _newest_paid(reader, listing)
-        bills = [(row.location, _paid_bill(row, numbers.get(row.bill_id))) for row in listing.paid]
+        bills: list[tuple[str, BillFacts]] = []
         unread: set[str] = set()
+        # The current bills first: what is still owed matters most.
         for row in listing.current:
             if reader.requests >= _MOST_REQUESTS:
                 unread.add(row.location)
                 continue
             details = _agreeing(row, await reader.details(row.bill_id))
             bills.append((row.location, _open_bill(row, details)))
+        numbers = await _compare_paid(reader, listing)
+        bills += [(row.location, _paid_bill(row, numbers.get(row.bill_id))) for row in listing.paid]
         return _snapshot(listing, bills, unread)
