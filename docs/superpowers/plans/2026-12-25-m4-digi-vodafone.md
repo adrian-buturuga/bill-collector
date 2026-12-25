@@ -128,6 +128,15 @@ Starts when `docs/discovery/digi.md` says go.
 - Produces: `DigiConnector`, manifest `id="digi"`, `name="Digi"`, hosts `{"www.digi.ro"}`, fields `username` and `password` (secret), `interactive_login=True`, `keeps_credentials=False`. Session: the cookies and nothing else.
 - Requests: `POST /auth/login`, `POST /api-post-2fa-send-code`, `POST /api-post-2fa-validate-code`, `GET /auth/address-select`, `POST /store/address-confirm-existing`, `GET /my-account/invoices`, `POST /my-account/invoices/details`.
 
+**Found in discovery** (`docs/discovery/digi.md`; it comes before the steps below where they differ):
+- No unpaid bill was seen, and then the page has no "Facturi curente" section. That is accepted only if "Facturi achitate" is there and the configuration has exactly as many IDs as that section has rows. One ID more, or a current row that cannot be read, is `FORMAT_CHANGED`, never "nothing to pay".
+- With current rows, the configuration without their IDs must have as many as the archive has rows.
+- Accepted amounts: decimal point, two decimals, currency. Accepted dates: `dd-mm-yyyy`. Anything else is `FORMAT_CHANGED`. The exception is the due date, whose form was not seen: if it cannot be read, the bill stays listed as unpaid without a due date.
+- A row and its details are compared by date and amount. The bill number is only in the title of the details.
+- `/auth/address-select` may redirect onwards; then there is nothing to choose. The answer to the request for a code is not JSON; the one to the check of the code is (`success`, `message`).
+- The sign-in page always loads an invisible captcha. Only one that is asked for is `BLOCKED`.
+- `Challenge.sends_code` is set on the choice of phone or email, and a test asserts it.
+
 - [ ] **Step 1: Failing contract and flow tests**: password, choice of phone or email, code, address if asked; one address or one phone is still confirmed by the owner's click before anything is sent; a wrong password, a wrong code and a page that is none of these are told apart; a captcha that is asked for is `BLOCKED`, with a text that says what it means.
 - [ ] **Step 2: Failing tests for the bills**
   - Under "Facturi curente" the row names the ID; the details give total, what is left and status. If the amount of the row and of the details differ, that is `FORMAT_CHANGED`.

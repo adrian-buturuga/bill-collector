@@ -19,6 +19,7 @@ nav:
       - First check with real accounts: discovery/first-check.md
       - PPC: discovery/ppc.md
       - Engie: discovery/engie.md
+      - Digi: discovery/digi.md
 markdown_extensions:
   - admonition
 # A link to a heading that does not exist fails the build, like a link to a missing page.
