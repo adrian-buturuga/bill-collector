@@ -10,6 +10,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,6 +38,17 @@ CONFIRM = "choose the address"
 INVOICES = "bills"
 DETAILS = "bill details"
 
+_HEADERS = {
+    "User-Agent": "DiscoveryScript/1.0",
+    "Origin": BASE,
+    "Referer": BASE,
+    "Accept": "text/html, application/json, */*",
+    "Accept-Language": "ro-RO,ro;q=0.9,en;q=0.8",
+}
+_FORM = "application/x-www-form-urlencoded; charset=UTF-8"
+# At these steps every redirect is followed. At the others only one that concerns the sign-in:
+# the page it would lead to is of no use, and might not be recognised.
+_FOLLOW_ALL = frozenset({LOGIN, INVOICES, DETAILS})
 _MAX_REDIRECTS = 5
 _ARCHIVED_CHECKED = 3
 # Something that Digi's own pages have; a challenge from bot protection has none of it.
@@ -87,6 +99,7 @@ class Facts:
 
     complete: bool = False
     captcha_asked: bool | None = None
+    protection_mark_seen: bool = False
     steps: list[str] = field(default_factory=list)
     code_destinations: list[str] = field(default_factory=list)
     current_rows: int | None = None
@@ -154,6 +167,70 @@ def _step(path: str) -> str:
     return known.get(path, "account" if path.startswith("/my-account") else "other")
 
 
+# --- Recognising a page by its structure, never by words in it ---
+
+
+def _login_form(page: Element) -> bool:
+    names = ("signin-input-email", "signin-input-password")
+    return any(
+        all(form.find_all("input", name=name) for name in names) for form in page.find_all("form")
+    )
+
+
+def _code_form(page: Element) -> bool:
+    if any(
+        {select.attributes.get("name"), select.attributes.get("id")} & _PHONE_SELECTS
+        and any(option.attributes.get("value") for option in select.find_all("option"))
+        for select in page.find_all("select")
+    ):
+        return True
+    return any(
+        any(part in element.attributes.get("name", "") for part in ("phone", "telefon", "mail"))
+        and _HASH.fullmatch(element.attributes.get("value", ""))
+        for element in page.find_all("input", type="hidden")
+    )
+
+
+def _address_choice(page: Element) -> bool:
+    radios = page.find_all("input", type="radio")
+    return any(
+        "address" in radio.attributes.get("name", "") and radio.attributes.get("value")
+        for radio in radios
+    ) or any(
+        option.attributes.get("id", "").startswith("address-") for option in page.find_all("option")
+    )
+
+
+def _bill_list(page: Element) -> bool:
+    rows = page.find_all(cls="my-account-tbl-row")
+    return any("data-invoice-address" in row.attributes for row in rows) or bool(
+        page.find_all("script", id="client-invoices-cfg")
+    )
+
+
+def _bill_details(page: Element) -> bool:
+    links = page.find_all("a")
+    return bool(page.find_all(cls="popup-content-item")) or any(
+        "/my-account/invoices/pdf-download" in link.attributes.get("href", "") for link in links
+    )
+
+
+# What each step expects, also when the session or the code was not accepted.
+_EXPECTED: dict[str, tuple[Callable[[Element], bool], ...]] = {
+    LOGIN: (_login_form, _code_form, _address_choice, _bill_list),
+    SEND: (_code_form,),
+    CHECK: (_login_form, _code_form, _address_choice),
+    ADDRESSES: (_login_form, _address_choice),
+    CONFIRM: (_address_choice,),
+    INVOICES: (_login_form, _bill_list),
+    DETAILS: (_login_form, _bill_details),
+}
+
+
+def _recognised(operation: str) -> Callable[[Element], bool]:
+    return lambda page: any(check(page) for check in _EXPECTED[operation])
+
+
 async def _visit(
     recorder: Recorder,
     operation: str,
@@ -165,11 +242,12 @@ async def _visit(
 ) -> tuple[Any, list[str]]:
     """Make a request and follow its redirects, one at a time.
 
-    Returns the answer and the paths that were redirected to. Anything that did not work
-    stops the run.
+    Returns the answer and the paths that were redirected to. A redirect that is not followed
+    gives no answer, only its path. Anything that did not work stops the run.
     """
     paths: list[str] = []
     for _ in range(_MAX_REDIRECTS + 1):
+        headers = _HEADERS | ({"Content-Type": _FORM} if method == "POST" else {})
         found = await recorder.call(
             operation,
             method,
@@ -177,7 +255,9 @@ async def _visit(
             reader=read_reply,
             login=login,
             own_page=_own_page,
-            **request,
+            recognised=_recognised(operation),
+            headers=headers | request.get("headers", {}),
+            **{key: value for key, value in request.items() if key != "headers"},
         )
         outcome = recorder.calls[-1]["outcome"]
         if outcome is not Outcome.OK:
@@ -186,6 +266,8 @@ async def _visit(
             return found, paths
         url, method, login, request = found.url, "GET", False, {}
         paths.append(httpx.URL(url).path)
+        if operation not in _FOLLOW_ALL and not paths[-1].startswith("/auth/"):
+            return None, paths
     raise StoppedError(Outcome.HTTP_ERROR)
 
 
@@ -520,6 +602,7 @@ async def _choose_address(recorder: Recorder, facts: Facts) -> int:
         raise StoppedError(Outcome.REFUSED)
     radios = _radios(_page(found))
     if not radios:
+        facts.steps += map(_step, paths)
         return 0
     value = radios[0][0]
     recorder.secrets.add(value)
@@ -561,6 +644,7 @@ async def collect(recorder: Recorder) -> Facts:
     except StoppedError as stopped:
         recorder.ended = stopped.outcome
     _record_cookies(recorder, facts)
+    facts.protection_mark_seen = recorder.marked
     facts.complete = recorder.complete
     return facts
 

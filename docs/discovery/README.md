@@ -89,11 +89,14 @@ and keep the computer awake; Ctrl+C stops it and keeps the file.
 - It makes no more than 40 requests, one per second. For PPC and Engie it looks at no more
   than 5 locations.
 - It talks only to the provider, over an encrypted connection, using the request format of the
-  provider's mobile app (PPC, Engie) or website (Digi, Vodafone). It does not pose as a
-  browser.
+  provider's mobile app (PPC, Engie) or website (Digi, Vodafone). To Digi and Vodafone it
+  names itself `DiscoveryScript/1.0`, not a browser, and says that the request belongs to their
+  own site (`Origin` and `Referer`).
 - It stops if the provider refuses a request, says there were too many, or answers with bot
   protection or an unexpected web page. It does not try to get around that. What it learned
-  until then is still written. One exception: if Vodafone refuses the bills of one billing
+  until then is still written. Some Digi pages carry the mark of a protection service even
+  when nothing is blocked: the script goes on only if the page holds the form, the address
+  choice or the bills that this step expects, and notes `protection_mark_seen`. One exception: if Vodafone refuses the bills of one billing
   account with "forbidden" (403), that is recorded and the other accounts are still read.
 
 ## What is stored

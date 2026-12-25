@@ -105,6 +105,9 @@ type Reader = Callable[[bytes], tuple[Any, bool]]
 type OwnPage = Callable[[str], bool]
 """Whether a body, in lower case, is a page that the provider itself is expected to answer."""
 
+type Recognised = Callable[[Element], bool]
+"""Whether a parsed page has the content that this step expects."""
+
 
 @dataclass(frozen=True, slots=True)
 class Redirect:
@@ -251,7 +254,10 @@ def _redirect(response: httpx.Response) -> tuple[Outcome, Any]:
 
 
 def _classify(
-    response: httpx.Response, reader: Reader, own_page: OwnPage | None
+    response: httpx.Response,
+    reader: Reader,
+    own_page: OwnPage | None,
+    recognised: Recognised | None,
 ) -> tuple[Outcome, Any]:
     status = response.status_code
     if own_page and status in (301, 302, 303) and response.has_redirect_location:
@@ -261,7 +267,12 @@ def _classify(
         payload, reported = reader(response.content)
     except UnreadableError:
         readable = False
-    page = _expected(_text(response), own_page) if own_page else _page(response, readable)
+    if own_page is None:
+        page = _page(response, readable)
+    elif recognised and isinstance(payload, Element) and recognised(payload):
+        page = None  # the provider's own page, whatever else it carries
+    else:
+        page = _expected(_text(response), own_page)
     if page is not None:
         return page, None
     outcome = Outcome.OK if readable else Outcome.NOT_UNDERSTOOD
@@ -288,6 +299,8 @@ class Recorder:
     entered: dict[str, str] = field(repr=False)
     pause: Pause
     cookie_names: set[str] = field(default_factory=set, repr=False)
+    # Whether a recognised page carried a mark of Imperva or Cloudflare.
+    marked: bool = False
     secrets: set[str] = field(default_factory=set, repr=False)
     received: set[str] = field(default_factory=set, repr=False)
     numbers: set[str] = field(default_factory=set, repr=False)
@@ -332,12 +345,14 @@ class Recorder:
         login: bool = False,
         may_refuse: bool = False,
         own_page: OwnPage | None = None,
+        recognised: Recognised | None = None,
         **request: Any,
     ) -> Any:
         """Make one request, never repeated. ``None`` means there is no usable answer.
 
         With ``own_page`` a web page of the provider is an answer, even one that mentions a
-        captcha, and a redirect comes back as :class:`Redirect` for the caller to follow.
+        captcha, and a redirect comes back as :class:`Redirect` for the caller to follow. A
+        page with a mark of Imperva or Cloudflare is an answer only if ``recognised``.
         """
         if len(self.calls) >= MAX_REQUESTS:
             raise StoppedError(Outcome.LIMIT)
@@ -352,7 +367,9 @@ class Recorder:
         except (ConnectorError, httpx.HTTPError, httpx.InvalidURL, UnicodeError):
             outcome = Outcome.NOT_UNDERSTOOD
         else:
-            outcome, payload = _classify(response, reader, own_page)
+            outcome, payload = _classify(response, reader, own_page, recognised)
+            if isinstance(payload, Element) and outcome is not Outcome.BOT_PROTECTION:
+                self.marked |= any(mark in _text(response) for mark in _PROTECTION)
         self._remember(operation, payload)
         self._note(operation, outcome, response)
         if login and outcome is not Outcome.OK:

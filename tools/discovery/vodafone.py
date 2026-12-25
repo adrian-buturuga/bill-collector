@@ -33,6 +33,14 @@ ROLES = "contact roles"
 BILLS = "bills"
 
 HOURS = (1, 2, 4, 8)
+_HEADERS = {
+    "User-Agent": "DiscoveryScript/1.0",
+    "Origin": "https://www.vodafone.ro",
+    "Referer": "https://www.vodafone.ro/",
+    "Accept": "application/json",
+    "Accept-Language": "ro-RO,ro;q=0.9,en;q=0.8",
+    "Content-Type": "application/json",
+}
 _MAX_PASTE = 100_000
 _ACCOUNT_CLASSES = ("Ban", "BAN", "Account", "BillingAccount")
 _UNITS = ("RON", "LEI", "EUR")
@@ -164,6 +172,7 @@ class Facts:
     found_in_userinfo_only: int | None = None
     found_in_contact_roles_only: int | None = None
     found_in_both: int | None = None
+    roles_with_unknown_class: int | None = None
     accounts_read: int = 0
     accounts_refused: int = 0
     bills_per_account: list[int | None] = field(default_factory=list)
@@ -195,7 +204,7 @@ async def _renew(recorder: Recorder) -> None:
         REFRESH_URL,
         reader=read_json,
         login=True,
-        headers={"Accept": "application/json"},
+        headers=_HEADERS,
         json=recorder.entered,
     )
     tokens = parse_tokens(answer)
@@ -208,10 +217,7 @@ async def _renew(recorder: Recorder) -> None:
 async def _get(
     recorder: Recorder, operation: str, url: str, *, may_refuse: bool = False, **request: Any
 ) -> Any:
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {recorder.entered['accessToken']}",
-    }
+    headers = _HEADERS | {"Authorization": f"Bearer {recorder.entered['accessToken']}"}
     return await recorder.call(
         operation,
         "GET",
@@ -241,6 +247,11 @@ async def _accounts(recorder: Recorder, facts: Facts) -> list[str]:
         for role in dicts(roles)
         if role.get("entityClass") in _ACCOUNT_CLASSES
     } - {""}
+    # Counted only: a class name is the provider's text.
+    facts.roles_with_unknown_class = sum(
+        isinstance(role, dict) and role.get("entityClass") not in _ACCOUNT_CLASSES
+        for role in (roles if isinstance(roles, list) else [roles])
+    )
     facts.billing_accounts = len(own | named)
     facts.found_in_userinfo_only = len(own - named)
     facts.found_in_contact_roles_only = len(named - own)

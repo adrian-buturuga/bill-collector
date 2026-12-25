@@ -1148,11 +1148,10 @@ def test_digi_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
         "POST /api-post-2fa-validate-code",
         "GET /auth/address-select",
         "POST /store/address-confirm-existing",
-        "GET /my-account",
         "GET /my-account/invoices",
         *["POST /my-account/invoices/details"] * 4,
     ]
-    assert result.waits == [1.0] * 11
+    assert result.waits == [1.0] * 10
     assert len([p for p in prompts if "code you received" in p]) == 1
     assert "ending 111" in result.terminal and "e-mail" in result.terminal
     login = form_of(server.requests[0])
@@ -1165,7 +1164,7 @@ def test_digi_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
         "code": [SMS_CODE],
     }
     assert form_of(server.requests[5])["address"] == ["987654"]
-    assert [r.url.params["invoice_id"] for r in server.requests[8:]] == [
+    assert [r.url.params["invoice_id"] for r in server.requests[7:]] == [
         "70080011",
         *ARCHIVE_IDS[:3],
     ]
@@ -1176,6 +1175,7 @@ def test_digi_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
     assert facts == {
         "complete": True,
         "captcha_asked": False,
+        "protection_mark_seen": False,
         "steps": ["two factor", "code sent", "code accepted", "address select", "account"],
         "code_destinations": ["sms", "sms", "email"],
         "current_rows": 1,
@@ -1461,6 +1461,142 @@ def test_digi_stays_within_the_request_limit(start: Start, monkeypatch: pytest.M
     assert result.report["facts"]["current_rows"] == 60
 
 
+def assert_honest(request: httpx.Request, origin: str, referer: str) -> None:
+    headers = request.headers
+    assert headers["user-agent"] == "DiscoveryScript/1.0"
+    assert (headers["origin"], headers["referer"]) == (origin, referer)
+    assert headers["accept-language"].startswith("ro-RO")
+    assert headers["accept"]
+    names = ("mozilla", "chrome", "safari", "firefox", "webkit", "gecko", "edg/", "windows nt")
+    assert not [name for name in names if name in str(headers).casefold()]
+
+
+def test_digi_headers_name_the_site_and_the_script(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    server = Digi()
+    assert start(digi.PROVIDER, server).code == 0
+    for request in server.requests:
+        assert_honest(request, DIGI, DIGI)
+        if request.method == "POST":
+            assert request.headers["content-type"].startswith("application/x-www-form-urlencoded")
+        else:
+            assert "content-type" not in request.headers
+
+
+MARK = '<script src="/_Incapsula_Resource?SWJIYLWA=719d"></script>'
+
+
+def marked(answer: httpx.Response) -> httpx.Response:
+    """The same page with the script that Imperva puts into ordinary pages."""
+    headers = [(k, v) for k, v in answer.headers.multi_items() if k != "content-length"]
+    body = answer.text + MARK
+    return httpx.Response(answer.status_code, headers=headers, content=body.encode())
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "GET /auth/2fa",
+        "GET /auth/address-select",
+        "GET /my-account/invoices",
+        "POST /my-account/invoices/details",
+    ],
+)
+def test_digi_goes_on_when_an_expected_page_has_a_mark(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = server(request)
+        return marked(answer) if f"{request.method} {request.url.path}" == step else answer
+
+    result = start(digi.PROVIDER, handler)
+    assert result.code == 0, result.terminal
+    assert result.report["facts"]["protection_mark_seen"] is True
+    assert result.report["facts"]["details_current"]["same_number"] == 1
+    assert_private(result)
+
+
+def test_digi_refused_login_form_with_a_mark_is_a_refused_login(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    server = Digi(login=marked(page(LOGIN_FORM)))
+    result = start(digi.PROVIDER, server)
+    assert result.report["result"] == Outcome.LOGIN_REFUSED
+    assert result.report["facts"]["protection_mark_seen"] is True
+
+
+# Everything the script looks for, but only as words: in text, comments, scripts and values.
+WORDS = (
+    "signin-input-email signin-input-password form-my-account-2fa-send-phone address-select "
+    "my-account-tbl-row data-invoice-address client-invoices-cfg popup-content-item "
+    "/my-account/invoices/pdf-download"
+)
+CHALLENGE = (
+    f"<h1>{WORDS}</h1><!-- {WORDS} --><script>var a = '{WORDS}';</script>"
+    f'<div title="{WORDS}" data-words="{WORDS}">Please solve the captcha</div>'
+    '<input type="radio" name="answer" value="1"><input type="hidden" name="email" value="x">'
+    '<input name="signin-input-password">'
+    '<iframe src="/_Incapsula_Resource?x=1">Request unsuccessful.</iframe>'
+)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "POST /auth/login",
+        "GET /auth/2fa",
+        "POST /api-post-2fa-send-code",
+        "GET /auth/address-select",
+        "POST /store/address-confirm-existing",
+        "GET /my-account/invoices",
+        "POST /my-account/invoices/details",
+    ],
+)
+@pytest.mark.parametrize(
+    "answer",
+    [page(CHALLENGE), html(IMPERVA), page(f'<div id="cf-chl-widget">{WORDS}</div>')],
+    ids=["words only", "block page", "cloudflare"],
+)
+def test_digi_unrecognised_page_with_a_mark_stops_at_once(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str, answer: httpx.Response
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{step: answer})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == step
+    assert server.seen.count(step) == 1
+    assert result.report["result"] == Outcome.BOT_PROTECTION
+    assert_private(result)
+
+
+def test_digi_redirects_to_other_pages_after_sign_in_are_not_followed(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{"GET /auth/address-select": redirect("/")})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert "GET /" not in server.seen
+    assert result.report["facts"]["steps"][-1] == "home"
+
+
+def test_digi_unrecognised_home_page_with_a_mark_after_the_password_stops(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    server = Digi(login=redirect("/"))
+    server.answers["GET /"] = marked(page('<a href="/my-account">Contul meu</a>'))
+    result = start(digi.PROVIDER, server)
+    assert server.seen == ["POST /auth/login", "GET /"]
+    assert result.report["result"] == Outcome.BOT_PROTECTION
+
+
 # --- Vodafone ---
 
 
@@ -1563,13 +1699,13 @@ def test_vodafone_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> Non
     assert "authorization" not in server.requests[0].headers
     for request in server.requests[1:]:
         assert request.headers["authorization"] == f"Bearer {VF_ACCESS_2}"
-        assert "origin" not in request.headers
     assert result.report["facts"] == {
         "complete": True,
         "billing_accounts": 2,
         "found_in_userinfo_only": 0,
         "found_in_contact_roles_only": 1,
         "found_in_both": 1,
+        "roles_with_unknown_class": 1,
         "accounts_read": 2,
         "accounts_refused": 0,
         "bills_per_account": [2, 2],
@@ -1586,6 +1722,35 @@ def test_vodafone_full_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> Non
     assert bill["<id>"] == "str:text"
     assert bill["leftToPay"] == {"value": ["float", "int"], "unit": "str:text"}
     assert "0721000111" not in str(result.text)
+
+
+def test_vodafone_headers_name_the_site_and_the_script(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    server = Vodafone()
+    assert start(vodafone.PROVIDER, server).code == 0
+    for request in server.requests:
+        assert_honest(request, "https://www.vodafone.ro", "https://www.vodafone.ro/")
+        assert request.headers["accept"] == "application/json"
+        assert request.headers["content-type"] == "application/json"
+
+
+def test_vodafone_counts_unknown_role_classes_without_naming_them(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    roles = [
+        {"entityClass": "Ban", "entityId": BAN_2},
+        {"entityClass": "ContNouIonescu", "entityId": "0721000111"},
+        {"entityClass": "Subscriber"},
+        {"entityId": BAN_1},
+    ]
+    server = Vodafone(**{"contact-roles": httpx.Response(200, json=roles)})
+    result = start(vodafone.PROVIDER, server)
+    assert result.report["facts"]["roles_with_unknown_class"] == 3
+    assert "Ionescu" not in str(result.text) + result.terminal
+    assert_private(result)
 
 
 @pytest.mark.parametrize(
