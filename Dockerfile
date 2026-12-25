@@ -2,7 +2,7 @@
 # Skipped because it takes BILL_COLLECTOR_KEY_FILE, which is a path, for a secret.
 
 # Both base images are pinned by digest; the tag beside it says what the digest is.
-FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 AS build
 COPY --from=uv /uv /usr/local/bin/uv
