@@ -37,12 +37,14 @@
 ### Task 1: Discovery scripts
 
 **Files:**
-- Create: `tools/discovery/digi.py`, `tools/discovery/vodafone.py`
+- Create: `tools/discovery/digi.py`, `tools/discovery/vodafone.py`, `src/bill_collector/connectors/pages.py` (the parser only)
 - Modify: `tools/discovery/common.py`, `tools/discovery/shape.py`, `docs/discovery/README.md`, `THIRD_PARTY_NOTICES.md`
-- Test: `tests/tools/test_discovery.py`
+- Test: `tests/tools/test_discovery.py`, `tests/connectors/test_pages.py`
 
 **Interfaces:**
 - Produces: `discovery-output/digi-<date>.json`, `discovery-output/vodafone-<date>.json`, with the redaction rules of M1: field names, types, counts, yes/no facts and known status words only. For pages: tag names, class names and attribute names of the bill lists, never text or values.
+
+- `pages.parse(text: str) -> Element`; `Element(tag, attributes: dict[str, str], children, text)`, `find_all(tag=None, cls=None, **attributes) -> list[Element]`; at most 200,000 elements, depth 200, linear time. A hostile page of 5 MB takes under 5 seconds.
 
 - [ ] **Step 1: Failing tests** against invented replies: a run signs in once, asks for at most one code, makes at most 40 requests and stops at the first refusal; the output holds none of the invented names, addresses, phone numbers, amounts, IDs, cookies or tokens, also where the page puts them into attribute values or class names.
 - [ ] **Step 2: Implement `digi.py`.** It asks for email, password, where to send the code, and the code. It records these facts:
@@ -69,17 +71,16 @@ Tasks 3 to 5 go on meanwhile.
 ### Task 3: Shared parts
 
 **Files:**
-- Create: `src/bill_collector/connectors/pages.py`, `src/bill_collector/storage/migrations/versions/0005_login_attempts.py`
-- Modify: `src/bill_collector/connectors/{base,http}.py`, `src/bill_collector/{attempts,runner,cli}.py`, `src/bill_collector/storage/{tables,repo}.py`, `tests/connectors/contract.py`
+- Create: `src/bill_collector/storage/migrations/versions/0005_login_attempts.py`
+- Modify: `src/bill_collector/connectors/{base,http,pages}.py`, `src/bill_collector/{attempts,runner,cli}.py`, `src/bill_collector/storage/{tables,repo}.py`, `tests/connectors/contract.py`
 - Test: `tests/connectors/test_pages.py`, `tests/connectors/test_http.py`, `tests/test_attempts.py`, `tests/storage/test_repo.py`
 
 **Interfaces:**
 - `send(..., own_page: Callable[[str], bool] | None = None)`: a page for which it is true is the provider's own, even if it contains the word captcha. Marks of Imperva and Cloudflare still mean `BLOCKED`.
-- `pages.parse(text: str) -> Element`; `Element(tag, attributes: dict[str, str], children, text)`, `find_all(tag=None, cls=None, **attributes) -> list[Element]`; at most 200,000 elements, depth 200, linear time.
 - `pages.cookies(client) -> list[dict]` and `pages.restore(client, cookies, hosts)`: name, value, domain, path, expiry; a cookie for another host is dropped.
 - `Attempts(clock, repo)`: the count survives a restart. Table `login_attempt`: `account_id`, `at`, `failed`; rows older than 24 hours are deleted.
 
-- [ ] **Step 1: Failing tests** for each interface: unclosed and wrongly nested tags; entities; a script holding JSON; a hostile page of 5 MB in under 5 seconds; a login page with `recaptcha` is returned with `own_page` and `BLOCKED` without it; after 8 attempts and a restart the ninth is refused; a clock set back neither frees nor blocks for longer than 24 hours.
+- [ ] **Step 1: Failing tests** for each interface: a login page with `recaptcha` is returned with `own_page` and `BLOCKED` without it; after 8 attempts and a restart the ninth is refused; a clock set back neither frees nor blocks for longer than 24 hours.
 - [ ] **Step 2: Implement; the contract tests** gain a connector that reads pages. **Step 3: Gate, commit** `feat: shared parts for providers with web pages`
 
 ### Task 4: Guided sign-in for real providers
@@ -108,7 +109,7 @@ Tasks 3 to 5 go on meanwhile.
 **Interfaces:**
 - After a keep-alive that failed as `PROVIDER_UNAVAILABLE`, the next one comes after 5 minutes, then 10, 20 and so on up to the interval of the connector.
 - `Health` shows when the session was last renewed, and that an account signs out if the computer sleeps for long.
-- `runner.check` renews first if the session is older than the interval, so that the daily check does not begin with a refusal.
+- `runner.check` renews first if the session is older than the interval, so that the daily check does not begin with a refusal. Both only for connectors that declare a keep-alive.
 
 - [ ] **Step 1: Failing tests**: a computer asleep for 3 hours renews within one tick after waking; an outage of 40 minutes with an interval of 30 loses no turn; `rate_limited` and `blocked` keep their pause of 6 hours; a check and a keep-alive never run at once for one account; renewing 48 times a day writes no more than one log line a day while all is well, and creates no check runs.
 - [ ] **Step 2: Kill the process** at each point of a renewal, in a real child process: afterwards either pair is in the database, or the account waits for its owner; never a broken row.
