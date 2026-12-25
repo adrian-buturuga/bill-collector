@@ -35,7 +35,7 @@ from bill_collector.logs import configure_logging
 from bill_collector.scheduler import slot_for
 from bill_collector.storage.repo import AccountState, RunOutcome
 from bill_collector.vault import VaultError
-from bill_collector.web import signin
+from bill_collector.web import signin, signin_pages
 from bill_collector.web.present import CATEGORIES
 from bill_collector.web.shield import _BODY_LIMIT
 
@@ -344,8 +344,8 @@ def test_the_largest_allowed_forms_fit_into_a_request(site: Site) -> None:
     rest = 1024
     for connector in site.services.registry.all():
         fields = len(connector.manifest.fields)
-        assert fields * signin._LONGEST_VALUE * 12 + rest <= _BODY_LIMIT
-    assert max(signin._LONGEST_REPLY.values()) * 12 + rest <= _BODY_LIMIT
+        assert fields * signin_pages._LONGEST_VALUE * 12 + rest <= _BODY_LIMIT
+    assert max(signin_pages._LONGEST_REPLY.values()) * 12 + rest <= _BODY_LIMIT
 
 
 # The form
@@ -970,7 +970,7 @@ def test_a_step_may_take_sixty_seconds(
 def test_a_secret_is_left_out_of_the_values_to_show(provider: Scripted) -> None:
     fields = provider.manifest.fields
     for typed in (None, {"username": "owner", "password": TYPED}):
-        shown = {item.name: item for item in signin._Entries(fields, OLD, typed).inputs()}
+        shown = {item.name: item for item in signin_pages._Entries(fields, OLD, typed).inputs()}
         assert shown["username"].value == "owner"
         assert shown["password"].value == "" and shown["password"].saved
 

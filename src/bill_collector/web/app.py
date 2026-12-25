@@ -20,7 +20,7 @@ from bill_collector.runner import Runner
 from bill_collector.scheduler import Scheduler
 from bill_collector.storage.repo import Repo
 from bill_collector.vault import Vault
-from bill_collector.web import auth, pages, signin
+from bill_collector.web import auth, pages, signin_pages
 from bill_collector.web.auth import SIGNED_IN, Auth, SignInRequiredError, ask_to_sign_in
 from bill_collector.web.connections import LimitedConnection
 from bill_collector.web.rendering import Cookies, Renderer
@@ -106,7 +106,7 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
 
     for router in (health, auth.public):
         app.include_router(router, include_in_schema=describe)
-    for router in (pages.router, signin.router, auth.private):
+    for router in (pages.router, signin_pages.router, auth.private):
         app.include_router(router, dependencies=SIGNED_IN, include_in_schema=describe)
 
     # Windows takes types from its registry, where a wrong one would disable the file.
