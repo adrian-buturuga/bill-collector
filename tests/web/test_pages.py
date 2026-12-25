@@ -1845,3 +1845,32 @@ def test_a_mismatch_beside_a_partial_check_names_no_nothing(home: Home, browser:
     part_read(home, place("Main", balance=ron(500)), place("Other", PAID, balance=ron(700)))
     warning = part(browser.get("/"), "mismatch")
     assert "None known" in warning and "None" not in warning.replace("None known", "")
+
+
+# Health of a session that is kept alive
+
+
+KEPT = {
+    "en": ("Session last renewed", "if it is off or asleep for too long, you have to sign in"),
+    "ro": ("Sesiunea reînnoită ultima dată", "trebuie să vă conectați din nou"),
+}
+
+
+@pytest.mark.parametrize("language", sorted(KEPT))
+def test_health_tells_of_a_kept_session_and_only_of_such(
+    site: Site, home: Home, browser: Browser, language: str
+) -> None:
+    label, warning = KEPT[language]
+    connector = site.services.registry.get("simulated_paste")
+    home.account(home.household(), "Plain", checked=None, connector="simulated")
+    kept = home.account(
+        home.household("Parents"), "Kept", checked=None, connector=connector.manifest.id
+    )
+    site.services.vault.store(kept, "session", {"token": "sim.normal.424242"})
+    assert label not in words(browser.get(f"/health?lang={language}"))
+    connector.manifest = replace(connector.manifest, keep_alive=timedelta(minutes=30))
+    site.wait(hours=1)
+    page = browser.get(f"/health?lang={language}")
+    assert words(page).count(label) == 1 and words(page).count(warning) == 1
+    assert "10:00" in row(page, label)
+    assert "424242" not in page.text and "sim." not in page.text

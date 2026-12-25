@@ -751,6 +751,7 @@ def test_a_failing_keep_alive_is_tried_once_per_interval(world: World) -> None:
     async def script() -> None:
         await world.runner.check(account_id)
         world.keeping.failing.add("kept")
+        world.keeping.category = ErrorCategory.FORMAT_CHANGED
         task = await world.start()
         # Due after 20 minutes, and then not again until 40.
         for _ in range(70):
@@ -1773,6 +1774,181 @@ def test_a_limited_check_follows_at_once_when_a_session_arrives(world: World) ->
         assert world.scheduler.next_check(account_id) == world.time.clock()
         await world.time.advance(30)
         assert world.scripted.fetched == ["first"]
+        await world.finish(task)
+
+    play(world, script)
+
+
+# Keeping a session alive
+
+HALF_HOURLY = timedelta(minutes=30)
+
+
+def half_hourly(world: World) -> str:
+    """An account as Vodafone's: signed in, and renewed every 30 minutes."""
+    world.keeping.manifest = replace(world.keeping.manifest, keep_alive=HALF_HOURLY)
+    account_id = world.account("kept", "keeping")
+    record(world, account_id, NOW)
+    return account_id
+
+
+def restart(world: World) -> None:
+    """Another process on the same database."""
+    world.stop = asyncio.Event()
+    world.runner = Runner(world.repo, world.vault, world.registry, world.time.clock, world.attempts)
+    world.scheduler = Scheduler(
+        world.runner,
+        world.repo,
+        world.registry,
+        world.time.clock,
+        window=WINDOW,
+        sleep=world.time.sleep,
+    )
+
+
+async def renewals_at(world: World, minutes: int, down: range = range(0)) -> list[int]:
+    """Look once a minute, and give the minutes at which a renewal was asked for."""
+    found = []
+    for minute in range(1, minutes + 1):
+        if minute in down:
+            world.keeping.failing.add("kept")
+        else:
+            world.keeping.failing.discard("kept")
+        before = len(world.keeping.refreshed)
+        await world.time.advance(60)
+        found += [minute] * (len(world.keeping.refreshed) - before)
+    return found
+
+
+def test_after_a_sleep_of_three_hours_it_renews_within_one_look(world: World) -> None:
+    half_hourly(world)
+
+    async def script() -> None:
+        task = await world.start()
+        # The wall clock moved; the timers of the process did not.
+        world.time.now += 3 * HOUR
+        await world.time.advance(30)
+        assert world.keeping.refreshed == ["kept"]
+        assert await renewals_at(world, 29) == []
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_an_outage_of_forty_minutes_loses_no_turn(world: World) -> None:
+    account_id = half_hourly(world)
+
+    async def script() -> None:
+        task = await world.start()
+        minutes = await renewals_at(world, 100, down=range(20, 60))
+        # The pauses grow, and after the first success the rhythm is the usual one.
+        assert minutes == [30, 35, 45, 65, 95]
+        await world.finish(task)
+
+    play(world, script)
+    assert world.repo.list_accounts()[0].state is AccountState.NEW
+    assert len(world.runs(account_id)) == 1
+
+
+def test_the_pause_never_exceeds_the_interval_and_starts_over(world: World) -> None:
+    half_hourly(world)
+
+    async def script() -> None:
+        task = await world.start()
+        minutes = await renewals_at(world, 130, down=range(1, 121))
+        assert minutes == [30, 35, 45, 65, 95, 125]
+        assert await renewals_at(world, 40, down=range(20, 28)) == [25, 30]
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_another_failure_than_an_outage_waits_the_interval(world: World) -> None:
+    half_hourly(world)
+    world.keeping.category = ErrorCategory.FORMAT_CHANGED
+
+    async def script() -> None:
+        task = await world.start()
+        assert await renewals_at(world, 100, down=range(1, 101)) == [30, 60, 90]
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_restarts_again_and_again_cause_no_burst(world: World) -> None:
+    half_hourly(world)
+
+    async def script() -> None:
+        world.time.now += HOUR
+        world.keeping.failing.add("kept")
+        for _ in range(20):
+            restart(world)
+            task = await world.start()
+            await world.finish(task)
+            await world.time.advance(50)
+        # Twenty minutes of starting every minute.
+        assert len(world.keeping.refreshed) == 4
+
+    play(world, script)
+
+
+@pytest.mark.parametrize("jump", [-10 * HOUR, -10 * MINUTE, 2 * DAY])
+def test_a_clock_that_jumps_causes_one_renewal_and_then_the_usual(
+    world: World, jump: timedelta
+) -> None:
+    half_hourly(world)
+    # No check is due, however the clock jumps.
+    record(world, world.repo.list_accounts()[0].id, NOW + 3 * DAY)
+
+    async def script() -> None:
+        task = await world.start()
+        world.time.now += jump
+        record(world, world.repo.list_accounts()[0].id, world.time.now)
+        assert await renewals_at(world, 61) == [1, 31, 61]
+        await world.finish(task)
+
+    play(world, script)
+
+
+@pytest.mark.parametrize(
+    ("pause", "due"), [(None, HOUR), (5 * MINUTE, 5 * MINUTE)], ids=["usual", "paused"]
+)
+def test_after_an_attempt_without_a_new_session_the_pause_counts(
+    pause: timedelta | None, due: timedelta
+) -> None:
+    def at(now: datetime) -> str | None:
+        return next_action(
+            account(),
+            [run(SLOT)],
+            now,
+            window=WINDOW,
+            keep_alive=HOUR,
+            last_session_save=NOW - DAY,
+            last_keep_alive=NOW,
+            retry_after=pause,
+        )
+
+    assert at(NOW + due - timedelta(seconds=1)) is None
+    assert at(NOW + due) == "keep_alive"
+
+
+def test_a_check_and_a_keep_alive_never_run_at_once(world: World) -> None:
+    account_id = half_hourly(world)
+
+    async def script() -> None:
+        world.time.now += HOUR
+        world.keeping.refreshing = asyncio.Event()
+        checking = asyncio.create_task(world.runner.check(account_id))
+        await settle()
+        keeping = asyncio.create_task(world.runner.keep_alive(account_id))
+        task = await world.start()
+        await world.time.advance(30)
+        assert world.keeping.refreshed == ["kept"]
+        assert world.keeping.fetched == []
+        world.keeping.refreshing.set()
+        await asyncio.gather(checking, keeping)
+        assert world.keeping.fetched == ["new-kept"]
+        assert world.keeping.refreshed == ["kept", "new-kept"]
         await world.finish(task)
 
     play(world, script)

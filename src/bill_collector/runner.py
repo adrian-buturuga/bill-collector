@@ -6,6 +6,10 @@ the owner, and an account that needs its owner is left alone. Since the
 result of a sign-in can get lost, the account is marked as waiting for its owner before the
 password is sent. There is one operation at a time per account. An account whose provider is
 switched off is left alone too: nothing is recorded or changed until it is offered again.
+
+A session whose connector declares a keep-alive is renewed before a check once it is older
+than the interval. Every renewal is written down before the request, so that a restart does not
+repeat it at once, and logged when its result changes, and else once a day.
 """
 
 import asyncio
@@ -40,6 +44,12 @@ _log = logging.getLogger(__name__)
 
 _TIME_LIMIT = timedelta(minutes=5)
 _GRACE = timedelta(seconds=10)
+# The pause after the first renewal that met an outage; it doubles with each further one.
+_FIRST_PAUSE = timedelta(minutes=5)
+# A renewal that goes on as before is logged this seldom.
+_REPEAT_NOTE = timedelta(days=1)
+# A moment further ahead of the clock than this was written down while the clock was wrong.
+CLOCK_SLACK = timedelta(seconds=30)
 # A household has a handful of addresses and some dozens of bills a year. An answer far beyond
 # that is not believed: storing and showing it would block the application.
 _MOST_LOCATIONS = 200
@@ -68,6 +78,19 @@ class Refresh(StrEnum):
 
 
 type KeepAlive = Refresh | ErrorCategory
+
+
+@dataclass(frozen=True, slots=True)
+class _Renewal:
+    """How the latest renewal of an account went, since this process started."""
+
+    # ``None`` if it worked.
+    problem: KeepAlive | None
+    # When the session it left behind was saved, to tell whether another has come since.
+    saved: datetime | None
+    # How many in a row met an outage.
+    outages: int
+    logged: datetime
 
 
 class _LoginLimitError(Exception):
@@ -203,6 +226,7 @@ class Runner:
         self._grace = grace.total_seconds()
         self._events = SafeLogger()
         self._locks: dict[str, asyncio.Lock] = {}
+        self._renewals: dict[str, _Renewal] = {}
 
     @property
     def attempts(self) -> Attempts:
@@ -212,6 +236,19 @@ class Runner:
     def lock(self, account_id: str) -> asyncio.Lock:
         """The lock that every operation on this account holds."""
         return self._locks.setdefault(account_id, asyncio.Lock())
+
+    def renewal_pause(self, account_id: str, interval: timedelta) -> timedelta:
+        """How long to wait after a renewal that brought no new session.
+
+        After a restart nothing is known about it, so the shortest pause.
+        """
+        last = self._renewals.get(account_id)
+        if last is None:
+            return min(_FIRST_PAUSE, interval)
+        if not last.outages:
+            return interval
+        # Bounded, as the doubling would overflow during a long outage.
+        return min(_FIRST_PAUSE * 2 ** min(last.outages - 1, 10), interval)
 
     def recover(self) -> int:
         """Close the runs a stopped process left open. Call once, before any check."""
@@ -278,26 +315,20 @@ class Runner:
 
     async def _keep_alive(self, account: Account, connector: Connector) -> KeepAlive:
         try:
-            refreshed = await self._refresh_stored(account.id, connector)
+            refreshed = await self._refresh_stored(account, connector)
         except SessionExpired:
             # Without a person the others simply sign in again at the next check.
             if connector.manifest.interactive_login:
                 self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
-                self._note("keep_alive_expired", account)
             return Refresh.REFUSED
         except ConnectorError as error:
-            category = category_of(error)
-            self._note("keep_alive_failed", account, category=category)
-            return category
+            return category_of(error)
         except TimeoutError:
-            category = ErrorCategory.PROVIDER_UNAVAILABLE
-            self._note("keep_alive_failed", account, category=category)
-            return category
+            return ErrorCategory.PROVIDER_UNAVAILABLE
         except NotFoundError:
             raise
         except Exception as error:
             _log.error("unexpected error during keep-alive", exc_info=error)
-            self._note("keep_alive_failed", account)
             return ErrorCategory.FORMAT_CHANGED
         return Refresh.DONE if refreshed else Refresh.SKIPPED
 
@@ -355,21 +386,41 @@ class Runner:
     async def _fetch(self, account: Account, connector: Connector, ctx: Context) -> Snapshot:
         session = self._vault.load(account.id, "session")
         signed_in = session is None
+        renewed_first = False
         if session is None:
             session = await self._login(account, connector, ctx)
+        elif self._outdated(account.id, connector):
+            try:
+                session = await self._renew_kept(account, connector, ctx, session)
+            except SessionExpired:
+                raise _needs_owner() from None
+            renewed_first = True
         try:
             return await connector.fetch(ctx, session)
         except SessionExpired:
             pass
-        try:
-            # The fetch may have replaced the token before it failed.
-            latest = self._vault.load(account.id, "session") or session
-            renewed = await self._renew(connector, ctx, latest)
-            return await connector.fetch(ctx, renewed)
-        except SessionExpired:
-            if signed_in:
-                raise
+        # A session that was just renewed is not renewed again.
+        if not renewed_first:
+            try:
+                # The fetch may have replaced the token before it failed.
+                latest = self._vault.load(account.id, "session") or session
+                if connector.manifest.keep_alive is None:
+                    renewed = await self._renew(connector, ctx, latest)
+                else:
+                    renewed = await self._renew_kept(account, connector, ctx, latest)
+                return await connector.fetch(ctx, renewed)
+            except SessionExpired:
+                if signed_in:
+                    raise
         return await connector.fetch(ctx, await self._login(account, connector, ctx))
+
+    def _outdated(self, account_id: str, connector: Connector) -> bool:
+        """Whether a session that is kept alive is due for renewal."""
+        interval = connector.manifest.keep_alive
+        if interval is None:
+            return False
+        now, saved = self._clock(), self._repo.secret_updated_at(account_id, "session")
+        return saved is None or saved > now + CLOCK_SLACK or now - saved >= interval
 
     async def _login(self, account: Account, connector: Connector, ctx: Context) -> Session:
         """Sign in with the stored credentials, unless that takes a person."""
@@ -431,14 +482,63 @@ class Runner:
             return _Result(RunOutcome.PARTIAL, AccountState.FAILING, bills=bills)
         return _Result(RunOutcome.OK, AccountState.OK, bills=bills)
 
-    async def _refresh_stored(self, account_id: str, connector: Connector) -> bool:
+    async def _refresh_stored(self, account: Account, connector: Connector) -> bool:
         """Refresh the session if there is one, and say whether there was."""
-        session = self._vault.load(account_id, "session")
+        session = self._vault.load(account.id, "session")
         if session is None:
             return False
-        async with asyncio.timeout(self._limit), self._context(account_id, connector) as ctx:
-            await self._renew(connector, ctx, session)
+        async with asyncio.timeout(self._limit), self._context(account.id, connector) as ctx:
+            await self._renew_kept(account, connector, ctx, session)
         return True
+
+    async def _renew_kept(
+        self, account: Account, connector: Connector, ctx: Context, session: Session
+    ) -> Session:
+        """Renew a session that is kept alive, and keep track of how that went."""
+        # Before the request, so that a process that stops now does not repeat it at once.
+        self._repo.note_renewal(account.id, self._clock())
+        try:
+            renewed = await self._renew(connector, ctx, session)
+        except NotFoundError:
+            raise
+        except SessionExpired:
+            self._note_renewal(account, Refresh.REFUSED)
+            raise
+        except ConnectorError as error:
+            self._note_renewal(account, category_of(error))
+            raise
+        except (TimeoutError, asyncio.CancelledError):
+            # The time limit arrives here as a cancellation.
+            self._note_renewal(account, ErrorCategory.PROVIDER_UNAVAILABLE)
+            raise
+        except Exception:
+            self._note_renewal(account, ErrorCategory.FORMAT_CHANGED)
+            raise
+        self._note_renewal(account, None)
+        return renewed
+
+    def _note_renewal(self, account: Account, problem: KeepAlive | None) -> None:
+        # Deleted while it was being renewed: there is nothing left to tell about.
+        if all(other.id != account.id for other in self._repo.list_accounts()):
+            return
+        now, last = self._clock(), self._renewals.get(account.id)
+        saved = self._repo.secret_updated_at(account.id, "session")
+        outages = 0
+        if problem is ErrorCategory.PROVIDER_UNAVAILABLE:
+            # A session saved since the last one, such as by a sign-in, starts the count anew.
+            outages = 1 + (last.outages if last and last.saved == saved else 0)
+        same = last is not None and last.problem == problem
+        if last is not None and same and timedelta() <= now - last.logged < _REPEAT_NOTE:
+            self._renewals[account.id] = replace(last, saved=saved, outages=outages)
+            return
+        self._renewals[account.id] = _Renewal(problem, saved, outages, now)
+        if problem is None:
+            recovered = last is not None and last.problem is not None
+            self._note("keep_alive_recovered" if recovered else "keep_alive_ok", account)
+        elif problem is Refresh.REFUSED:
+            self._note("keep_alive_expired", account)
+        else:
+            self._note("keep_alive_failed", account, category=problem)
 
     async def _renew(self, connector: Connector, ctx: Context, session: Session) -> Session:
         """Refresh and save, seeing it through if cancelled: the old token may be spent."""

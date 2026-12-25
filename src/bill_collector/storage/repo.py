@@ -658,6 +658,11 @@ def _move_bill(
     connection.execute(update(bill).where(bill.c.id == kept["id"]).values(location_id=target))
 
 
+def _renewal_key(account_id: str) -> str:
+    """The name in the meta table of when a session of this account was last to be renewed."""
+    return f"renewal:{account_id}"
+
+
 def _upsert_secret(connection: Connection, record: SecretRecord) -> None:
     _require(connection, account, record.account_id)
     changed = {"sealed": record.sealed, "updated_at": record.updated_at}
@@ -778,6 +783,9 @@ class Repo:
         """Delete an account with its secrets, locations, bills and runs."""
         with self._writer.begin() as connection:
             connection.execute(delete(account).where(account.c.id == account_id))
+            connection.execute(
+                delete(meta_table).where(meta_table.c.key == _renewal_key(account_id))
+            )
 
     def set_state(self, account_id: str, state: AccountState) -> None:
         """Change the state of an account."""
@@ -1014,6 +1022,18 @@ class Repo:
             connection.execute(statement)
 
     # Secrets and meta
+
+    def note_renewal(self, account_id: str, now: datetime) -> None:
+        """Keep when a renewal of the session was last attempted."""
+        require_aware(now)
+        with self._writer.begin() as connection:
+            _upsert_meta(connection, _renewal_key(account_id), now.isoformat().encode())
+
+    def last_renewal(self, account_id: str) -> datetime | None:
+        """When a renewal of the session was last attempted, if ever."""
+        with self._engine.connect() as connection:
+            value = _meta_value(connection, _renewal_key(account_id))
+        return None if value is None else datetime.fromisoformat(value.decode())
 
     def put_secret(self, account_id: str, kind: SecretKind, sealed: bytes, now: datetime) -> None:
         """Store or replace one encrypted secret."""

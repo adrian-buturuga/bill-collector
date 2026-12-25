@@ -192,6 +192,8 @@
   "health.none": "None",
   "health.partial": "Part of the data could not be read.",
   "health.problem": "Problem",
+  "health.session_needs_computer": "Bill Collector keeps this account signed in only while the computer is on: if it is off or asleep for too long, you have to sign in again.",
+  "health.session_renewed": "Session last renewed",
   "health.title": "Health",
   "live.busy": "Checking...",
   "live.refresh": "Refresh",

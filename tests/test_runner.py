@@ -1246,3 +1246,117 @@ def test_an_answer_that_is_not_to_be_stored(
     assert world.repo.list_runs(account_id, 1)[0].category == ErrorCategory.FORMAT_CHANGED
     assert world.state(account_id) is AccountState.FAILING
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+# A session that is kept alive
+
+INTERVAL = timedelta(minutes=30)
+
+
+def kept(world: World, *, age: timedelta = timedelta(hours=1), interactive: bool = True) -> str:
+    """An account of a connector that declares a keep-alive, with a session of this age."""
+    world.scripted = Scripted(interactive=interactive)
+    world.scripted.manifest = replace(world.scripted.manifest, keep_alive=INTERVAL)
+    account_id = world.account()
+    Vault(world.repo, bytes(range(32)), lambda: NOW - age).store(account_id, "session", STORED)
+    return account_id
+
+
+def test_a_check_renews_an_old_session_first_and_saves_it(world: World) -> None:
+    account_id = kept(world)
+
+    async def fetch(ctx: Context, session: Session) -> Snapshot:
+        assert world.session(account_id) == {"token": "from-refresh"}
+        return HOME
+
+    world.scripted.fetches = [fetch]
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.calls == ["refresh", "fetch"]
+
+
+def test_a_check_uses_a_young_session_as_it_is(world: World) -> None:
+    account_id = kept(world, age=INTERVAL - timedelta(seconds=1))
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.calls == ["fetch"]
+
+
+def test_a_check_renews_nothing_first_without_a_keep_alive(world: World) -> None:
+    account_id = world.account()
+    Vault(world.repo, bytes(range(32)), lambda: NOW - timedelta(days=9)).store(
+        account_id, "session", STORED
+    )
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.calls == ["fetch"]
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+def test_a_refused_renewal_ends_the_check_and_leaves_the_bills(
+    world: World, interactive: bool
+) -> None:
+    account_id = kept(world, age=timedelta(), interactive=interactive)
+    bills = Snapshot(locations=(LocationFacts("home", "Home", (bill(),)),), complete=True)
+    world.scripted.fetches = [returns(bills)]
+    world.check(account_id)
+    before = world.repo.list_bills(account_id)
+    Vault(world.repo, bytes(range(32)), lambda: NOW - INTERVAL).store(account_id, "session", STORED)
+    world.scripted.calls.clear()
+    world.scripted.refreshes = [raises(SessionExpired())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.scripted.calls == ["refresh"]
+    run = world.repo.list_runs(account_id, 10)[0]
+    assert run.category == ErrorCategory.ACTION_REQUIRED
+    assert world.state(account_id) is AccountState.ACTION_REQUIRED
+    assert world.repo.list_bills(account_id) == before
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+    world.keep_alive(account_id)
+    assert world.scripted.calls == ["refresh"]
+
+
+def test_a_check_whose_renewal_meets_an_outage_fails_like_any_other(world: World) -> None:
+    account_id = kept(world)
+    world.scripted.refreshes = [raises(down())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.scripted.calls == ["refresh"]
+    assert_failed(world, account_id, ErrorCategory.PROVIDER_UNAVAILABLE, AccountState.FAILING)
+    assert world.session(account_id) == STORED
+
+
+def test_a_check_does_not_renew_twice(world: World) -> None:
+    account_id = kept(world)
+    world.scripted.fetches = [raises(SessionExpired())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.scripted.calls == ["refresh", "fetch"]
+    assert world.state(account_id) is AccountState.ACTION_REQUIRED
+
+
+def events(caplog: pytest.LogCaptureFixture) -> list[str]:
+    records = [r for r in caplog.records if r.name == "bill_collector.events"]
+    return [record.getMessage().split()[0] for record in records]
+
+
+def test_a_day_of_renewals_writes_one_line_and_no_check_run(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    account_id = kept(world)
+    runner = Runner(
+        world.repo, world.vault, Connectors(world.scripted), lambda: world.now, world.attempts
+    )
+
+    def renew(times: int) -> list[str]:
+        caplog.clear()
+        for _ in range(times):
+            world.now += INTERVAL
+            asyncio.run(runner.keep_alive(account_id))
+        return events(caplog)
+
+    assert renew(48) == ["keep_alive_ok"]
+    assert renew(48) == ["keep_alive_ok"]
+    world.scripted.refreshes = [raises(down())]
+    assert renew(5) == ["keep_alive_failed"]
+    world.scripted.refreshes = [returns({"token": "again"})]
+    assert renew(5) == ["keep_alive_recovered"]
+    world.scripted.refreshes = [raises(SessionExpired())]
+    assert renew(3) == ["keep_alive_expired"]
+    assert world.repo.list_runs(account_id, 10) == []

@@ -297,6 +297,17 @@ async def accounts_page(request: Request) -> Response:
     )
 
 
+def _renewed(request: Request, accounts: list[AccountView]) -> dict[str, datetime | None]:
+    """When the session was last renewed, for each account whose session is kept alive."""
+    services = request.app.state.services
+    return {
+        account.id: services.repo.secret_updated_at(account.id, "session")
+        for account in accounts
+        if services.registry.offers(account.connector)
+        and services.registry.get(account.connector).manifest.keep_alive is not None
+    }
+
+
 @router.get("/health")
 async def health_page(request: Request) -> Response:
     """How the checks went, without addresses or anything about bills."""
@@ -309,6 +320,7 @@ async def health_page(request: Request) -> Response:
         providers=_provider_names(request),
         switched_off=_switched_off(request),
         problems=_problems(request, accounts),
+        renewed=_renewed(request, accounts),
     )
 
 

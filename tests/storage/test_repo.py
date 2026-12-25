@@ -1318,3 +1318,14 @@ def test_several_bills_and_a_changed_amount(repo: Repo, account: Account) -> Non
     before = at(owed("b1", 100), owed("b2", 30), owed("b3", 7), balance=ron(200))
     after = at(owed("b1", 500), owed("b2", 0), location="loc2")
     assert left_behind(repo, account, before, after) == ron(70)
+
+
+def test_the_latest_renewal_is_kept_until_the_account_is_deleted(
+    repo: Repo, account: Account
+) -> None:
+    assert repo.last_renewal(account.id) is None
+    repo.note_renewal(account.id, NOW)
+    repo.note_renewal(account.id, LATER)
+    assert repo.last_renewal(account.id) == LATER
+    repo.delete_account(account.id)
+    assert repo.last_renewal(account.id) is None

@@ -9,6 +9,10 @@ session has been saved; until then asking for one does not start it either.
 
 A clock that was set back leaves runs dated ahead. They must not cause checks, or end what
 holds checks back.
+
+A session that is kept alive is renewed once it is older than the interval of its connector,
+also right after the computer slept. After an attempt that brought no new session, the pause
+of the runner counts instead.
 """
 
 import asyncio
@@ -23,6 +27,7 @@ from bill_collector.connectors.base import ErrorCategory
 from bill_collector.connectors.registry import Registry
 from bill_collector.logs import SafeLogger
 from bill_collector.runner import (
+    CLOCK_SLACK,
     PAUSED,
     AccountPausedError,
     KeepAlive,
@@ -197,10 +202,19 @@ def _check_due(
     return not _waits_for_limit(runs, now, limited_until, session_saved)
 
 
-def _refresh_due(now: datetime, interval: timedelta, moments: Sequence[datetime | None]) -> bool:
-    # A moment more than an interval ahead comes from a wrong clock.
-    past = [moment for moment in moments if moment is not None and moment <= now + interval]
-    return not past or now - max(past) >= interval
+def _refresh_due(
+    now: datetime,
+    interval: timedelta,
+    saved: datetime,
+    attempted: datetime | None,
+    retry_after: timedelta,
+) -> bool:
+    # A moment ahead of the clock comes from a wrong one. Believing it would stop the renewals,
+    # and the one renewal that follows from not believing it dates the session rightly again.
+    ahead = saved > now + CLOCK_SLACK
+    if attempted is not None and attempted <= now + CLOCK_SLACK and (ahead or attempted > saved):
+        return now - attempted >= retry_after
+    return ahead or now - saved >= interval
 
 
 def _hold_end(
@@ -245,12 +259,15 @@ def next_action(
     last_keep_alive: datetime | None = None,
     last_answer: tuple[datetime, KeepAlive] | None = None,
     limited_until: datetime | None = None,
+    retry_after: timedelta | None = None,
 ) -> Action | None:
     """What is due for an account that nothing is being done with at the moment.
 
     ``runs`` are its latest runs, ``keep_alive`` the interval its connector declares, and
     ``last_session_save`` is ``None`` if no session is stored. ``last_answer`` is when the
     latest keep-alive ended and how, and ``limited_until`` until when the login limit holds.
+    ``last_keep_alive`` is when the latest renewal was attempted, and ``retry_after`` how long
+    to wait after one that saved no session; without it, the interval.
     ``last_session_save`` also tells whether a check stopped by that limit may go ahead.
     """
     if account.state in PAUSED:
@@ -265,7 +282,8 @@ def next_action(
         return None
     if _unrenewed(last_session_save, last_answer):
         return None
-    due = _refresh_due(now, keep_alive, (last_session_save, last_keep_alive))
+    pause = keep_alive if retry_after is None else retry_after
+    due = _refresh_due(now, keep_alive, last_session_save, last_keep_alive, pause)
     return "keep_alive" if due else None
 
 
@@ -499,14 +517,21 @@ class Scheduler:
                 window=self._window,
                 keep_alive=interval,
                 last_session_save=saved,
-                last_keep_alive=self._refreshed.get(account.id),
+                last_keep_alive=self._last_renewal(account.id, now),
                 last_answer=self._answers.get(account.id),
                 limited_until=self._limited_until(account.id),
+                retry_after=interval and self._runner.renewal_pause(account.id, interval),
             )
         except Exception as error:
             self._held[account.id] = self._clock() + _HOLD
             self._report("could not tell what is due", account, error)
             return None
+
+    def _last_renewal(self, account_id: str, now: datetime) -> datetime | None:
+        """The latest attempt, also one before a restart or one that a check made."""
+        attempts = (self._refreshed.get(account_id), self._repo.last_renewal(account_id))
+        believed = (m for m in attempts if m is not None and m <= now + CLOCK_SLACK)
+        return max(believed, default=None)
 
     def _interval(self, account: Account) -> timedelta | None:
         return self._registry.get(account.connector).manifest.keep_alive
@@ -526,7 +551,7 @@ class Scheduler:
         self._turn += 1
         self._turns[account.id] = self._turn
         if action == "keep_alive":
-            # Noted before it runs, so that a failing one waits for the next interval.
+            # Noted before it runs, so that one that fails early is not started at every look.
             self._refreshed[account.id] = self._clock()
         task = asyncio.create_task(self._perform(account, action))
         self._tasks[account.id] = task
