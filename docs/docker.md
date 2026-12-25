@@ -97,6 +97,37 @@ internet access for the checks.
 
 Backup, restore, a new key and a lost key are in [Backup and keys](backup.md).
 
+## Update to a newer version
+
+Your data is in a Docker volume, and your key is in `secrets`. Both stay.
+
+1. [Make a backup](backup.md#back-up).
+2. Get the new version, in the folder that holds `compose.yaml`.
+
+    With Git:
+
+    ```sh
+    git pull --ff-only
+    ```
+
+    If Git refuses because you changed `compose.yaml`, note your changes, run
+    `git restore compose.yaml`, pull again and put your changes back **before** step 3. After a key
+    rotation, the name of the key file at the very end is one of them.
+
+    Without Git: download the ZIP again as in [step 1 of Install](install.md#1-get-the-files) and
+    unzip it to a **new** folder. Move the folder `secrets` there, make your changes to the new
+    `compose.yaml`, and open a terminal there.
+
+3. Build the new image and start it:
+
+    ```sh
+    docker compose build
+    docker compose up -d
+    docker compose logs
+    ```
+
+Then open **Health** and see that your accounts are as before.
+
 After an update, the first start may copy the database before changing it. The copy,
 `bill-collector.before-<number>.db`, lands in the data volume and holds the saved passwords
 (encrypted). See [Upgrading](backup.md#upgrading).

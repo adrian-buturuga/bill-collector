@@ -20,6 +20,7 @@ may restrict automated access to your account. Read them. Connect only accounts 
 | --- | --- |
 | Run it on a Windows or Linux computer | [Install](install.md) |
 | Run it in Docker | [Docker](docker.md) |
+| Update to a newer version | [Without Docker](install.md#update-to-a-newer-version), [with Docker](docker.md#update-to-a-newer-version) |
 | Keep your data and your key safe | [Backup and keys](backup.md) |
 | Know what it protects, and what it does not | [Security](security.md) |
 | Connect PPC or Engie, and understand the warnings | [Providers](connectors.md) |

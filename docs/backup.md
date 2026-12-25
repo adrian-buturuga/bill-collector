@@ -251,6 +251,10 @@ Docker:
 
 ## Upgrading
 
+How to install a new version: [without Docker](install.md#update-to-a-newer-version) or
+[with Docker](docker.md#update-to-a-newer-version). This section is about what happens to the
+database.
+
 A new version may have to change how the database is laid out. Before it does, it writes a copy
 of the database as it was into the data folder:
 

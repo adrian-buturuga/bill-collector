@@ -13,6 +13,13 @@ terminal **in that folder**. It is the folder that holds `pyproject.toml`.
 - Windows: open the folder in Explorer, right-click, choose **Open in Terminal**.
 - Linux: `cd` into the folder.
 
+If you have Git, you can use this instead. It makes [updating](#update-to-a-newer-version) easier:
+
+```sh
+git clone https://github.com/adrian-buturuga/bill-collector.git
+cd bill-collector
+```
+
 ## 2. Install uv
 
 uv is the tool that installs the program.
@@ -137,6 +144,47 @@ before you connect a real one, as said in step 4.
 Press **Ctrl+C** in the terminal. You see `Stopping.` and then `Stopped.`
 
 Start it again with step 5. Your data is still there.
+
+## Update to a newer version
+
+Your accounts, bills and settings stay: they are not in the program's folder.
+
+1. Stop the program: press **Ctrl+C** in its terminal and wait for `Stopped.`
+2. In the program's folder, make a backup. Use a new file name each time, for example with the
+   date in it:
+
+    ```sh
+    uv run --locked --no-dev bill-collector backup --out "$HOME/bill-collector-2026-01-31.db"
+    ```
+
+    You see `The backup is in ...`. The file holds your bills and addresses **not encrypted**.
+    Keep it private.
+
+3. Get the new version.
+
+    With Git:
+
+    ```sh
+    git pull --ff-only
+    ```
+
+    You see a list of changed files, or `Already up to date.`
+
+    Without Git: download the ZIP again as in [step 1](#1-get-the-files), unzip it to a **new**
+    folder and open a terminal there.
+
+4. Start it. Packages that changed are installed first:
+
+    ```sh
+    uv run --locked --no-dev bill-collector serve
+    ```
+
+If you set environment variables only for one terminal, set them again in a new one before you
+start. If a step shows an error, stop there: nothing is lost, and the old version still starts as
+long as step 3 has not changed the files.
+
+Then open **Health** and see that your accounts are as before. To go back, see
+[Back to the version before](backup.md#back-to-the-version-before).
 
 ## Where your data is
 
