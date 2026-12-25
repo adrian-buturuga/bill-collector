@@ -1,7 +1,7 @@
 """What the providers with web pages share: their pages as trees, and their cookies.
 
-A page comes from outside, so its size in elements and its depth are limited. The work grows
-in proportion to the length of the page.
+A page comes from outside, so its elements, its depth and its pieces of text are limited. The
+work grows in proportion to the length of the page.
 """
 
 import time
@@ -16,6 +16,8 @@ import httpx
 
 MAX_ELEMENTS = 200_000
 MAX_DEPTH = 200
+# The parser hands over each stray "<" as a piece of its own, and each costs about a microsecond.
+MAX_TEXTS = 1_000_000
 _VOID = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source"}
     | {"track", "wbr"}
@@ -25,7 +27,7 @@ _NOT_NESTED = frozenset({"dd", "dt", "li", "option", "p", "td", "th", "tr"})
 
 
 class PageError(ValueError):
-    """The page is too large or too deeply nested to be read."""
+    """The page is too large, too broken up or too deeply nested to be read."""
 
 
 @dataclass(slots=True)
@@ -81,6 +83,7 @@ class _Builder(HTMLParser):
         self._stack = [self.root]
         self._open: Counter[str] = Counter()
         self._elements = 0
+        self._pieces = 0
         # Texts are joined at the end: adding to a string again and again would be quadratic.
         self._texts: list[tuple[Element, bool, list[str]]] = []
         self._last: tuple[Element, bool] | None = None
@@ -105,6 +108,9 @@ class _Builder(HTMLParser):
                 pass
 
     def handle_data(self, data: str) -> None:
+        self._pieces += 1
+        if self._pieces > MAX_TEXTS:
+            raise PageError("too many pieces of text")
         current = self._stack[-1]
         place = (current.children[-1], True) if current.children else (current, False)
         if self._last is None or self._last[0] is not place[0] or self._last[1] != place[1]:
@@ -138,7 +144,8 @@ class _Builder(HTMLParser):
 def parse(text: str) -> Element:
     """The page as a tree under one element that stands for the document.
 
-    Raises :class:`PageError` for more than ``MAX_ELEMENTS`` elements or ``MAX_DEPTH`` levels.
+    Raises :class:`PageError` for more than ``MAX_ELEMENTS`` elements, ``MAX_DEPTH`` levels or
+    ``MAX_TEXTS`` pieces of text.
     """
     builder = _Builder()
     builder.feed(text)

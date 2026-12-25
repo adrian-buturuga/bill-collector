@@ -80,6 +80,18 @@ def test_too_many_elements_are_refused() -> None:
         parse("<br>" * (pages.MAX_ELEMENTS + 1))
 
 
+def test_a_full_page_with_text_between_all_its_elements_is_read() -> None:
+    root = parse("<br>x" * pages.MAX_ELEMENTS)
+    assert len(root.find_all("br")) == pages.MAX_ELEMENTS
+    assert sum(1 for _ in root.texts()) == pages.MAX_ELEMENTS
+
+
+def test_too_many_pieces_of_text_are_refused() -> None:
+    assert parse("<" * pages.MAX_TEXTS).text == "<" * pages.MAX_TEXTS
+    with pytest.raises(PageError):
+        parse("<" * (pages.MAX_TEXTS + 1))
+
+
 @pytest.mark.parametrize(
     "unit",
     [
