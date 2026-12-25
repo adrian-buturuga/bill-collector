@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_forms.html" import field, select %}
-{% from "_parts.html" import account_action, csrf, notice_line, waiting_line with context %}
+{% from "_parts.html" import account_action, count_again, csrf, not_counted, notice_line, waiting_line with context %}
 {% block title %}{{ t("accounts.title") }}{% endblock %}
 {% block content %}
 <div id="live">
@@ -18,9 +18,12 @@
     <dl class="facts">
       <div><dt>{{ t("account.provider") }}</dt> <dd>{{ providers[account.connector] }}</dd></div>
       <div><dt>{{ t("account.household") }}</dt> <dd>{{ names[records[account.id].household_id] }}</dd></div>
-      <div><dt>{{ t("account.state") }}</dt> <dd>{{ t(states[account.state]) }}</dd></div>
+      <div><dt>{{ t("account.state") }}</dt> <dd>{{ t("state.switched_off" if account.id in switched_off else states[account.state]) }}</dd></div>
       <div><dt>{{ t("account.last_success") }}</dt> <dd>{{ t.moment(account.last_success) if account.last_success else t("account.never") }}</dd></div>
     </dl>
+    {% for text in waits[account.id] %}
+    <p class="notice warn">{{ text }}</p>
+    {% endfor %}
     {% for location in locations[account.id] %}
     <form method="post" class="inline" action="/accounts/{{ account.id }}/locations/{{ location.id }}">
       {{ csrf() }}
@@ -35,6 +38,28 @@
       </div>
       <button class="quiet">{{ t("accounts.move") }}</button>
     </form>
+    {# An address that a check found just now is not among the views yet. #}
+    {% set shown = views.get(location.id) %}
+    {% if shown %}
+    {% if shown.dismissed %}
+    {{ not_counted(shown) }}
+    {{ count_again(account.id, shown) }}
+    {% elif shown.vanished %}
+    <span class="note warn">{{ t("dismiss.vanished") }}</span>
+    {% elif shown.held_back %}
+    <span class="note warn">{{ t("dismiss.held_back") }}</span>
+    {% endif %}
+    {% if dismissible(shown, "location") or dismissible(shown, "balance") %}
+    <p class="links">
+      {% if dismissible(shown, "location") %}
+      <a href="/accounts/{{ account.id }}/locations/{{ location.id }}/stop/location">{{ t("dismiss.stop") }}<span class="hidden"> {{ location.label|clean }}</span></a>
+      {% endif %}
+      {% if dismissible(shown, "balance") %}
+      <a href="/accounts/{{ account.id }}/locations/{{ location.id }}/stop/balance">{{ t("dismiss.stop_balance") }}<span class="hidden"> {{ location.label|clean }}</span></a>
+      {% endif %}
+    </p>
+    {% endif %}
+    {% endif %}
     {% endfor %}
     <p class="links">
       <a href="/accounts/{{ account.id }}/signin">{{ t("accounts.change_sign_in") }}</a>

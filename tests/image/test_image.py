@@ -35,6 +35,9 @@ KEY_PATH = "/run/secrets/bill_collector_key"
 
 def docker(*args: str | Path, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run a Docker command; both outputs of a container end up in ``stdout``."""
+    if args[0] == "run":
+        # No container of these tests may offer a real provider.
+        args = ("run", "--env", "BILL_COLLECTOR_PROVIDERS=none", *args[1:])
     done = subprocess.run(
         [shutil.which("docker") or "docker", *map(str, args)],
         stdin=subprocess.DEVNULL,
@@ -103,7 +106,10 @@ class Installation:
                 "bill-collector": {
                     "image": image,
                     "labels": [LABEL],
-                    "environment": {"BILL_COLLECTOR_ENABLE_SIMULATED": "true"},
+                    "environment": {
+                        "BILL_COLLECTOR_ENABLE_SIMULATED": "true",
+                        "BILL_COLLECTOR_PROVIDERS": "none",
+                    },
                 }
             },
             "secrets": {"bill_collector_key": {"file": str(self.key)}},
@@ -390,67 +396,108 @@ def test_the_image_has_no_build_tools(image: str) -> None:
     assert docker(*run).stdout.strip() == "[] [] False False"
 
 
-BACK = r"^docker run (--rm --user 0 -v bill-collector_data.*before-restore-2.*)$"
-RESTORE = r"^docker run (--rm --user 0 -v bill-collector_data.*:/restore:ro.*?) &&$"
-
-
-@pytest.mark.parametrize("state", ["existing", "new", "held", "no backup"])
-def test_the_restore_steps_in_docker(image: str, tmp_path: Path, state: str) -> None:
-    """The command of docs/backup.md, apart from the names of the image and the volume."""
+def documented(heading: str, after: str = "") -> list[list[str]]:
+    """The Docker commands in docs/backup.md below this heading, one list of words each."""
     page = (ROOT / "docs" / "backup.md").read_text("utf-8")
-    [command] = re.findall(RESTORE, page, re.MULTILINE)
-    volume = f"{RUN_ID}-{secrets.token_hex(3)}"
-    command = command.replace("bill-collector_data", volume).replace("bill-collector:local", image)
-    options = shlex.split(command.replace("$PWD", tmp_path.as_posix()))
-    if state != "no backup":
-        (tmp_path / "backup-2026-01-31.db").write_text("backup")
+    section = re.split(r"\n##+ ", page.partition(f"\n{heading}\n")[2])[0]
+    section = section[section.index(after) :]
+    found = re.findall(r"^```sh\n(.*?)^```$", section, re.MULTILINE | re.DOTALL)
+    lines = "".join(found).splitlines()
+    return [shlex.split(line) for line in lines if line.startswith("docker ")]
 
-    def inside(script: str, user: str = "10001") -> str:
-        run = ("run", "--rm", "--label", LABEL, "--volume", f"{volume}:/data", "--user", user)
-        return docker(*run, "--entrypoint", "sh", image, "-c", script).stdout
 
-    docker("volume", "create", "--label", LABEL, volume)
-    try:
-        old = "bill-collector.db bill-collector.db-shm bill-collector.db-wal"
-        if state != "new":
-            inside(f"cd /data; for f in {old}; do echo current > $f; done")
-        # A file that is mounted by itself cannot be moved.
-        (tmp_path / "held").write_text("held")
-        held = ["--volume", f"{tmp_path / 'held'}:/data/bill-collector.db-wal"]
-        extra = held if state == "held" else []
-        done = docker("run", "--label", LABEL, *extra, *options, check=False)
-        listing = inside("cd /data; ls -d *; cat bill-collector.db; stat -c '%u %a' *.db")
-        if state in ("existing", "new"):
-            assert done.returncode == 0 and "Restored." in done.stdout
-            assert "backup\n10001 600" in listing.replace("backup10001", "backup\n10001")
-            assert "-wal" not in listing and "restore.tmp" not in listing
-            assert ("before-restore-" in listing) == (state == "existing")
-        else:
-            assert done.returncode == 1 and "NOT restored. Your data is as it was." in done.stdout
-            assert "current" in listing and "before-restore-" not in listing
-            assert set(old.split()) <= set(listing.split()) and "restore.tmp" not in listing
-        if state == "existing":
-            [folder] = re.findall(r"^before-restore-\S+$", listing, re.MULTILINE)
-            [command] = re.findall(BACK, page, re.MULTILINE)
-            command = command.replace("bill-collector_data", volume)
-            command = command.replace("bill-collector:local", image)
-            wrong = docker("run", "--label", LABEL, *shlex.split(command), check=False)
-            assert wrong.returncode == 1 and "NOT moved." in wrong.stdout
-            command = command.replace("before-restore-20260131-120000", folder)
-            holder = f"{RUN_ID}-{secrets.token_hex(3)}"
-            holds = ("flock", "/data/bill-collector.lock", "sleep", "60")
-            data = ("--volume", f"{volume}:/data", "--entrypoint", holds[0])
-            docker("run", "--detach", "--label", LABEL, "--name", holder, *data, image, *holds[1:])
-            try:
-                before = inside("cd /data; ls -d *; cat bill-collector.db")
-                running = docker("run", "--label", LABEL, *shlex.split(command), check=False)
-                assert running.returncode == 1 and "still running" in running.stdout
-                assert inside("cd /data; ls -d *; cat bill-collector.db") == before
-            finally:
-                docker("rm", "--force", holder)
-            assert "Moved back." in docker("run", "--label", LABEL, *shlex.split(command)).stdout
-            listing = inside("cd /data; ls -d *; cat bill-collector.db; cat replaced-*/*.db", "0")
-            assert set(old.split()) <= set(listing.split()) and folder not in listing
-            assert listing.rstrip().endswith("current\nbackup")
-    finally:
-        docker("volume", "rm", "--force", volume)
+class Steps:
+    """Runs documented commands, with the names of this test and nobody to type "yes"."""
+
+    def __init__(self, installation: Installation, image: str, folder: Path) -> None:
+        self.installation = installation
+        self.names = {
+            "bill-collector:local": image,
+            "bill-collector_data:/data": f"{installation.project}_data:/data",
+            "${PWD}:/restore:ro": f"{folder.as_posix()}:/restore:ro",
+        }
+
+    def run(self, words: list[str], **changes: str) -> str:
+        words = [self.names.get(word, changes.get(word, word)) for word in words]
+        if words[1] == "run":
+            return docker("run", "--label", LABEL, *words[2:]).stdout
+        if words[2:4] == ["up", "-d"]:
+            # The same, and waiting until it answers.
+            self.installation.start()
+            return ""
+        if words[2] == "run":
+            words.insert(3, "-T")
+            if "restore" in words or "reset-credentials" in words:
+                words.append("--yes")
+        done = self.installation.compose(*words[2:], check=False)
+        assert done.returncode in (0, 2), done.stdout
+        return done.stdout
+
+    def inside(self, script: str) -> str:
+        data = ("--volume", f"{self.installation.project}_data:/data", "--entrypoint", "sh")
+        image = self.names["bill-collector:local"]
+        return docker("run", "--rm", "--label", LABEL, *data, image, "-c", script).stdout
+
+
+def signs_in(installation: Installation) -> bool:
+    with httpx.Client(base_url=f"http://localhost:{installation.port}", timeout=30) as client:
+        return submit(client, "/signin", password=CHOSEN).status_code == 303
+
+
+def test_the_restore_steps_in_docker(
+    installation: Installation, image: str, tmp_path: Path
+) -> None:
+    steps = Steps(installation, image, tmp_path)
+    installation.start()
+    with httpx.Client(base_url=f"http://localhost:{installation.port}", timeout=30) as client:
+        set_up(client, installation.logs())
+    backup = ("bill-collector", "backup", "--out", "/data/backup.db")
+    installation.compose("exec", "-T", "bill-collector", *backup)
+    copy = tmp_path / "backup-2026-01-31.db"
+    installation.compose("cp", "bill-collector:/data/backup.db", str(copy))
+    stat = "stat -c '%u %a' /data/bill-collector.db"
+
+    restoring = documented("## Restore", after="Docker (Windows and Linux), in the folder")
+    assert len(restoring) == 6
+    said = "".join(map(steps.run, restoring))
+    assert "Restored." in said and signs_in(installation)
+    assert steps.inside(stat).strip() == "10001 600"
+    listing = steps.inside("ls -A /data")
+    assert "restore-from" not in listing and ".restore-" not in listing
+    [kept] = re.findall(r"bill-collector\.before-restore-\w+\.db", listing)
+
+    back = documented("### Back to the data from before the restore", after="Docker (")
+    placeholder = "/data/bill-collector.before-restore-20260131T120000Z.db"
+    installation.compose("down")
+    said = "".join(steps.run(words, **{placeholder: f"/data/{kept}"}) for words in back[1:])
+    assert "Restored." in said
+    installation.start()
+
+    # Refused while the application runs in another container.
+    installation.start()
+    running = ("run", "--rm", "-T", "bill-collector", "restore", f"/data/{kept}", "--yes")
+    refused = installation.compose(*running, check=False)
+    assert refused.returncode == 2 and "already running" in refused.stdout
+    assert "Restored." not in refused.stdout
+
+    # A backup whose key is gone.
+    installation.compose("down")
+    new = tmp_path / "new.key"
+    create_key(image, new)
+    text = installation.override.read_text()
+    changed = text.replace(json.dumps(str(installation.key)), json.dumps(str(new)))
+    assert changed != text
+    installation.override.write_text(changed)
+    said = "".join(map(steps.run, restoring[:4]))
+    assert "does not match" in said and "Restored." not in said
+    gone = documented("### A backup whose key is gone", after="Docker (Windows and Linux)")
+    assert len(gone) == 6
+    said = "".join(map(steps.run, gone))
+    assert "Restored." in said and signs_in(installation)
+    assert "restore-from" not in steps.inside("ls -A /data")
+
+    # An empty installation.
+    installation.compose("down", "--volumes")
+    installation.override.write_text(text)
+    said = "".join(map(steps.run, restoring))
+    assert "Restored." in said and "no database" in said and signs_in(installation)

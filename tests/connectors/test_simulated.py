@@ -21,6 +21,7 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
+from bill_collector.connectors import simulated
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
 from bill_collector.domain.bills import BillStatus, derive_status, today_in_bucharest
@@ -244,7 +245,7 @@ def test_challenge_state_is_not_in_its_repr() -> None:
 
 
 def test_registry() -> None:
-    registry = Registry(enable_simulated=True)
+    registry = Registry(enable_simulated=True, providers=())
     assert [c.manifest.id for c in registry.all()] == ["simulated", "simulated_sms"]
     assert registry.get("simulated").manifest.hosts == frozenset({"simulated.invalid"})
     assert not registry.get("simulated").manifest.interactive_login
@@ -254,7 +255,7 @@ def test_registry() -> None:
 
 
 def test_registry_without_simulated() -> None:
-    registry = Registry(enable_simulated=False)
+    registry = Registry(enable_simulated=False, providers=())
     assert registry.all() == ()
     with pytest.raises(KeyError):
         registry.get("simulated")
@@ -272,3 +273,10 @@ def test_connectors_never_import_storage() -> None:
         "sys.exit(any(n.startswith('bill_collector.storage') for n in sys.modules))"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0  # noqa: S603
+
+
+def test_an_amount_beyond_any_bill_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(simulated._HOME[0], "total", 10**30)
+    with pytest.raises(ConnectorError) as caught:
+        fetched("normal")
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED

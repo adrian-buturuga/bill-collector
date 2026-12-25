@@ -1,9 +1,12 @@
 import asyncio
 import gzip
 import ssl
+import subprocess
+import sys
 import traceback
 import zlib
 from collections.abc import AsyncIterator, Callable
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -182,10 +185,10 @@ def test_reading_stops_at_the_limit_also_for_a_redirect() -> None:
     assert stream.closed
 
 
-def call(handler: Handler) -> httpx.Response:
+def call(handler: Handler, **kwargs: Any) -> httpx.Response:
     async def run() -> httpx.Response:
         async with restricted_client(HOSTS, transport=httpx.MockTransport(handler)) as client:
-            return await send(client, "GET", URL + "?token=s3cret")
+            return await send(client, "GET", URL + "?token=s3cret", **kwargs)
 
     return asyncio.run(run())
 
@@ -236,6 +239,18 @@ def test_httpx_errors(error: type[httpx.RequestError], category: ErrorCategory) 
 def test_parse_json() -> None:
     assert parse_json(httpx.Response(200, json={"a": 1})) == {"a": 1}
     assert parse_json(httpx.Response(200, content=b"null")) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"private": 1, "private": 1}', b'[{"a": {"unpaid": "private", "unpaid": 0}}]'],
+    ids=["top", "nested"],
+)
+def test_parse_json_refuses_a_key_named_twice(body: bytes) -> None:
+    with pytest.raises(ConnectorError) as caught:
+        parse_json(httpx.Response(200, content=body))
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED
+    assert "private" not in "".join(traceback.format_exception(caught.value))
 
 
 @pytest.mark.parametrize("body", [b"<html>private</html>", b"\xff\xfeprivate", b""])
@@ -363,3 +378,173 @@ def test_what_a_redirect_carries_to_another_allowed_host(
     # Passed on: other headers, and with a 307 the body.
     assert other.headers["x-token"] == "s3cret"
     assert (other.method, other.content) == (method, body)
+
+
+def test_content_is_sent_as_it_is() -> None:
+    recorder = Recorder()
+    call(recorder, content=b"<a/>")
+    assert recorder.seen[0].content == b"<a/>"
+
+
+def test_accepted_status_is_returned() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, content=b"<fault/>")
+
+    with pytest.raises(ConnectorError) as caught:
+        call(handler)
+    assert caught.value.category is ErrorCategory.PROVIDER_UNAVAILABLE
+    assert call(handler, accept_status={500}).content == b"<fault/>"
+    with pytest.raises(ConnectorError):
+        call(handler, accept_status={502})
+
+
+def test_parse_json_reads_fractions_as_decimals() -> None:
+    value = parse_json(httpx.Response(200, content=b'{"a": 1.10, "b": 2}'))
+    assert value == {"a": Decimal("1.10"), "b": 2}
+    assert isinstance(value["a"], Decimal)
+    assert str(value["a"]) == "1.10"
+    assert isinstance(value["b"], int)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"a": NaN}',
+        b'{"a": Infinity}',
+        b'{"a": -Infinity}',
+        b'{"a": 1e999999999999999999999}',
+        b"[" * 100_000,
+    ],
+    ids=["nan", "infinity", "minus infinity", "huge exponent", "too deep"],
+)
+def test_parse_json_refuses_what_is_no_amount(body: bytes) -> None:
+    with pytest.raises(ConnectorError) as caught:
+        parse_json(httpx.Response(200, content=body))
+    assert caught.value.category is ErrorCategory.FORMAT_CHANGED
+
+
+def page(status: int, body: str, content_type: str = "text/html") -> Handler:
+    headers = {"content-type": content_type}
+    return lambda request: httpx.Response(status, headers=headers, content=body.encode())
+
+
+def blocked(handler: Handler, **kwargs: Any) -> None:
+    with pytest.raises(ConnectorError) as caught:
+        call(handler, **kwargs)
+    assert caught.value.category is ErrorCategory.BLOCKED
+    assert "private" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("status", [200, 403])
+@pytest.mark.parametrize("mark", ["Incapsula", "imperva", "CAPTCHA", "cf-chl"])
+def test_bot_page(mark: str, status: int) -> None:
+    blocked(page(status, f"<html><body>private {mark}</body></html>"))
+
+
+@pytest.mark.parametrize(
+    "body, content_type",
+    [
+        ("\ufeff <!-- a --><!DOCTYPE html><p>captcha</p>", "application/json"),
+        ("<?xml version='1.0'?><html>captcha</html>", "text/xml"),
+        ("<head><script src='/_Incapsula_Resource'></script></head>", "text/html"),
+        ('{"incidentId": "private"}', "application/json"),
+        ('{"INCIDENTID": 1}', "text/html"),
+    ],
+    ids=["labelled json", "xhtml", "no html tag", "incident", "incident, other case"],
+)
+def test_bot_answer_is_judged_by_content(body: str, content_type: str) -> None:
+    blocked(page(200, body, content_type))
+
+
+def test_bot_page_with_an_accepted_status() -> None:
+    blocked(page(500, "<html>captcha</html>"), accept_status={500})
+
+
+def test_bot_page_that_redirects() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "/x"}, html="<html>captcha</html>")
+
+    blocked(handler, follow_redirects=False)
+
+
+@pytest.mark.parametrize(
+    "body, content_type",
+    [
+        ('{"note": "captcha imperva incapsula cf-chl"}', "application/json"),
+        ('{"note": "captcha"}', "text/html"),
+        ('{"note": "incidentId"}', "application/json"),
+        ('{"data": [{"incidentId": 1}]}', "application/json"),
+        ('["incidentId"]', "application/json"),
+        ("<soap:Envelope>captcha imperva</soap:Envelope>", "text/html"),
+        ('<?xml version="1.0"?><Envelope>captcha</Envelope>', "text/xml"),
+        ("<html><body>Maintenance</body></html>", "text/html"),
+        ("captcha", "text/plain"),
+    ],
+)
+def test_no_bot_page(body: str, content_type: str) -> None:
+    assert call(page(200, body, content_type)).content == body.encode()
+
+
+def test_judging_a_page_takes_no_time() -> None:
+    script = """
+import httpx
+from bill_collector.connectors.http import _is_bot_page
+
+for body in ("<!---->" * 50_000 + "x", "<!-- a -- > b -->" * 50_000 + "<html>captcha"):
+    response = httpx.Response(200, headers={"content-type": "text/html"}, content=body.encode())
+    _is_bot_page(response)
+"""
+    # In its own process: a pattern that backtracks cannot be interrupted from here.
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=5)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['{"incidentId": "1", "a": NaN}', '{"a": Infinity, "IncidentID": 1}'],
+    ids=["nan", "infinity"],
+)
+def test_incident_beside_what_is_no_number(body: str) -> None:
+    blocked(page(200, body, "application/json"))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"a": NaN, "note": "captcha"}',
+        '\ufeff  {"a": -Infinity, "note": "captcha"}',
+        '{"note": "captcha"',
+        '\n [ "captcha", ',
+        "[" * 100_000 + '"captcha"',
+    ],
+    ids=["nan", "bom", "broken object", "broken list", "too deep"],
+)
+def test_what_starts_like_json_is_no_page(body: str) -> None:
+    assert call(page(200, body)).content == body.encode()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<head></head>captcha",
+        "<BODY>captcha</BODY>",
+        "<!-- a -->\n<Script src='/_Incapsula_Resource'></Script>",
+        "<?xml version='1.0'?><body class='x'>captcha</body>",
+    ],
+    ids=["head", "body", "script", "after prolog"],
+)
+def test_bot_page_without_html_tag_or_label(body: str) -> None:
+    blocked(page(200, body, ""))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<header>captcha</header>",
+        "<bodyParts>captcha</bodyParts>",
+        "<body-list>captcha</body-list>",
+        "<soap:Envelope><soap:Body>captcha</soap:Body></soap:Envelope>",
+        "<answer><script>captcha</script></answer>",
+    ],
+)
+def test_xml_is_no_page(body: str) -> None:
+    assert call(page(200, body, "text/xml")).content == body.encode()

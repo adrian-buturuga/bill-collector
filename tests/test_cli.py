@@ -1,8 +1,10 @@
 import asyncio
+import errno
 import io
 import os
 import pkgutil
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -16,11 +18,16 @@ from typing import Any
 
 import keyring
 import pytest
+from alembic import command
+from alembic.config import Config
 from filelock import FileLock
+from keyring.core import load_keyring
+from sqlalchemy.exc import OperationalError
 
 from bill_collector import cli, serving
 from bill_collector.config import Settings
 from bill_collector.domain.bills import LocationFacts
+from bill_collector.storage import backup
 from bill_collector.storage.repo import AccountState, Repo, WebSession, open_database
 from bill_collector.vault import (
     Vault,
@@ -83,7 +90,7 @@ class Home:
 
         def write(repo: Repo) -> None:
             home = repo.add_household("Home")
-            account = repo.add_account(home.id, "simulated", "Power", {})
+            account = repo.add_account(home.id, "simulated", "Power")
             repo.save_locations(account.id, [LocationFacts("place", "1 Example Street", ())], NOW)
             repo.set_state(account.id, AccountState.OK)
             vault = Vault(repo, key, clock)
@@ -118,6 +125,7 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in [name for name in os.environ if name.upper().startswith("BILL_COLLECTOR_")]:
         monkeypatch.delenv(name)
     monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", "none")
     # Where the tests keep their files must not matter; some systems have /tmp in memory.
     monkeypatch.setattr("bill_collector.files._MOUNTS", tmp_path / "no-mounts")
 
@@ -167,6 +175,7 @@ def test_help_lists_every_command(home: Home) -> None:
     code, text = home.run("--help")
     assert code == 0
     commands = ["serve", "create-key", "rotate-key", "reset-admin", "reset-credentials", "backup"]
+    commands.append("restore")
     assert all(command in text for command in commands)
 
 
@@ -191,6 +200,7 @@ def test_unknown_arguments_are_not_repeated(home: Home, words: tuple[str, ...]) 
         ("PORT", HIDDEN, "port"),
         ("ALLOWED_HOSTS", HIDDEN, "allowed_hosts"),
         ("WINDOW_START", "23:00", "window_start"),
+        ("PROVIDERS", HIDDEN, "providers"),
     ],
 )
 def test_wrong_settings_are_named_without_their_value(
@@ -201,6 +211,45 @@ def test_wrong_settings_are_named_without_their_value(
     assert code == 2
     assert told in text
     assert not home.data.exists()
+
+
+_READ_FROM = "Settings are read from BILL_COLLECTOR_* environment variables."
+_AS_A_LIST = 'is written as a list: ["one", "two"].'
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "said", "hint"),
+    [
+        (
+            "PROVIDERS",
+            "pcc",
+            "the valid names are: engie, ppc; or none for no provider",
+            " BILL_COLLECTOR_PROVIDERS is written as names with commas between them, or none.",
+        ),
+        (
+            "ALLOWED_HOSTS",
+            '["*"]',
+            "each of allowed_hosts must be a host name or address",
+            f" BILL_COLLECTOR_ALLOWED_HOSTS {_AS_A_LIST}",
+        ),
+        (
+            "TRUSTED_PROXIES",
+            "proxy",
+            'error parsing value for field "trusted_proxies"',
+            f" BILL_COLLECTOR_TRUSTED_PROXIES {_AS_A_LIST}",
+        ),
+        ("PORT", "many", "valid integer", ""),
+    ],
+)
+def test_a_wrong_setting_gets_the_hint_that_fits_it(
+    home: Home, monkeypatch: pytest.MonkeyPatch, name: str, value: str, said: str, hint: str
+) -> None:
+    monkeypatch.setenv(f"BILL_COLLECTOR_{name}", value)
+    code, text = home.run("serve")
+    assert code == 2
+    error, _, after = text.strip().partition(f" {_READ_FROM}")
+    assert said in error
+    assert after == hint
 
 
 def test_unexpected_errors_are_told_without_their_text(
@@ -851,6 +900,464 @@ def test_backup_refuses_a_useless_place(with_file: Home, out: str) -> None:
     assert not (with_file.folder / out).exists()
 
 
+# restore
+
+
+def data_files(home: Home) -> dict[str, bytes]:
+    found = (path for path in home.data.rglob("*") if path.is_file())
+    return {
+        path.relative_to(home.data).as_posix(): path.read_bytes()
+        for path in found
+        if path.name != "bill-collector.lock"
+    }
+
+
+def households(home: Home) -> list[str]:
+    return home.use(lambda repo: sorted(found.name for found in repo.list_households()))
+
+
+def backed_up(home: Home) -> Path:
+    """A backup of the installation as it is, which then changes."""
+    out = home.folder / "backup.db"
+    assert home.run("backup", "--out", out)[0] == 0
+    home.use(lambda repo: repo.add_household("Later"))
+    return out
+
+
+def restored_from(home: Home, backup_file: Path) -> str:
+    code, text = home.run("restore", backup_file, "--yes")
+    assert code == 0, text
+    assert "Restored." in text
+    return text
+
+
+def assert_refused(home: Home, backup_file: Path) -> str:
+    before = data_files(home)
+    code, text = home.run("restore", backup_file, "--yes")
+    assert code == 2, text
+    assert "Nothing was changed" in text and "Restored." not in text
+    assert data_files(home) == before
+    return text
+
+
+def test_restore(with_file: Home) -> None:
+    out = backed_up(with_file)
+
+    text = restored_from(with_file, out)
+
+    assert households(with_file) == ["Home"]
+    assert with_file.use(lambda repo: repo.get_session("token-hash")) is None
+    assert with_file.use(Repo.admin_password_hash) == "hash"
+    assert with_file.opens_with(read_key_file(with_file.key))
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    assert str(kept.resolve()) in text
+    assert "password from the backup" in text and "sign in again" in text
+    assert "Example Street" not in text
+
+
+def test_the_data_from_before_can_be_restored_again(with_file: Home) -> None:
+    restored_from(with_file, backed_up(with_file))
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    restored_from(with_file, kept)
+    assert households(with_file) == ["Home", "Later"]
+
+
+def test_restore_into_an_empty_data_folder(with_file: Home) -> None:
+    out = backed_up(with_file)
+    shutil.rmtree(with_file.data)
+
+    text = restored_from(with_file, out)
+
+    assert households(with_file) == ["Home"]
+    assert "no database" in text and "before-restore" not in text
+
+
+@pytest.mark.parametrize("answer", ["yes", "no", None])
+def test_restore_asks_first_and_names_both_dates(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch, answer: str | None
+) -> None:
+    out = backed_up(with_file)
+    made = datetime(2026, 11, 5, 14, 30, tzinfo=UTC).timestamp()
+    os.utime(out, (made, made))
+    used = datetime(2026, 12, 20, 9, 15, tzinfo=UTC).timestamp()
+    for path in with_file.data.glob("bill-collector.db*"):
+        os.utime(path, (used, used))
+    before = data_files(with_file)
+    if answer is None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
+    else:
+        typing(monkeypatch, f"{answer}\n")
+
+    code, text = with_file.run("restore", out)
+
+    assert "2026-11-05 14:30 UTC" in text and "2026-12-20 09:15 UTC" in text
+    assert str(out) in text and str(with_file.data) in text
+    if answer == "yes":
+        assert code == 0 and households(with_file) == ["Home"]
+    else:
+        assert code == 2 and "Nothing was changed" in text
+        assert data_files(with_file) == before
+    assert not list(with_file.data.glob(".*.tmp"))
+
+
+def test_restore_is_refused_while_the_application_runs(with_file: Home) -> None:
+    out = backed_up(with_file)
+    with FileLock(with_file.data / "bill-collector.lock"):
+        assert "Stop it first" in assert_refused(with_file, out)
+
+
+def test_restore_is_refused_while_a_file_is_in_use(with_file: Home) -> None:
+    out = backed_up(with_file)
+    with closing(sqlite3.connect(with_file.data / "bill-collector.db")) as viewer:
+        viewer.execute("SELECT * FROM household").fetchall()
+        assert "in use" in assert_refused(with_file, out)
+
+
+def altered(path: Path, statement: str) -> None:
+    with closing(sqlite3.connect(path)) as raw, raw:
+        raw.execute(statement)
+
+
+def test_restore_refuses_a_damaged_file(with_file: Home) -> None:
+    out = backed_up(with_file)
+    out.write_bytes(out.read_bytes()[:5000])
+    assert "damaged" in assert_refused(with_file, out)
+
+
+def test_restore_refuses_a_file_from_a_newer_version(with_file: Home) -> None:
+    out = backed_up(with_file)
+    altered(out, "UPDATE alembic_version SET version_num = 'from-the-future'")
+    assert "newer version" in assert_refused(with_file, out)
+
+
+@pytest.mark.parametrize("statement", ["CREATE TABLE other (value)", None], ids=["other", "empty"])
+def test_restore_refuses_another_database(with_file: Home, statement: str | None) -> None:
+    out = with_file.folder / "other.db"
+    if statement is None:
+        out.touch()
+    else:
+        altered(out, statement)
+    assert "not a database of Bill Collector" in assert_refused(with_file, out)
+
+
+def test_restore_refuses_a_missing_file(with_file: Home) -> None:
+    assert "no such file" in assert_refused(with_file, with_file.folder / "none.db")
+
+
+def test_restore_takes_an_older_layout_without_upgrading_it(home: Home) -> None:
+    out = home.folder / "old.db"
+    config = Config()
+    config.set_main_option("script_location", "bill_collector.storage:migrations")
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{out.as_posix()}")
+    command.upgrade(config, "0003")
+
+    restored_from(home, out)
+
+    with closing(sqlite3.connect(home.data / "bill-collector.db")) as raw:
+        assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == ("0003",)
+    assert not list(home.data.glob("*.before-0003*"))
+
+
+def test_restore_refuses_a_backup_from_before_a_new_key_file(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = backed_up(with_file)
+    assert with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")[0] == 0
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.new))
+    keys = with_file.key.read_bytes(), with_file.new.read_bytes()
+
+    text = assert_refused(with_file, out)
+
+    assert "does not match" in text and "docs/backup.md" in text
+    # Also true for a database that was kept by an earlier restore.
+    assert "for a database that a restore kept, the one it used before that restore" in text
+    assert text.index("Use the key") < text.index("--without-passwords")
+    assert (with_file.key.read_bytes(), with_file.new.read_bytes()) == keys
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.key))
+    text = restored_from(with_file, out)
+
+    # The key set now is not the one that the kept database needs.
+    assert "the key that it used while it was the database here" in text
+    assert "Keep that key" in text and "in use now" not in text
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    assert_refused(with_file, kept)
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.new))
+    restored_from(with_file, kept)
+    assert with_file.opens_with(read_key_file(with_file.new))
+
+
+def test_restore_without_the_key_file_creates_none(with_file: Home) -> None:
+    out = backed_up(with_file)
+    with_file.key.unlink()
+    assert "missing" in assert_refused(with_file, out)
+    assert not with_file.key.exists()
+
+
+def test_restore_needs_no_key_for_a_backup_without_saved_passwords(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home.use(lambda repo: repo.add_household("Home"))
+    out = home.folder / "backup.db"
+    assert home.run("backup", "--out", out)[0] == 0
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(home.key))
+    restored_from(home, out)
+    assert not home.key.exists()
+
+
+def test_restore_refuses_a_backup_from_before_a_new_key_in_the_keychain(
+    with_keychain: Home, keychain: Keychain
+) -> None:
+    out = backed_up(with_keychain)
+    assert with_keychain.run("rotate-key", "--yes")[0] == 0
+    before = dict(keychain)
+
+    text = assert_refused(with_keychain, out)
+
+    assert "keychain" in text and "docs/backup.md" in text
+    assert keychain == before
+
+
+def test_restore_never_changes_the_keychain(with_keychain: Home, keychain: Keychain) -> None:
+    """Also not to finish a rotation that was cut short, as the start would."""
+    out = backed_up(with_keychain)
+    [(current, user)] = list(keychain)
+    pending = current.replace("bill-collector:", "bill-collector-pending:")
+    keychain[pending, user] = keychain.pop((current, user))
+    keychain[current, user] = encode_key(generate_key())
+    before = dict(keychain)
+
+    restored_from(with_keychain, out)
+
+    assert keychain == before
+
+
+def test_backup_to_a_linked_folder_uses_the_real_one(with_file: Home) -> None:
+    """A mapped drive is such a link, and SQLite cannot use one there."""
+    real = with_file.folder / "real"
+    real.mkdir()
+    link = with_file.folder / "link"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        link.symlink_to(real)
+
+    code, text = with_file.run("backup", "--out", link / "copy.db")
+
+    assert code == 0
+    assert str(real.resolve() / "copy.db") in text and (real / "copy.db").is_file()
+
+
+def assert_passwords_are_gone(home: Home) -> None:
+    def read(repo: Repo) -> None:
+        assert repo.list_secrets() == []
+        assert repo.get_meta("vault-marker") is None
+        assert [account.state for account in repo.list_accounts()] == [AccountState.ACTION_REQUIRED]
+        assert repo.get_session("token-hash") is None
+
+    home.use(read)
+
+
+def test_without_passwords_with_a_new_key_file(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = backed_up(with_file)
+    made = datetime(2026, 11, 5, 14, 30, tzinfo=UTC).timestamp()
+    os.utime(out, (made, made))
+    assert with_file.run("rotate-key", "--new-key-file", with_file.new, "--yes")[0] == 0
+    monkeypatch.setenv("BILL_COLLECTOR_KEY_FILE", str(with_file.new))
+    keys = with_file.key.read_bytes(), with_file.new.read_bytes()
+    given = out.read_bytes()
+    typing(monkeypatch, "yes\n")
+
+    code, text = with_file.run("restore", out, "--without-passwords")
+
+    assert code == 0, text
+    assert "2026-11-05 14:30 UTC" in text and str(out) in text
+    assert "bills come back" in text and "enter them again" in text
+    assert "Restored." in text and "Sign in to each provider account again" in text
+    assert_passwords_are_gone(with_file)
+    assert households(with_file) == ["Home"]
+    assert (with_file.key.read_bytes(), with_file.new.read_bytes()) == keys
+    assert out.read_bytes() == given
+    # The application starts with the key it has now.
+    with_file.use(lambda repo: Vault(repo, read_key_file(with_file.new), clock))
+    # And the database that was replaced still has its passwords.
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    restored_from(with_file, kept)
+    assert with_file.opens_with(read_key_file(with_file.new))
+
+
+def start(home: Home, password: str | None = None) -> dict[str, str] | None:
+    """What a start does with the keychain; then the saved password, after storing one."""
+
+    def open_and_read(repo: Repo) -> dict[str, str] | None:
+        vault = Vault(repo, load_or_create_key(home.settings(), repo), clock)
+        account = repo.list_accounts()[0].id
+        if password is not None:
+            vault.store(account, "credentials", {"password": password})
+        return vault.load(account, "credentials")
+
+    return home.use(open_and_read)
+
+
+def kept_databases(home: Home) -> set[Path]:
+    return set(home.data.glob("bill-collector.before-restore-*.db"))
+
+
+def test_without_passwords_in_the_keychain_gives_the_copy_a_key_of_its_own(
+    with_keychain: Home, keychain: Keychain
+) -> None:
+    out = backed_up(with_keychain)
+    assert with_keychain.run("rotate-key", "--yes")[0] == 0
+    before = dict(keychain)
+
+    code, text = with_keychain.run("restore", out, "--without-passwords", "--yes")
+
+    assert code == 0, text
+    assert keychain == before
+    assert_passwords_are_gone(with_keychain)
+    assert start(with_keychain, "entered-again") == {"password": "entered-again"}
+    assert len(keychain) == 2 and before.items() <= keychain.items()
+
+    # A new key for the restored one does not lock out the kept one, or the other way round.
+    assert with_keychain.run("rotate-key", "--yes")[0] == 0
+    [old] = kept_databases(with_keychain)
+    restored_from(with_keychain, old)
+    assert start(with_keychain) == {"password": HIDDEN}
+    [new] = kept_databases(with_keychain) - {old}
+    restored_from(with_keychain, new)
+    assert start(with_keychain) == {"password": "entered-again"}
+
+
+def test_rotation_says_which_databases_share_the_entry(with_keychain: Home) -> None:
+    code, text = with_keychain.run("rotate-key", "--yes")
+    assert code == 0
+    assert "a restore kept" in text and "unless you restored with --without-passwords" in text
+
+
+def test_without_passwords_on_a_new_computer(with_keychain: Home, keychain: Keychain) -> None:
+    out = backed_up(with_keychain)
+    shutil.rmtree(with_keychain.data)
+    keychain.clear()
+
+    code, text = with_keychain.run("restore", out, "--without-passwords", "--yes")
+
+    assert code == 0, text
+    assert not keychain
+    assert_passwords_are_gone(with_keychain)
+    settings = with_keychain.settings()
+    with_keychain.use(lambda repo: Vault(repo, load_or_create_key(settings, repo), clock))
+
+
+def test_without_passwords_takes_an_older_layout(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = with_file.folder / "old.db"
+    config = Config()
+    config.set_main_option("script_location", "bill_collector.storage:migrations")
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{out.as_posix()}")
+    command.upgrade(config, "0001")
+    altered(out, "INSERT INTO meta (key, value) VALUES ('vault-marker', x'0100')")
+
+    code, text = with_file.run("restore", out, "--without-passwords", "--yes")
+
+    assert code == 0, text
+    with closing(sqlite3.connect(with_file.data / "bill-collector.db")) as raw:
+        assert raw.execute("SELECT count(*) FROM meta WHERE key = 'vault-marker'").fetchone() == (
+            0,
+        )
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["the key opens it", "nothing saved"])
+def test_without_passwords_is_refused_when_nothing_calls_for_it(
+    with_file: Home, saved: bool
+) -> None:
+    if not saved:
+        with_file.use(Repo.reset_secrets)
+    out = backed_up(with_file)
+    before = data_files(with_file)
+    code, text = with_file.run("restore", out, "--without-passwords", "--yes")
+    assert code == 2 and "without --without-passwords" in text and "Nothing was changed" in text
+    assert data_files(with_file) == before
+
+
+def test_without_passwords_needs_a_confirmation(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = backed_up(with_file)
+    with_file.key.unlink()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
+    before = data_files(with_file)
+    code, text = with_file.run("restore", out, "--without-passwords")
+    assert code == 2 and "--yes" in text and "Nothing was changed" in text
+    assert data_files(with_file) == before and not with_file.key.exists()
+
+
+def test_without_passwords_waits_for_the_keychain(
+    with_keychain: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether the key would open it is not known, so nothing is given up."""
+    out = backed_up(with_keychain)
+    keyring.set_keyring(load_keyring("keyring.backends.fail.Keyring"))
+    before = data_files(with_keychain)
+    code, text = with_keychain.run("restore", out, "--without-passwords", "--yes")
+    assert code == 2 and "Try again" in text
+    assert data_files(with_keychain) == before
+
+
+def test_a_check_that_cannot_be_made_is_explained(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = backed_up(with_file)
+
+    def fail(*args: object) -> None:
+        raise OperationalError("PRAGMA", None, sqlite3.OperationalError("disk is full"))
+
+    monkeypatch.setattr(cli, "check_key", fail)
+    text = assert_refused(with_file, out)
+    assert "could not be checked" in text and "free space" in text
+
+
+def test_a_running_application_is_noticed_before_any_question(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = backed_up(with_file)
+    typing(monkeypatch, "yes\n")
+    with FileLock(with_file.data / "bill-collector.lock"):
+        code, text = with_file.run("restore", out)
+    assert code == 2 and "already running" in text
+    assert "replaces" not in text and sys.stdin.read() == "yes\n"
+
+
+def test_a_failure_midway_names_what_is_left(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = backed_up(with_file)
+    real = os.replace
+
+    def replace(source: Path, target: Path) -> None:
+        if target.name == "bill-collector.db" and source.name.startswith(".bill"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    code, text = with_file.run("restore", out, "--yes")
+    [kept] = with_file.data.glob("bill-collector.before-restore-*.db")
+    assert code == 2 and str(kept.resolve()) in text and "free space" in text.lower()
+    assert "complete" not in text
+    assert households(with_file) == ["Home", "Later"]
+
+
+def test_reset_credentials_names_the_data_folder_before_asking(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typing(monkeypatch, "no\n")
+    code, text = with_file.run("reset-credentials")
+    assert code == 2 and str(with_file.data.resolve()) in text
+
+
 # serve, up to where the server starts
 
 
@@ -943,6 +1450,41 @@ def test_a_database_of_a_newer_version_is_refused(with_file: Home) -> None:
     code, text = with_file.run("serve")
     assert code == 2
     assert "newer version" in text
+
+
+def test_an_upgrade_without_a_copy_is_refused(
+    with_file: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(path: Path) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    database = with_file.data / "bill-collector.db"
+    with closing(sqlite3.connect(database)) as raw, raw:
+        # As the version before left it, as far as the start can tell before it copies.
+        raw.execute("UPDATE alembic_version SET version_num = '0003'")
+    monkeypatch.setattr(backup, "_flush", fail)
+    code, text = with_file.run("serve")
+    assert code == 2
+    assert "copy of it could not be made" in text
+    assert "Nothing was changed" in text and "disk space" in text
+
+
+def test_the_start_names_the_copy_and_partial_ones(home: Home) -> None:
+    home.data.mkdir()
+    config = Config()
+    config.set_main_option("script_location", "bill_collector.storage:migrations")
+    database = (home.data / "bill-collector.db").as_posix()
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{database}")
+    command.upgrade(config, "0003")
+    partial = home.data / ".bill-collector.before-0003.db.abc123.tmp"
+    partial.write_bytes(b"half a copy")
+
+    code, text = home.run("reset-admin", "--yes")
+
+    assert code == 0
+    assert str(home.data.resolve() / "bill-collector.before-0003.db") in text
+    assert str(partial.resolve()) in text and "delete it" in text
+    assert partial.read_bytes() == b"half a copy"
 
 
 def test_a_damaged_database_is_not_touched(home: Home) -> None:

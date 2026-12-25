@@ -58,12 +58,16 @@ def _serves(command: Path, folder: Path) -> None:
         port = probe.getsockname()[1]
     _run(command, "create-key", "--out", folder / "key")
     environment = {
-        name: value for name, value in os.environ.items() if not name.startswith("BILL_COLLECTOR_")
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith("BILL_COLLECTOR_")
     }
     environment |= {
         "BILL_COLLECTOR_DATA_DIR": str(folder / "data"),
         "BILL_COLLECTOR_KEY_FILE": str(folder / "key"),
         "BILL_COLLECTOR_PORT": str(port),
+        # A check of the installation must never reach a real provider.
+        "BILL_COLLECTOR_PROVIDERS": "none",
     }
     with (folder / "output.txt").open("w", encoding="utf-8") as output:
         process = subprocess.Popen(

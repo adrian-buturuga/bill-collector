@@ -1,4 +1,4 @@
-"""How often the owner may sign in at a provider.
+"""How often a password may be sent to a provider, by the owner or by a check.
 
 Providers lock accounts after too many attempts, and each one may cost a text message, so
 successful ones count as well. Kept in memory only: a restart forgets them.

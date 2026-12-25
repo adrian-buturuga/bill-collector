@@ -7,6 +7,8 @@ from platformdirs import user_data_path
 from pydantic import ValidationError
 
 from bill_collector.config import Settings
+from bill_collector.connectors import registry
+from bill_collector.connectors.simulated import SimulatedConnector
 
 
 @pytest.fixture(autouse=True)
@@ -169,3 +171,63 @@ def test_other_allowed_hosts_are_refused(host: str) -> None:
     message = "a host name or address, without wildcard, scheme, port or path"
     with pytest.raises(ValidationError, match=message):
         Settings(allowed_hosts=["localhost", host])
+
+
+@pytest.fixture
+def two_real(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As if two real providers had been written."""
+    for name in ("engie", "ppc"):
+        monkeypatch.setitem(registry.REAL, name, SimulatedConnector)
+
+
+@pytest.mark.usefixtures("two_real")
+def test_every_real_provider_is_offered_by_default() -> None:
+    assert Settings().providers == {"engie", "ppc"}
+
+
+@pytest.mark.usefixtures("two_real")
+@pytest.mark.parametrize(
+    ("given", "chosen"),
+    [
+        ("ppc", {"ppc"}),
+        (" PPC , Engie,ppc,, ", {"engie", "ppc"}),
+        ("", set()),
+        (" ", set()),
+        (",", set()),
+        ("none", set()),
+        (" NONE ", set()),
+        ("None,none,", set()),
+    ],
+)
+def test_providers_are_chosen_by_name(
+    monkeypatch: pytest.MonkeyPatch, given: str, chosen: set[str]
+) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", given)
+    assert Settings().providers == chosen
+
+
+@pytest.mark.usefixtures("two_real")
+@pytest.mark.parametrize("given", ["ppc,pcc-secret", "simulated"])
+def test_an_unknown_provider_is_refused_with_the_valid_names(
+    monkeypatch: pytest.MonkeyPatch, given: str
+) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", given)
+    with pytest.raises(ValidationError, match="valid names are: engie, ppc") as caught:
+        Settings()
+    assert "secret" not in str(caught.value)
+
+
+def test_it_says_if_there_is_no_provider_to_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(registry, "REAL", {})
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", "ppc")
+    message = "there is no real provider yet; write none, or leave the setting out"
+    with pytest.raises(ValidationError, match=message):
+        Settings()
+
+
+@pytest.mark.usefixtures("two_real")
+@pytest.mark.parametrize("given", ["none,ppc", "engie, NONE"])
+def test_none_stands_alone(monkeypatch: pytest.MonkeyPatch, given: str) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_PROVIDERS", given)
+    with pytest.raises(ValidationError, match="none cannot be combined with other names"):
+        Settings()

@@ -175,6 +175,7 @@ class Process:
             "BILL_COLLECTOR_KEY_FILE": str(self.key),
             "BILL_COLLECTOR_PORT": str(self.port),
             "BILL_COLLECTOR_ENABLE_SIMULATED": "true",
+            "BILL_COLLECTOR_PROVIDERS": "none",
             "PYTHONWARNINGS": "error",
         }
         self.output = folder / "output.txt"
@@ -297,7 +298,7 @@ def test_a_renewed_login_token_survives_the_stop(app: Process, number: int) -> N
 
     engine = open_database(app.folder / "data")
     repo = Repo(engine)
-    account = repo.add_account(repo.add_household("Home").id, "simulated", "Power", {}).id
+    account = repo.add_account(repo.add_household("Home").id, "simulated", "Power").id
     vault(repo).store(account, "session", {"token": "old"})
     engine.dispose()
     app.code = SLOW
@@ -323,7 +324,7 @@ def test_a_kill_is_recovered_from(app: Process) -> None:
     app.process.wait()
     engine = open_database(app.folder / "data")
     repo = Repo(engine)
-    account = repo.add_account(repo.add_household("Home").id, "simulated", "Power", {}).id
+    account = repo.add_account(repo.add_household("Home").id, "simulated", "Power").id
     repo.start_run(account, datetime.now(UTC))
     engine.dispose()
     app.start()

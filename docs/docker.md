@@ -45,15 +45,30 @@ apart from your backups.
 After the last line you cannot read the key in `secrets` any more. That is correct: it now
 belongs to the application.
 
-## 3. Try it with the invented provider
+## 3. Try it with the invented provider, if you want
 
-Real providers are not ready. Open `compose.yaml` and remove the `#` in front of this line:
+PPC and Engie are offered without any change. To try the program without a real account, open
+`compose.yaml` and remove the `#` in front of this line:
 
 ```yaml
       BILL_COLLECTOR_ENABLE_SIMULATED: "true"
 ```
 
 Keep the spaces in front of it.
+
+**Before you connect a real account, delete the simulated one:** open **Accounts** and choose
+**Delete account** under it. Removing the setting is not enough: the account stays, and its
+invented bills stay in your totals.
+
+To choose which real providers are offered, add `BILL_COLLECTOR_PROVIDERS` in the same place,
+with the same spaces in front, for example:
+
+```yaml
+      BILL_COLLECTOR_PROVIDERS: "ppc,engie"
+```
+
+[Settings](install.md#settings) says what to write. Before you add a real account, read
+[Connect PPC or Engie](connectors.md#connect-ppc-or-engie).
 
 ## 4. Start it
 
@@ -65,7 +80,8 @@ docker compose logs
 The log shows `Open http://localhost:8080/setup and enter this setup token:` and the token. If
 the log is still empty, wait a few seconds and run the second command again.
 
-Then follow [step 6 of Install](install.md#6-set-it-up-in-the-browser).
+Then follow [step 6 of Install](install.md#6-set-it-up-in-the-browser). The computer needs
+internet access for the checks.
 
 ## Everyday commands
 
@@ -80,6 +96,41 @@ Then follow [step 6 of Install](install.md#6-set-it-up-in-the-browser).
     `docker compose down --volumes` **deletes all data**.
 
 Backup, restore, a new key and a lost key are in [Backup and keys](backup.md).
+
+## Update to a newer version
+
+Your data is in a Docker volume, and your key is in `secrets`. Both stay.
+
+1. [Make a backup](backup.md#back-up).
+2. Get the new version, in the folder that holds `compose.yaml`.
+
+    With Git:
+
+    ```sh
+    git pull --ff-only
+    ```
+
+    If Git refuses because you changed `compose.yaml`, note your changes, run
+    `git restore compose.yaml`, pull again and put your changes back **before** step 3. After a key
+    rotation, the name of the key file at the very end is one of them.
+
+    Without Git: download the ZIP again as in [step 1 of Install](install.md#1-get-the-files) and
+    unzip it to a **new** folder. Move the folder `secrets` there, make your changes to the new
+    `compose.yaml`, and open a terminal there.
+
+3. Build the new image and start it:
+
+    ```sh
+    docker compose build
+    docker compose up -d
+    docker compose logs
+    ```
+
+Then open **Health** and see that your accounts are as before.
+
+After an update, the first start may copy the database before changing it. The copy,
+`bill-collector.before-<number>.db`, lands in the data volume and holds the saved passwords
+(encrypted). See [Upgrading](backup.md#upgrading).
 
 ## If it does not start
 

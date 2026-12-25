@@ -4,6 +4,9 @@ Before writing a connector, we need to know how a provider describes its bills: 
 holds the amount left to pay, what the status words are, and so on. These two throwaway
 scripts find that out with your own account, without writing down any of your data.
 
+Once the connectors are built, the owner of the accounts tries them for real:
+[First check with real accounts](first-check.md).
+
 ## Running a script
 
 Use a normal terminal window (PowerShell on Windows, any shell on Linux), in the project

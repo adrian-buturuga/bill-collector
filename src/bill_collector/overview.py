@@ -1,12 +1,13 @@
 """What every output shows, worked out from the stored data.
 
 A total always says how far it can be trusted: ``complete``, ``stale`` (includes old data)
-or ``incomplete`` (an account has never been read in full, or something is unknown or
-unexplained). Status and totals rules live in :mod:`bill_collector.domain.bills`. Results
-are plain values with no formatting or translated text.
+or ``incomplete`` (an account has never been read in full, a check since its last success did
+not read everything, or something is unknown or unexplained). Status and totals rules live in
+:mod:`bill_collector.domain.bills`. Results are plain values with no formatting or translated
+text.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -27,6 +28,7 @@ from bill_collector.storage.repo import (
     Account,
     AccountState,
     Bill,
+    Dismissed,
     Household,
     Location,
     NotFoundError,
@@ -53,6 +55,16 @@ class Completeness(StrEnum):
     INCOMPLETE = auto()
 
 
+class Dismissal(StrEnum):
+    """What came of asking to stop counting something."""
+
+    DONE = auto()
+    # It is not something the provider dropped.
+    REFUSED = auto()
+    # What would stop counting is not what the owner was shown.
+    CHANGED = auto()
+
+
 class NextStep(StrEnum):
     """What the owner of an account should do next."""
 
@@ -69,7 +81,7 @@ class BillRow:
 
     ``no_longer_listed`` means the latest report of its location did not include it.
     ``remaining_from`` is set if the bill was reported without its remaining amount since that
-    was given, at this time.
+    was given, at this time. ``not_counted`` means the owner dismissed its location.
     """
 
     bill_id: str
@@ -91,6 +103,7 @@ class BillRow:
     remaining_from: datetime | None
     counted: Money | None
     group: DueGroup | None
+    not_counted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +116,13 @@ class LocationView:
     long, and ``old_since`` that it has left out for too long an amount that the totals depend
     on, last given then. ``nothing_known`` means it never gave a bill or a balance, and
     ``balance_unexplained`` that the balance is higher than the known bills account for.
+
+    ``vanished`` means that a later check which read everything did not report the location,
+    and ``held_back`` that it would, were no check after that one running or interrupted.
+    If the owner ``dismissed`` it, it adds nothing to any total and nothing about it needs
+    attention; a dismissed balance is left out as if the provider had never given one.
+    ``left_out`` is then what a dismissed location would add, and ``left_out_unsure`` says that
+    there is, or may be, more than that.
     """
 
     id: str
@@ -117,6 +137,11 @@ class LocationView:
     nothing_known: bool
     balance_unexplained: bool
     balance_counted: Money | None
+    vanished: bool
+    dismissed: Dismissed | None
+    left_out: dict[str, int] | None = None
+    left_out_unsure: bool = False
+    held_back: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +149,8 @@ class AccountView:
     """An account as far as one household is concerned.
 
     ``stale`` is about the account's last success; ``completeness`` also covers its stale
-    locations, old and unknown amounts. No ``locations`` means that none were ever found.
+    locations, old and unknown amounts. ``partial`` means that a check did not read
+    everything and none has succeeded since. No ``locations`` means that none were ever found.
     """
 
     id: str
@@ -134,6 +160,7 @@ class AccountView:
     state: AccountState
     completeness: Completeness
     stale: bool
+    partial: bool
     last_success: datetime | None
     last_outcome: RunOutcome | None
     next_step: NextStep
@@ -232,10 +259,131 @@ def month_view(
             grouped.bills[location.id],
             now,
             today,
+            vanished=_vanished(records.full_reports, grouped, location, now),
         ).bills
         if row.bill_id in of_month
     ]
     return sorted(rows, key=_by_date)
+
+
+def location_view(records: Records, location_id: str, now: datetime) -> LocationView:
+    """One location with all its bills. An unknown ID raises :class:`NotFoundError`."""
+    location = next((item for item in records.locations if item.id == location_id), None)
+    if location is None:
+        raise NotFoundError("no such location")
+    household = next(h for h in records.households if h.id == location.effective_household_id)
+    account = next(a for a in records.accounts if a.id == location.account_id)
+    grouped = _group_records(records)
+    return _location(
+        household,
+        account,
+        location,
+        grouped.bills[location.id],
+        now,
+        today_in_bucharest(now),
+        vanished=_vanished(records.full_reports, grouped, location, now),
+    )
+
+
+def without(records: Records, location_id: str, what: Dismissed) -> Records:
+    """The records as they would be after a dismissal."""
+    locations = [
+        replace(location, dismissed=what) if location.id == location_id else location
+        for location in records.locations
+    ]
+    return replace(records, locations=locations)
+
+
+def dismissible(view: LocationView, what: Dismissed) -> bool:
+    """Whether the owner may stop counting this: only what the provider has dropped."""
+    if view.dismissed == "location":
+        return False
+    if what == "location":
+        return view.vanished
+    return view.dismissed is None and view.balance_from is not None
+
+
+def unsure(view: LocationView) -> bool:
+    """Whether there is, or may be, more to pay for a location than its amounts say."""
+    amounts = view.amounts
+    return bool(
+        amounts.unknown_bills or amounts.incomplete or amounts.mismatch or view.nothing_known
+    )
+
+
+def counted_amounts(view: LocationView) -> dict[str, int]:
+    """Everything a location adds to the totals, whenever it is due."""
+    amounts = view.amounts
+    return dict(Counter(amounts.due_now) + Counter(amounts.upcoming))
+
+
+def other_balance(view: LocationView) -> Money | None:
+    """The provider's last balance, if it is not what the location counts."""
+    balance = view.balance
+    if balance is None:
+        return None
+    same = {balance.currency: balance.minor} if balance.minor > 0 else {}
+    return None if counted_amounts(view) == same else balance
+
+
+def balance_given_at(view: LocationView) -> datetime | None:
+    """When the provider gave the last balance, if it ever did."""
+    return None if view.balance is None else view.balance_from or view.last_reported_at
+
+
+def dismissal_mark(view: LocationView, what: Dismissed) -> str:
+    """What a form sends along to say what its page showed would stop counting.
+
+    The balance and when it was given are part of it even if the balance does not count.
+    """
+    balance, at = view.balance, balance_given_at(view)
+    given = (
+        ""
+        if balance is None or at is None
+        else f"{balance.minor} {balance.currency} {at.isoformat()}"
+    )
+    counted = (f"{minor} {currency}" for currency, minor in sorted(counted_amounts(view).items()))
+    unknown = f"{view.amounts.unknown_bills} {int(unsure(view))}"
+    return ";".join([what, given, *counted, unknown])
+
+
+def stop_counting(
+    repo: Repo, location_id: str, what: Dismissed, shown: str, now: datetime
+) -> Dismissal:
+    """Dismiss a location or its balance, if it still may be and is what ``shown`` says."""
+    result = Dismissal.REFUSED
+
+    def allowed(records: Records) -> bool:
+        nonlocal result
+        view = location_view(records, location_id, now)
+        if view.dismissed == what:
+            # A second click: nothing to write, and the first one did what was asked.
+            result = Dismissal.DONE
+            return False
+        if dismissible(view, what):
+            same = shown == dismissal_mark(view, what)
+            result = Dismissal.DONE if same else Dismissal.CHANGED
+        return result is Dismissal.DONE
+
+    repo.set_dismissed(location_id, what, allowed)
+    return result
+
+
+def _vanished(
+    reports: dict[str, datetime], grouped: "_Grouped", location: Location, now: datetime
+) -> bool:
+    """Whether the last check that read everything came later and did not report the location.
+
+    Such a check reports at least one address, so another one must be dated at or after its
+    start. Otherwise the clock was set back while it ran, and its times prove nothing.
+    """
+    checked = reports.get(location.account_id)
+    if checked is None or checked > now or location.balance_at is None:
+        return False
+    return location.balance_at < checked and any(
+        other.balance_at is not None and other.balance_at >= checked
+        for other in grouped.locations[location.account_id]
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +475,12 @@ def _row(
     )
 
 
+def _given_after(bill: Bill, moment: datetime | None) -> bool:
+    """Whether what is left of a bill was said after this moment."""
+    given = bill.remaining_given_at
+    return given is not None and moment is not None and given > moment
+
+
 def _old_since(
     location: Location, bills: Sequence[Bill], breakdown: LocationBreakdown, now: datetime
 ) -> datetime | None:
@@ -344,6 +498,11 @@ def _old_since(
     return min((at for at in given if at is not None and _is_stale(at, now)), default=None)
 
 
+def _holds_no_debt(location: Location, bills: Sequence[Bill]) -> bool:
+    """Whether there is only a balance of 0 or less, which leaves nothing to get old."""
+    return not bills and location.balance is not None and location.balance.minor <= 0
+
+
 def _location(
     household: Household,
     account: Account,
@@ -351,17 +510,26 @@ def _location(
     bills: Sequence[Bill],
     now: datetime,
     today: date,
+    *,
+    vanished: bool,
 ) -> LocationView:
     """A location with all its bills, paid ones included."""
+    counted = location
+    if location.dismissed == "balance":
+        counted = replace(location, balance=None, balance_given_at=None)
     breakdown = location_breakdown(
         [(bill.facts, bill.manual_paid_at is not None) for bill in bills],
-        location.balance,
+        counted.balance,
         today,
         kept_bills={bill.provider_bill_id for bill in bills if bill.remaining_from},
-        balance_is_kept=location.balance_from is not None,
+        balance_is_kept=counted.balance_from is not None,
+        changed_bills={bill.provider_bill_id for bill in bills if bill.total_changed_at},
+        newer_bills={
+            bill.provider_bill_id for bill in bills if _given_after(bill, counted.balance_given_at)
+        },
     )
     stale = location.balance_at is None or _is_stale(location.balance_at, now)
-    return LocationView(
+    view = LocationView(
         id=location.id,
         label=location.label,
         amounts=breakdown.amounts,
@@ -373,10 +541,31 @@ def _location(
         balance_from=location.balance_from,
         last_reported_at=location.balance_at,
         stale=stale,
-        old_since=_old_since(location, bills, breakdown, now),
-        nothing_known=not bills and location.balance is None,
+        old_since=None
+        if vanished and _holds_no_debt(counted, bills)
+        else _old_since(counted, bills, breakdown, now),
+        nothing_known=not bills and counted.balance is None,
         balance_unexplained=breakdown.balance_unexplained,
         balance_counted=None if breakdown.balance is None else breakdown.balance.amount,
+        vanished=vanished,
+        dismissed=location.dismissed,
+    )
+    return _not_counted(view) if location.dismissed == "location" else view
+
+
+def _not_counted(view: LocationView) -> LocationView:
+    """A dismissed location: still there to see, but nothing to add up or to warn about."""
+    return replace(
+        view,
+        left_out=counted_amounts(view),
+        left_out_unsure=unsure(view),
+        amounts=_add_up(()),
+        bills=tuple(replace(row, counted=None, group=None, not_counted=True) for row in view.bills),
+        stale=False,
+        old_since=None,
+        nothing_known=False,
+        balance_unexplained=False,
+        balance_counted=None,
     )
 
 
@@ -432,7 +621,8 @@ def _account(
     unknown = not locations or any(
         location.nothing_known or location.balance_unexplained for location in locations
     )
-    if last_success is None or amounts.incomplete or unknown:
+    partial = account.id in records.partial
+    if last_success is None or partial or amounts.incomplete or unknown:
         completeness = Completeness.INCOMPLETE
     else:
         completeness = Completeness.STALE if old else Completeness.COMPLETE
@@ -444,6 +634,7 @@ def _account(
         state=account.state,
         completeness=completeness,
         stale=stale,
+        partial=partial,
         last_success=last_success,
         last_outcome=records.last_outcome.get(account.id),
         next_step=_next_step(account, records),
@@ -453,6 +644,13 @@ def _account(
     )
 
 
+def _held_back(records: Records, grouped: _Grouped, location: Location, now: datetime) -> bool:
+    """Whether only a check that did not come to an end keeps a location from having vanished."""
+    if _vanished(records.full_reports, grouped, location, now):
+        return False
+    return _vanished(records.held_reports, grouped, location, now)
+
+
 def _household(
     records: Records, grouped: _Grouped, household: Household, now: datetime, today: date
 ) -> HouseholdOverview:
@@ -460,7 +658,18 @@ def _household(
     for account in records.accounts:
         here = tuple(
             _open_only(
-                _location(household, account, location, grouped.bills[location.id], now, today)
+                replace(
+                    _location(
+                        household,
+                        account,
+                        location,
+                        grouped.bills[location.id],
+                        now,
+                        today,
+                        vanished=_vanished(records.full_reports, grouped, location, now),
+                    ),
+                    held_back=_held_back(records, grouped, location, now),
+                )
             )
             for location in grouped.locations[account.id]
             if location.effective_household_id == household.id
@@ -469,7 +678,13 @@ def _household(
         if here or (not grouped.locations[account.id] and account.household_id == household.id):
             views.append(_account(records, account, here, now))
     amounts = _add_up(view.amounts for view in views)
-    rows = [row for view in views for location in view.locations for row in location.bills]
+    rows = [
+        row
+        for view in views
+        for location in view.locations
+        for row in location.bills
+        if not row.not_counted
+    ]
     return HouseholdOverview(
         id=household.id,
         name=household.name,

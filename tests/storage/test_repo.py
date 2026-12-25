@@ -28,6 +28,7 @@ from bill_collector.storage import repo as repo_module
 from bill_collector.storage.repo import (
     Account,
     AccountState,
+    Bill,
     DuplicateIdError,
     HouseholdInUseError,
     NotFoundError,
@@ -58,7 +59,7 @@ def repo(engine: Engine) -> Repo:
 @pytest.fixture
 def account(repo: Repo) -> Account:
     home = repo.add_household("Home")
-    return repo.add_account(home.id, "simulated", "Main", {"region": "north"})
+    return repo.add_account(home.id, "simulated", "Main")
 
 
 def ron(minor: int) -> Money:
@@ -228,6 +229,73 @@ def test_a_mark_ends_with_another_total_and_no_amount(
     assert stored.remaining == (ron(500) if holds and not says_paid else None)
 
 
+@pytest.mark.parametrize(
+    ("first", "total", "holds"),
+    [
+        (ron(10_000), ron(10_000), True),
+        (ron(10_000), None, True),
+        (ron(10_000), ron(15_000), False),
+        (ron(10_000), Money(10_000, "EUR"), False),
+        # There was no total before, so naming one is no change.
+        (None, ron(15_000), True),
+    ],
+)
+def test_a_mark_ends_with_another_total_even_if_the_old_amount_is_repeated(
+    repo: Repo, account: Account, first: Money | None, total: Money | None, holds: bool
+) -> None:
+    repo.save_locations(account.id, [at(replace(bill(remaining=ron(500)), total=first))], NOW)
+    repo.set_manual_paid(repo.list_bills()[0].id, True, NOW)
+    repo.save_locations(account.id, [at(replace(bill(remaining=ron(500)), total=total))], LATER)
+
+    [stored] = repo.list_bills()
+    assert (stored.manual_paid_at is not None) is holds
+    assert stored.remaining == ron(500) and stored.total_changed_at is None
+
+
+def test_a_first_total_for_a_bill_without_amounts_is_no_change(
+    repo: Repo, account: Account
+) -> None:
+    repo.save_locations(account.id, [at(replace(bill(), total=None))], NOW)
+    repo.set_manual_paid(repo.list_bills()[0].id, True, NOW)
+    repo.save_locations(account.id, [at(bill())], LATER)
+
+    [stored] = repo.list_bills()
+    assert (stored.manual_paid_at, stored.total_changed_at) == (NOW, None)
+
+
+def test_when_a_total_changed_is_kept_until_the_provider_gives_an_amount(
+    repo: Repo, account: Account
+) -> None:
+    def changed_at() -> datetime | None:
+        return repo.list_bills()[0].total_changed_at
+
+    repo.save_locations(account.id, [at(bill())], NOW)
+    assert changed_at() is None
+    repo.save_locations(account.id, [at(replace(bill(), total=ron(12_000)))], LATER)
+    assert changed_at() == LATER
+    for total in (ron(12_000), None):
+        repo.save_locations(account.id, [at(replace(bill(), total=total))], LATER + timedelta(1))
+        assert changed_at() == LATER
+    # "Paid" may be taken back, so it does not end this.
+    for says_paid in (True, False):
+        facts = replace(bill(), total=None, explicitly_paid=says_paid)
+        repo.save_locations(account.id, [at(facts)], LATER + timedelta(2))
+        assert changed_at() == LATER
+    repo.save_locations(account.id, [at(bill(remaining=ron(12_000)))], LATER + timedelta(3))
+    assert changed_at() is None
+
+
+def test_a_total_that_changes_as_the_bill_is_called_paid_is_remembered(
+    repo: Repo, account: Account
+) -> None:
+    repo.save_locations(account.id, [at(bill())], NOW)
+    repo.save_locations(
+        account.id, [at(replace(bill(), total=ron(12_000), explicitly_paid=True))], LATER
+    )
+
+    assert repo.list_bills()[0].total_changed_at == LATER
+
+
 def test_a_bill_called_paid_has_no_amount_left(repo: Repo, account: Account) -> None:
     repo.save_locations(account.id, [at(bill(remaining=ron(500)))], NOW)
     repo.save_locations(account.id, [at(replace(bill(), explicitly_paid=True))], LATER)
@@ -249,7 +317,7 @@ def test_same_bill_id_in_two_locations_is_two_bills(repo: Repo, account: Account
 
 
 def test_two_accounts_keep_their_own_locations(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "simulated", "Second", {})
+    other = repo.add_account(account.household_id, "simulated", "Second")
     repo.save_locations(account.id, [at(bill())], NOW)
     repo.save_locations(other.id, [at(bill())], NOW)
 
@@ -370,7 +438,7 @@ def test_slug_is_unique_in_the_database(engine: Engine, repo: Repo) -> None:
 
 
 def test_ids_are_random_and_url_safe(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "simulated", "Main", {})
+    other = repo.add_account(account.household_id, "simulated", "Main")
 
     assert account.id != other.id and account.short_id != other.short_id
     assert len(account.id) == 22 and len(account.short_id) == 8
@@ -380,7 +448,6 @@ def test_ids_are_random_and_url_safe(repo: Repo, account: Account) -> None:
 def test_account_reads_back(repo: Repo, account: Account) -> None:
     assert account.state is AccountState.NEW
     assert repo.list_accounts() == [account]
-    assert account.settings == {"region": "north"}
 
     repo.set_state(account.id, AccountState.ACTION_REQUIRED)
     assert repo.list_accounts()[0].state is AccountState.ACTION_REQUIRED
@@ -406,7 +473,7 @@ def test_unknown_ids_are_refused(repo: Repo, account: Account) -> None:
     repo.save_locations(account.id, [at()], NOW)
     location_id = repo.list_locations()[0].id
     actions: list[Callable[[], object]] = [
-        lambda: repo.add_account("nope", "simulated", "x", {}),
+        lambda: repo.add_account("nope", "simulated", "x"),
         lambda: repo.assign_location("nope", None),
         lambda: repo.assign_location(location_id, "nope"),
         lambda: repo.set_manual_paid("nope", True, NOW),
@@ -424,7 +491,7 @@ def test_unknown_ids_are_refused(repo: Repo, account: Account) -> None:
 
 
 def test_delete_account_removes_everything(engine: Engine, repo: Repo, account: Account) -> None:
-    keep = repo.add_account(account.household_id, "simulated", "Keep", {})
+    keep = repo.add_account(account.household_id, "simulated", "Keep")
     for one in (account, keep):
         repo.save_locations(one.id, [at(bill())], NOW)
         repo.put_secret(one.id, "session", b"sealed", NOW)
@@ -441,7 +508,7 @@ def test_delete_account_removes_everything(engine: Engine, repo: Repo, account: 
 
 
 def test_runs_are_listed_newest_first(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "simulated", "Second", {})
+    other = repo.add_account(account.household_id, "simulated", "Second")
     ids = [repo.start_run(account.id, NOW + timedelta(hours=hour)) for hour in (1, 3, 2)]
     repo.start_run(other.id, LATER)
 
@@ -466,7 +533,7 @@ def test_run_lifecycle(repo: Repo, account: Account) -> None:
 
 
 def test_finishing_a_run_can_set_the_state_of_its_account(repo: Repo, account: Account) -> None:
-    other = repo.add_account(account.household_id, "c", "Other", {})
+    other = repo.add_account(account.household_id, "c", "Other")
     run_id = repo.start_run(account.id, NOW)
     repo.finish_run(run_id, RunOutcome.OK, None, 0, NOW, state=AccountState.OK)
     states = {item.id: item.state for item in repo.list_accounts()}
@@ -506,16 +573,17 @@ def test_secrets_are_stored_per_account_and_kind(repo: Repo, account: Account) -
 
     repo.put_secret(account.id, "session", b"one", NOW)
     repo.put_secret(account.id, "credentials", b"cred", NOW)
-    repo.put_secret(account.id, "session", b"two", LATER)
+    # Random IDs cannot contain a space or "!", so the check below cannot fail by chance.
+    repo.put_secret(account.id, "session", b"sealed value!", LATER)
 
-    assert repo.get_secret(account.id, "session") == b"two"
+    assert repo.get_secret(account.id, "session") == b"sealed value!"
     assert repo.get_secret(account.id, "credentials") == b"cred"
     assert repo.secret_updated_at(account.id, "session") == LATER
     assert [(s.account_id, s.kind, s.sealed, s.updated_at) for s in repo.list_secrets()] == [
         (account.id, "credentials", b"cred", NOW),
-        (account.id, "session", b"two", LATER),
+        (account.id, "session", b"sealed value!", LATER),
     ]
-    assert "two" not in repr(repo.list_secrets())
+    assert "sealed value!" not in repr(repo.list_secrets())
 
 
 def test_replace_secrets_writes_secrets_and_meta_together(repo: Repo, account: Account) -> None:
@@ -631,7 +699,7 @@ def test_reset_secrets_keeps_bills(repo: Repo, account: Account) -> None:
     first_id = repo.ensure_database_id()
     repo.ensure_marker(b"marker")
     repo.set_meta("other", b"kept")
-    second = repo.add_account(account.household_id, "simulated", "Second", {})
+    second = repo.add_account(account.household_id, "simulated", "Second")
     repo.set_state(second.id, AccountState.OK)
     repo.save_locations(account.id, [at(bill())], NOW)
     for owner in (account, second):
@@ -922,3 +990,319 @@ def test_opening_does_not_wait_forever(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(repo_module, "_LET_GO_SECONDS", 0.3)
     with pytest.raises(OperationalError, match="disk I/O error"):
         open_database(tmp_path / "data")
+
+
+# What the owner no longer wants counted
+
+
+def dismissed(repo: Repo) -> dict[str, str | None]:
+    return {place.provider_location_id: place.dismissed for place in repo.list_locations()}
+
+
+def checked(
+    repo: Repo, account: Account, at_: datetime, outcome: RunOutcome = RunOutcome.OK
+) -> None:
+    run = repo.start_run(account.id, at_)
+    repo.finish_run(run, outcome, None, 0, at_)
+
+
+def test_the_owner_can_stop_counting_and_count_again(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at()], NOW)
+    location_id = repo.list_locations()[0].id
+    assert repo.set_dismissed(location_id, "location")
+    assert dismissed(repo) == {"loc1": "location"}
+    assert repo.set_dismissed(location_id, None)
+    assert dismissed(repo) == {"loc1": None}
+    with pytest.raises(NotFoundError):
+        repo.set_dismissed("nothing", None)
+
+
+def test_what_is_refused_is_not_changed_and_is_judged_under_the_write_lock(
+    tmp_path: Path, repo: Repo, account: Account
+) -> None:
+    repo.save_locations(account.id, [at()], NOW)
+    location_id = repo.list_locations()[0].id
+    seen = []
+
+    def refuse(records: repo_module.Records) -> bool:
+        seen.extend(records.locations)
+        database = tmp_path / "data" / "bill-collector.db"
+        with (
+            closing(sqlite3.connect(database, timeout=0)) as other,
+            pytest.raises(sqlite3.OperationalError, match="locked"),
+        ):
+            other.execute("BEGIN IMMEDIATE")
+        return False
+
+    assert not repo.set_dismissed(location_id, "location", refuse)
+    assert [place.id for place in seen] == [location_id]
+    assert dismissed(repo) == {"loc1": None}
+
+
+@pytest.mark.parametrize(
+    ("what", "report", "left"),
+    [
+        ("location", at(), None),
+        ("location", at(balance=ron(1)), None),
+        ("location", at(location="other"), "location"),
+        ("balance", at(), "balance"),
+        ("balance", at(balance=ron(0)), None),
+        ("balance", at(location="other", balance=ron(1)), "balance"),
+    ],
+)
+def test_a_report_ends_a_dismissal_of_what_it_gives_again(
+    repo: Repo, account: Account, what: repo_module.Dismissed, report: LocationFacts, left: str
+) -> None:
+    repo.save_locations(account.id, [at(balance=ron(500))], NOW)
+    repo.set_dismissed(repo.list_locations()[0].id, what)
+    repo.save_locations(account.id, [report], LATER)
+    assert dismissed(repo)["loc1"] == left
+
+
+def test_the_last_full_report_is_the_last_check_that_ended_ok(repo: Repo, account: Account) -> None:
+    assert repo.read_records().full_reports == {}
+    checked(repo, account, NOW)
+    for later, outcome in enumerate(RunOutcome, start=1):
+        if outcome in (RunOutcome.PARTIAL, RunOutcome.FAILED):
+            checked(repo, account, NOW + timedelta(hours=later), outcome)
+    assert repo.read_records().full_reports == {account.id: NOW}
+
+
+@pytest.mark.parametrize("outcome", [RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED])
+def test_a_check_from_before_the_clock_was_set_back_proves_nothing(
+    repo: Repo, account: Account, outcome: RunOutcome
+) -> None:
+    checked(repo, account, LATER)
+    checked(repo, account, NOW, outcome)
+    expected = {account.id: NOW} if outcome is RunOutcome.OK else {}
+    assert repo.read_records().full_reports == expected
+
+
+def test_a_check_that_ended_before_it_began_proves_nothing(repo: Repo, account: Account) -> None:
+    run = repo.start_run(account.id, LATER)
+    repo.finish_run(run, RunOutcome.OK, None, 0, NOW)
+    assert repo.read_records().full_reports == {}
+
+
+@pytest.mark.parametrize(
+    ("began", "ended"),
+    [
+        # Before it began, and before the full check did.
+        (NOW + timedelta(hours=6), NOW + timedelta(hours=3)),
+        # Before it began, though after the full check did.
+        (NOW + timedelta(hours=9), NOW + timedelta(hours=8)),
+    ],
+)
+def test_a_later_check_during_which_the_clock_was_set_back_unproves_it(
+    repo: Repo, account: Account, began: datetime, ended: datetime
+) -> None:
+    checked(repo, account, NOW + timedelta(hours=5))
+    run = repo.start_run(account.id, began)
+    repo.finish_run(run, RunOutcome.PARTIAL, None, 0, ended)
+    assert repo.read_records().full_reports == {}
+
+
+@pytest.mark.parametrize("outcome", [RunOutcome.RUNNING, RunOutcome.INTERRUPTED])
+def test_a_later_check_whose_end_tells_nothing_unproves_it(
+    repo: Repo, account: Account, outcome: RunOutcome
+) -> None:
+    checked(repo, account, NOW)
+    run = repo.start_run(account.id, LATER)
+    if outcome is RunOutcome.INTERRUPTED:
+        repo.interrupt_open_runs(LATER)
+    assert repo.read_records().full_reports == {}
+    # The next full check is evidence again.
+    if outcome is RunOutcome.RUNNING:
+        repo.finish_run(run, RunOutcome.FAILED, None, 0, LATER)
+    checked(repo, account, LATER + timedelta(hours=1))
+    assert repo.read_records().full_reports == {account.id: LATER + timedelta(hours=1)}
+
+
+# --- a bill that the provider now names at another address ---
+
+
+def moved(repo: Repo, account: Account, *items: LocationFacts, now: datetime = LATER) -> None:
+    repo.save_locations(account.id, items, now, unique_bill_ids=True)
+
+
+def held(repo: Repo) -> dict[tuple[str, str], Bill]:
+    places = {item.id: item.provider_location_id for item in repo.list_locations()}
+    return {(places[item.location_id], item.provider_bill_id): item for item in repo.list_bills()}
+
+
+def test_a_moved_bill_keeps_its_history_and_mark(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(bill(remaining=ron(100))), at(location="loc2"), now=NOW)
+    before = held(repo)["loc1", "b1"]
+    repo.set_manual_paid(before.id, True, NOW)
+    moved(repo, account, at(), at(bill(remaining=ron(100)), location="loc2"))
+    assert list(held(repo)) == [("loc2", "b1")]
+    after = held(repo)["loc2", "b1"]
+    assert (after.id, after.first_seen, after.last_seen) == (before.id, NOW, LATER)
+    assert after.manual_paid_at == NOW
+
+
+def test_the_usual_rules_apply_to_a_moved_bill(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(bill(remaining=ron(100))), now=NOW)
+    moved(repo, account, at(bill(remaining=None), location="loc2"))
+    kept = held(repo)["loc2", "b1"]
+    assert (kept.remaining, kept.remaining_from) == (ron(100), NOW)
+    raised = replace(bill(remaining=None), total=ron(20_000))
+    moved(repo, account, at(raised), now=LATER + timedelta(days=1))
+    back = held(repo)["loc1", "b1"]
+    assert (back.remaining, back.total_changed_at) == (None, LATER + timedelta(days=1))
+
+
+def test_a_bill_also_listed_at_its_old_address_stays(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(bill()), now=NOW)
+    moved(repo, account, at(bill()), at(bill(), location="loc2"))
+    assert sorted(held(repo)) == [("loc1", "b1"), ("loc2", "b1")]
+
+
+def test_without_unique_ids_nothing_moves(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at(bill())], NOW)
+    repo.save_locations(account.id, [at(), at(bill(), location="loc2")], LATER)
+    assert sorted(held(repo)) == [("loc1", "b1"), ("loc2", "b1")]
+
+
+def test_a_bill_of_another_account_does_not_move(repo: Repo, account: Account) -> None:
+    other = repo.add_account(account.household_id, "simulated", "Other")
+    moved(repo, other, at(bill()), now=NOW)
+    moved(repo, account, at(bill(), location="loc2"))
+    assert sorted(held(repo)) == [("loc1", "b1"), ("loc2", "b1")]
+
+
+OPEN, NOTHING, UNSAID = ron(100), ron(0), None
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "marked", "left"),
+    [
+        # Nothing is said this time, so what is stored decides.
+        (OPEN, NOTHING, None, (ron(100), False)),
+        (NOTHING, OPEN, None, (ron(100), False)),
+        (ron(50), OPEN, None, (ron(100), False)),
+        (OPEN, UNSAID, None, (ron(100), False)),
+        (UNSAID, NOTHING, None, (None, False)),
+        (OPEN, NOTHING, "loc1", (ron(100), True)),
+        (OPEN, OPEN, "loc1", (ron(100), False)),
+        (OPEN, OPEN, "loc2", (ron(100), False)),
+        (UNSAID, OPEN, "loc2", (None, False)),
+    ],
+)
+def test_of_two_stored_copies_the_one_that_claims_most_remains(
+    repo: Repo,
+    account: Account,
+    first: Money | None,
+    second: Money | None,
+    marked: str | None,
+    left: tuple[Money | None, bool],
+) -> None:
+    """Two copies exist only from before the IDs were known to be unique."""
+    items = [at(bill(remaining=first)), at(bill(remaining=second), location="loc2")]
+    repo.save_locations(account.id, items, NOW)
+    if marked:
+        repo.set_manual_paid(held(repo)[marked, "b1"].id, True, NOW)
+    moved(repo, account, at(), at(bill(), location="loc2"))
+    [(where, stored)] = held(repo).items()
+    assert where == ("loc2", "b1")
+    assert (stored.remaining, stored.manual_paid_at is not None) == left
+
+
+# --- the balance of the address a bill moved away from ---
+
+
+def balances(repo: Repo) -> dict[str, tuple[Money | None, datetime | None]]:
+    return {
+        item.provider_location_id: (item.balance, item.balance_given_at)
+        for item in repo.list_locations()
+    }
+
+
+def owed(bill_id: str, minor: int | None, currency: str = "RON") -> BillFacts:
+    amount = None if minor is None else Money(minor, currency)
+    return replace(bill(bill_id), remaining=amount, total=ron(10_000))
+
+
+def left_behind(
+    repo: Repo,
+    account: Account,
+    before: LocationFacts,
+    *after: LocationFacts,
+    mark: bool = False,
+) -> Money | None:
+    """The balance of the first address after its bill ``b1`` has moved."""
+    moved(repo, account, before, now=NOW)
+    if mark:
+        repo.set_manual_paid(held(repo)["loc1", "b1"].id, True, NOW)
+    moved(repo, account, *after)
+    balance, given = balances(repo)["loc1"]
+    assert given == (LATER if any(a.balance is not None for a in after[1:]) else NOW)
+    return balance
+
+
+GONE = [at(owed("b1", 100), location="loc2", balance=ron(100))]
+EMPTY = [at(owed("b1", 100), location="loc2"), at()]
+
+
+@pytest.mark.parametrize("after", [GONE, EMPTY], ids=["not reported", "without a balance"])
+@pytest.mark.parametrize(("balance", "rest"), [(100, 0), (150, 50), (60, 0), (0, 0), (-5, -5)])
+def test_a_balance_is_lowered_by_the_bill_that_left(
+    repo: Repo, account: Account, after: list[LocationFacts], balance: int, rest: int
+) -> None:
+    before = at(owed("b1", 100), balance=ron(balance))
+    assert left_behind(repo, account, before, *after) == ron(rest)
+
+
+@pytest.mark.parametrize("mark", [True, False])
+def test_what_a_mark_explained_is_taken_off(repo: Repo, account: Account, mark: bool) -> None:
+    before = at(owed("b1", 100), balance=ron(150))
+    assert left_behind(repo, account, before, *GONE, mark=mark) == ron(50)
+
+
+@pytest.mark.parametrize(
+    ("minor", "mark", "rest"),
+    [(None, True, 0), (None, False, 10_000)],
+    ids=["marked: its total was explained", "unknown: left alone"],
+)
+def test_a_bill_of_unknown_amount(
+    repo: Repo, account: Account, minor: int | None, mark: bool, rest: int
+) -> None:
+    before = at(owed("b1", minor), balance=ron(10_000))
+    assert left_behind(repo, account, before, *GONE, mark=mark) == ron(rest)
+
+
+def test_a_balance_in_another_currency_is_left(repo: Repo, account: Account) -> None:
+    before = at(owed("b1", 100, "EUR"), balance=ron(100))
+    assert left_behind(repo, account, before, *GONE) == ron(100)
+
+
+def test_a_balance_older_than_the_amount_is_left(repo: Repo, account: Account) -> None:
+    moved(repo, account, at(owed("b1", 100), balance=ron(100)), now=NOW - timedelta(days=1))
+    moved(repo, account, at(owed("b1", 100)), now=NOW)
+    moved(repo, account, *GONE)
+    assert balances(repo)["loc1"] == (ron(100), NOW - timedelta(days=1))
+
+
+def test_a_balance_that_is_given_replaces_the_old_one(repo: Repo, account: Account) -> None:
+    before = at(owed("b1", 100), balance=ron(100))
+    after = [at(owed("b1", 100), location="loc2"), at(balance=ron(70))]
+    assert left_behind(repo, account, before, *after) == ron(70)
+
+
+def test_a_bill_that_stays_lowers_nothing(repo: Repo, account: Account) -> None:
+    before = at(owed("b1", 100), balance=ron(100))
+    after = [at(owed("b1", 100), location="loc2"), at(owed("b1", 100))]
+    assert left_behind(repo, account, before, *after) == ron(100)
+
+
+def test_without_unique_ids_no_balance_is_lowered(repo: Repo, account: Account) -> None:
+    repo.save_locations(account.id, [at(owed("b1", 100), balance=ron(100))], NOW)
+    repo.save_locations(account.id, GONE, LATER)
+    assert balances(repo)["loc1"] == (ron(100), NOW)
+
+
+def test_several_bills_and_a_changed_amount(repo: Repo, account: Account) -> None:
+    """What is taken off is what each bill stood for before this report."""
+    before = at(owed("b1", 100), owed("b2", 30), owed("b3", 7), balance=ron(200))
+    after = at(owed("b1", 500), owed("b2", 0), location="loc2")
+    assert left_behind(repo, account, before, after) == ron(70)

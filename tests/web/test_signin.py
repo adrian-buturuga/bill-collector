@@ -91,6 +91,7 @@ class Scripted:
         self.reached = asyncio.Event()
         self.fetched = 0
         self.refreshed = 0
+        self.expired = False
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
         self.logins.append(credentials)
@@ -104,10 +105,14 @@ class Scripted:
 
     async def refresh(self, ctx: Context, session: Session) -> Session:
         self.refreshed += 1
+        if self.expired:
+            raise SessionExpired
         return session
 
     async def fetch(self, ctx: Context, session: Session) -> Snapshot:
         self.fetched += 1
+        if self.expired:
+            raise SessionExpired
         home = LocationFacts("home", "Home", (), Money(0, "RON"))
         return Snapshot((home,), complete=True)
 
@@ -140,7 +145,7 @@ def add_account(
     state: AccountState = AccountState.ACTION_REQUIRED,
 ) -> str:
     households = site.repo.list_households() or [site.repo.add_household("Home")]
-    account = site.repo.add_account(households[0].id, connector, "Digi", {})
+    account = site.repo.add_account(households[0].id, connector, "Digi")
     if saved:
         site.services.vault.store(account.id, "credentials", OLD)
         site.services.vault.store(account.id, "session", {"token": "old"})
@@ -420,6 +425,30 @@ def test_a_stored_secret_is_only_said_to_be_saved(
     assert stored(site, account)[0] == OLD
 
 
+@pytest.mark.parametrize("state", [AccountState.OK, AccountState.ACTION_REQUIRED])
+def test_an_account_of_a_switched_off_provider_is_as_before_when_it_is_on_again(
+    site: Site, browser: Browser, provider: Scripted, state: AccountState
+) -> None:
+    account = add_account(site, saved=True, state=state)
+    del site.services.registry._connectors["scripted"]
+    # Still there, under the only name that is left, and nothing is asked of the provider.
+    assert "scripted" in browser.get("/accounts").text
+    assert "not available in this installation" in words(browser.get(path_of(account)))
+    assert stored(site, account) == (OLD, {"token": "old"}, state)
+    site.services.registry._connectors["scripted"] = provider
+    assert stored(site, account) == (OLD, {"token": "old"}, state)
+    if state is AccountState.ACTION_REQUIRED:
+        # It was waiting before, so it still does; the stored password is enough.
+        assert log_in(browser, account, password="").status_code == 303
+        assert provider.logins == [OLD]
+    else:
+        csrf = csrf_in(browser.get("/accounts"))
+        answer = browser.post(f"/accounts/{account}/check", csrf_token=csrf)
+        assert answer.headers["location"] == "/?notice=check_started"
+        site.settle()
+        assert provider.fetched == 1 and provider.logins == []
+
+
 def test_a_stored_secret_can_be_replaced(site: Site, browser: Browser, provider: Scripted) -> None:
     account = add_account(site, saved=True)
     log_in(browser, account)
@@ -482,6 +511,7 @@ def test_rejected_stored_credentials_pause_the_account(
         (error(ErrorCategory.BLOCKED, "http_status"), "refuses"),
         (error(ErrorCategory.FORMAT_CHANGED, "surprise_key"), "different"),
         (error(ErrorCategory.ACTION_REQUIRED, "surprise_key"), "needs"),
+        (error(ErrorCategory.ACTION_REQUIRED, "soap_fault"), "may have refused your details"),
         (SessionExpired(), "Start again"),
         (RuntimeError(f"{HOSTILE} {TYPED}"), "unexpected"),
         (VaultError(f"{HOSTILE} {TYPED}"), "unexpected"),
@@ -506,6 +536,15 @@ def test_failures_are_explained_and_change_nothing(
     assert pending(site) == {}
     assert len(provider.logins) == 1
     assert not leaks(log.getvalue()) and "alert(1)" not in log.getvalue()
+
+
+def test_a_fault_at_sign_in_does_not_ask_to_sign_in(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site, saved=True, state=AccountState.OK)
+    provider.on_login = result(error(ErrorCategory.ACTION_REQUIRED, "soap_fault"))
+    page = browser.follow(log_in(browser, account))
+    assert "needs you to sign in" not in part(page, "signin")
 
 
 def test_a_token_saved_during_a_failed_sign_in_is_not_kept(
@@ -1575,3 +1614,27 @@ def test_every_text_a_connector_names_exists() -> None:
     assert {"rejected", "http_status", "network_error", "not_json"} <= details
     assert details <= signin.DETAILS.keys()
     assert set(ErrorCategory) == CATEGORIES.keys()
+
+
+def test_sign_ins_and_checks_share_one_limit(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    # One whose checks sign in by themselves.
+    provider.manifest = replace(provider.manifest, interactive_login=False)
+    account = add_account(site)
+    provider.on_login = result({"token": "new"})
+    for _ in range(2):
+        browser.follow(log_in(browser, account))
+        site.settle()
+    # The check that follows a sign-in uses its session and sends no password.
+    assert len(provider.logins) == 2
+    provider.on_login = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error"))
+    # From now on a check has to sign in by itself.
+    provider.expired = True
+    site.run(site.services.runner.check(account))
+    assert len(provider.logins) == 3
+    site.run(site.services.runner.check(account))
+    assert len(provider.logins) == 3
+    assert site.repo.list_runs(account, 1)[0].category == ErrorCategory.LOGIN_LIMIT
+    assert "3 times" in part(browser.get(path_of(account)), "signin")
+    assert "field_password" not in browser.get(path_of(account)).text

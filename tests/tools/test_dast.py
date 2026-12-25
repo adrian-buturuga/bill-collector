@@ -1,10 +1,17 @@
 """What counts as a scan of the application, and what stops it."""
 
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 import judge
+import prepare
+from bill_collector.domain.bills import LocationFacts
+from bill_collector.domain.money import Money
+from bill_collector.overview import build_overview, dismissible
+from bill_collector.storage.repo import AccountState, Repo, open_database
 
 PAGE = '<form method="post" action="/signout">'
 WANTED = [("GET", "/accounts"), ("GET", "/accounts/{account_id}/signin"), ("POST", "/households")]
@@ -154,3 +161,51 @@ def test_only_an_alert_that_the_plan_calls_false_is_left_out() -> None:
     assert len(high) == 1
     assert "confidence 1" in high[0]
     assert other == []
+
+
+def test_the_scan_has_an_address_and_a_balance_to_stop_counting(tmp_path: Path) -> None:
+    engine = open_database(tmp_path / "data")
+    repo, now = Repo(engine), datetime.now(UTC)
+    account = repo.add_account(repo.add_household("Home").id, "simulated", "Stop").id
+    repo.set_state(account, AccountState.OK)
+    reported = [
+        LocationFacts("SIM-HOME", "1 Example Street", ()),
+        LocationFacts("SIM-CABIN", "2 Imaginary Lane", (), Money(4300, "RON")),
+    ]
+    repo.save_locations(account, reported, now - timedelta(minutes=1))
+
+    ids = prepare.make_stoppable(repo, account, now)
+
+    (household,) = build_overview(repo, now).households
+    views = {view.id: view for view in household.accounts[0].locations}
+    cabin, home = ids["stop_location_id"]
+    assert ids["stop_account_id"] == [account]
+    assert dismissible(views[cabin], "balance")
+    assert dismissible(views[home], "location")
+    engine.dispose()
+
+
+def test_the_stop_pages_are_described_with_what_can_be_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BILL_COLLECTOR_DATA_DIR", str(tmp_path))
+    others = ("household_id", "account_id", "location_id", "bill_id")
+    ids = {name: ["other"] for name in (*others, "spare_household", "spare_account")}
+    ids |= {"stop_account_id": ["a"], "stop_location_id": ["cabin", "home"]}
+    tokens = {"": "t", "/signin": "t", "/setup": "t"}
+
+    found = prepare._description(ids, tokens)
+
+    operations = found["paths"]["/accounts/{account_id}/locations/{location_id}/stop/{what}"]
+    for method in ("get", "post"):
+        examples = {item["name"]: item["example"] for item in operations[method]["parameters"]}
+        assert examples == {"account_id": "a", "location_id": "cabin", "what": "balance"}
+    # Other pages keep their own.
+    [location] = [
+        item
+        for item in found["paths"]["/accounts/{account_id}/locations/{location_id}"]["post"][
+            "parameters"
+        ]
+        if item["name"] == "location_id"
+    ]
+    assert location["example"] == "other"

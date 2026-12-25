@@ -1,6 +1,10 @@
 """The only way connectors reach the network, and the error mapping they share."""
 
+import json
+import re
 import zlib
+from collections.abc import Collection
+from decimal import Decimal
 from typing import Any, Protocol, cast, runtime_checkable
 
 import httpx
@@ -11,6 +15,14 @@ BODY_LIMIT = 5 * 1024 * 1024
 _TIMEOUT_SECONDS = 30.0
 _MAX_REDIRECTS = 5
 _COMPRESSED = frozenset({"gzip", "x-gzip", "deflate"})
+
+# What may stand before the first element. A comment ends at its first "-->" and nothing is
+# tried twice, so a hostile page costs no time.
+_PROLOG = r"(?:\s|<\?xml[^>]*>|<!--(?:(?!-->).)*-->)*+"
+# The name has to end there: "<header" and "<body-list" start no page.
+_HTML = re.compile(_PROLOG + r"<(?:!doctype\s+html|html|head|body|script)(?![\w.:-])", re.DOTALL)
+_SOAP = re.compile(_PROLOG + r"<(?:[\w.-]+:)?envelope\b", re.DOTALL)
+_BOT_MARKS = ("incapsula", "imperva", "captcha", "cf-chl")
 
 
 def _normalise(host: str) -> str:
@@ -138,6 +150,50 @@ def _status_category(status: int) -> ErrorCategory | None:
     return ErrorCategory.FORMAT_CHANGED
 
 
+def _is_refusal(body: str) -> bool:
+    """Whether JSON is Imperva's small answer instead of data. Broken JSON is not."""
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and any(key.casefold() == "incidentid" for key in data)
+
+
+def _text(response: httpx.Response) -> str:
+    return response.content.decode("utf-8", errors="replace").removeprefix("\ufeff")
+
+
+def is_markup(response: httpx.Response) -> bool:
+    """Whether the body really starts as a web page, whatever its label says."""
+    return bool(_HTML.match(_text(response).casefold()))
+
+
+def is_html(response: httpx.Response) -> bool:
+    """Whether a web page came back, judged by the content and, if it is unclear, the label.
+
+    What starts like JSON and a SOAP envelope are data however they are labelled.
+    """
+    body = _text(response)
+    if not body.strip() or body.lstrip().startswith(("{", "[")):
+        return False
+    body = body.casefold()
+    labelled = "text/html" in response.headers.get("content-type", "").lower()
+    return bool(_HTML.match(body) or (labelled and not _SOAP.match(body)))
+
+
+def _is_bot_page(response: httpx.Response) -> bool:
+    """Whether bot protection answered instead of the provider.
+
+    Judged by the content, because some services label their data as a web page. Data may
+    well mention a captcha, so what starts like JSON counts only as Imperva's own refusal and
+    a SOAP envelope not at all.
+    """
+    body = _text(response)
+    if body.lstrip().startswith(("{", "[")):
+        return _is_refusal(body.lstrip())
+    return is_html(response) and any(mark in body.casefold() for mark in _BOT_MARKS)
+
+
 async def send(
     client: httpx.AsyncClient,
     method: str,
@@ -147,11 +203,14 @@ async def send(
     headers: dict[str, str] | None = None,
     data: dict[str, str] | None = None,
     json: Any = None,
+    content: bytes | None = None,
+    accept_status: Collection[int] = (),
     follow_redirects: bool = True,
 ) -> httpx.Response:
     """Make a request, turning failures into :class:`ConnectorError`.
 
-    The response is a success, a 401 or a 403; the connector decides what the last two mean.
+    The response is a success, a 401, a 403 or a status in ``accept_status``; the connector
+    decides what those mean. A page of bot protection is always ``BLOCKED``.
     With ``follow_redirects=False`` it may also be a redirect, for reading ``Location``.
 
     Every host in a manifest must be trusted with the credentials. A redirect from one to
@@ -166,6 +225,7 @@ async def send(
             headers=headers,
             data=data,
             json=json,
+            content=content,
             follow_redirects=follow_redirects,
         )
     except UnicodeError:
@@ -175,17 +235,36 @@ async def send(
         raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error") from None
     except (httpx.HTTPError, httpx.InvalidURL):
         raise _unreadable("bad_response") from None
+    if _is_bot_page(response):
+        raise ConnectorError(ErrorCategory.BLOCKED, "bot_page")
     if not follow_redirects and response.has_redirect_location:
         return response
     category = _status_category(response.status_code)
-    if category is not None:
+    if category is not None and response.status_code not in accept_status:
         raise ConnectorError(category, "http_status")
     return response
 
 
+def _each_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("an object names a key twice")
+    return found
+
+
+def _not_a_number(name: str) -> None:
+    raise ValueError("NaN and infinity are not JSON")
+
+
 def parse_json(response: httpx.Response) -> Any:
-    """The body as JSON; anything else means the provider's format changed."""
+    """The body as JSON; anything else means the provider's format changed.
+
+    Fractions are read as :class:`~decimal.Decimal`, so that no amount becomes a float. An
+    object that names a key twice is refused: one of the two values would be lost.
+    """
     try:
-        return response.json()
-    except (ValueError, RecursionError):
+        return response.json(
+            parse_float=Decimal, parse_constant=_not_a_number, object_pairs_hook=_each_once
+        )
+    except (ValueError, ArithmeticError, RecursionError):
         raise _unreadable("not_json") from None

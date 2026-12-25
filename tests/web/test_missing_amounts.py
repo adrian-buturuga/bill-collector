@@ -59,7 +59,7 @@ class World:
         self.provider = Scripted()
         site.services.registry._connectors["scripted"] = self.provider
         household = site.repo.add_household("Home")
-        self.account = site.repo.add_account(household.id, "scripted", "Digi", {}).id
+        self.account = site.repo.add_account(household.id, "scripted", "Digi").id
         site.services.vault.store(self.account, "session", {"token": "x"})
         self.browser: Browser = site.browser()
         self.browser.sign_in()
@@ -101,6 +101,11 @@ def ron(minor: int) -> Money:
     return Money(minor, "RON")
 
 
+def trust(complete: bool, otherwise: str = "Data complete") -> str:
+    """What the badge says: a check that did not read everything leaves the data incomplete."""
+    return otherwise if complete else "Data incomplete"
+
+
 def bill(
     remaining: Money | None,
     name: str = "1",
@@ -128,7 +133,7 @@ def test_a_balance_left_out_stays_due_and_says_how_old_it_is(world: World, compl
     assert world.check(place(), complete=complete) is (
         RunOutcome.OK if complete else RunOutcome.PARTIAL
     )
-    assert world.due() == "Total due now 250.00 RON Data complete"
+    assert world.due() == f"Total due now 250.00 RON {trust(complete)}"
     line = part(world.page(), "home-due")
     assert "Not given in the latest report" in line and "23 Dec 2026, 10:00" in line
     assert "23 dec. 2026" in part(world.page(language="ro"), "home-due")
@@ -140,7 +145,7 @@ def test_a_balance_left_out_for_weeks_is_old_data(world: World, complete: bool) 
     for _ in range(3):
         world.later(7)
         world.check(place(), complete=complete)
-        assert world.due() == "Total due now 250.00 RON Old data"
+        assert world.due() == f"Total due now 250.00 RON {trust(complete, 'Old data')}"
     if complete:
         reason = part(world.page(), "reasons")
         assert "Main Street (Digi)" in reason and "23 Dec 2026, 10:00" in reason
@@ -163,7 +168,8 @@ def test_a_balance_of_zero_does_not_mean_nothing_to_pay_for_ever(
     assert world.due() == "Total due now Nothing to pay Data complete"
     world.later(3)
     world.check(place(), complete=complete)
-    assert world.due() == "Total due now Nothing known to be due Old data"
+    text = f"Nothing known to be due {trust(complete, 'Old data')}"
+    assert world.due() == f"Total due now {text}"
 
 
 @COMPLETE
@@ -214,9 +220,7 @@ def test_a_balance_missing_beside_bills_that_agree_changes_nothing(
     world.check(place(bill(ron(10000)), balance=ron(10000)))
     world.later(3)
     world.check(place(bill(ron(10000))), complete=complete)
-    # Without a complete check the account itself has old data.
-    badge = "Data complete" if complete else "Old data"
-    assert world.due() == f"Total due now 100.00 RON {badge}"
+    assert world.due() == f"Total due now 100.00 RON {trust(complete)}"
     assert 'id="mismatch"' not in world.page().text
 
 
@@ -261,7 +265,8 @@ def test_the_owners_mark_survives_a_report_without_the_amount(world: World, comp
     assert "Nothing to pay" in world.due()
     world.later()
     world.check(place(bill(None)), complete=complete)
-    assert "Nothing to pay" in world.due()
+    text = "Nothing to pay" if complete else "Nothing known to be due"
+    assert world.due() == f"Total due now {text} {trust(complete)}"
     world.later()
     world.check(place(bill(ron(10000))))
     assert "Nothing to pay" in world.due()
@@ -292,13 +297,13 @@ def test_a_bill_without_its_amount_keeps_the_last_one(world: World, complete: bo
     world.check(place(bill(ron(10000))))
     world.later()
     world.check(place(bill(None)), complete=complete)
-    assert world.due() == "Total due now 100.00 RON Data complete"
+    assert world.due() == f"Total due now 100.00 RON {trust(complete)}"
     for path, element in (("/", "home-due"), ("/bills", "bills")):
         line = part(world.page(path), element)
         assert "did not give the amount" in line and "23 Dec 2026, 10:00" in line
     world.later(2)
     world.check(place(bill(None)), complete=complete)
-    assert world.due() == "Total due now 100.00 RON Old data"
+    assert world.due() == f"Total due now 100.00 RON {trust(complete, 'Old data')}"
     world.later()
     world.check(place(bill(ron(10000))))
     assert world.due() == "Total due now 100.00 RON Data complete"
@@ -382,7 +387,7 @@ def test_addresses_that_all_vanish_keep_their_debt(world: World, complete: bool)
     world.check(place(balance=ron(25000)))
     world.later(3)
     assert world.check(complete=complete) is RunOutcome.PARTIAL
-    assert world.due() == "Total due now 250.00 RON Old data"
+    assert world.due() == "Total due now 250.00 RON Data incomplete"
 
 
 def test_a_failed_check_changes_nothing(world: World) -> None:

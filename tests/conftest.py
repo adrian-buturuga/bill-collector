@@ -2,6 +2,7 @@ import os
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import httpx
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
@@ -14,6 +15,73 @@ from keyring.errors import PasswordDeleteError
 NO_KEYCHAIN = "keyring.backends.fail.Keyring"
 os.environ["PYTHON_KEYRING_BACKEND"] = NO_KEYCHAIN
 keyring.set_keyring(load_keyring(NO_KEYCHAIN))
+
+# No program started by a test offers a real provider: the guard below cannot reach into it.
+# A word, not an empty value, which Windows would not hand on to every child.
+os.environ["BILL_COLLECTOR_PROVIDERS"] = "none"
+
+_THIS_MACHINE = frozenset({"localhost", "127.0.0.1", "::1"})
+# The hosts that were tried and not yet reported.
+_TRIED: list[str] = []
+
+
+def _stop(request: httpx.Request) -> None:
+    if request.url.host not in _THIS_MACHINE:
+        _TRIED.append(request.url.host)
+        raise AssertionError(f"a test must not ask {request.url.host}")
+
+
+def _guard_the_network() -> pytest.MonkeyPatch:
+    """No test may send an HTTP request off this machine, for example to a provider.
+
+    Installed at once and never undone, so that it also covers fixtures of a wider scope. The
+    patch is its own: a test that undoes its ``monkeypatch`` does not remove it.
+    """
+    send = httpx.HTTPTransport.handle_request
+    send_async = httpx.AsyncHTTPTransport.handle_async_request
+
+    def guarded(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        _stop(request)
+        return send(transport, request)
+
+    async def guarded_async(
+        transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        _stop(request)
+        return await send_async(transport, request)
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(httpx.HTTPTransport, "handle_request", guarded)
+    patch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", guarded_async)
+    return patch
+
+
+_GUARD = _guard_the_network()
+
+
+def _report() -> str:
+    """What was tried since the last report, as a sentence; empty if nothing was."""
+    hosts = ", ".join(_TRIED)
+    _TRIED.clear()
+    return f"requests that would have left this machine: {hosts}" if hosts else ""
+
+
+@pytest.fixture(autouse=True)
+def off_machine() -> Iterator[list[str]]:
+    """Fail a test whose request was stopped, also if the code under test swallows the error.
+
+    The value is the hosts that were tried.
+    """
+    yield _TRIED
+    told = _report()
+    assert not told, told
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """Fail the run for an attempt after the last test, as of a fixture that is torn down late."""
+    if told := _report():
+        print(f"\n{told}")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 class MemoryKeyring(KeyringBackend):

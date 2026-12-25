@@ -1,8 +1,8 @@
 """What the pages say about the data: groups, reasons and notices. No amounts are computed."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Set
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -18,6 +18,7 @@ from bill_collector.overview import (
     LocationView,
     NextStep,
     Overview,
+    dismissible,
     owes,
 )
 from bill_collector.runner import PAUSED
@@ -59,6 +60,7 @@ CATEGORIES = {
     ErrorCategory.BLOCKED: "category.blocked",
     ErrorCategory.PROVIDER_UNAVAILABLE: "category.provider_unavailable",
     ErrorCategory.FORMAT_CHANGED: "category.format_changed",
+    ErrorCategory.LOGIN_LIMIT: "category.login_limit",
 }
 # Problems that no category stands for.
 _OUTCOMES = {
@@ -67,14 +69,24 @@ _OUTCOMES = {
     RunOutcome.INTERRUPTED: "health.interrupted",
 }
 _SIGNED_IN_ONLY = "notice.signed_in_only"
+# Followed by which account it is about, to offer a check in spite of the refusal.
+_CHECK_HELD = "notice.check_held"
+# Followed by which account it is about, to say from when it can be checked.
+_CHECK_LIMITED = "notice.check_limited"
 # What a change led to, by the short name that travels in the address after a redirect.
 NOTICES = {
     "account_busy": "notice.account_busy",
     "account_deleted": "notice.account_deleted",
+    "check_held": _CHECK_HELD,
+    "check_limited": _CHECK_LIMITED,
     "check_not_now": "notice.check_not_now",
+    "check_off": "notice.check_off",
     "check_paused": "notice.check_paused",
     "check_started": "notice.check_started",
     "check_too_soon": "notice.check_too_soon",
+    "counted_again": "notice.counted_again",
+    "dismiss_refused": "notice.dismiss_refused",
+    "dismissed": "notice.dismissed",
     "household_added": "notice.household_added",
     "household_deleted": "notice.household_deleted",
     "household_in_use": "notice.household_in_use",
@@ -144,6 +156,14 @@ def overdue_bills(view: Overview) -> int:
 # How far the data can be trusted
 
 
+@dataclass(frozen=True, slots=True)
+class Reason:
+    """One reason, and the page where something can be done about it, if there is one."""
+
+    text: str
+    link: str | None = None
+
+
 def _accounts(view: Overview) -> list[AccountView]:
     """Each account once, with its locations in all the households shown."""
     return [account for household in view.households for account in household.accounts]
@@ -169,6 +189,9 @@ def _account_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str
         elif account.stale:
             moment = t.moment(account.last_success)
             reasons.append(t("reason.stale_account", account=label, moment=moment))
+        # Besides its age; the reason for no address says as much already.
+        if account.partial and not _found_no_address(account):
+            reasons.append(t("reason.partial", account=label))
     return reasons
 
 
@@ -176,7 +199,8 @@ def _location_reason(t: Translator, account: AccountView, location: LocationView
     """What is missing about one address of an account that is up to date."""
     names = {"account": clean(account.label), "location": clean(location.label)}
     if location.nothing_known:
-        return t("reason.nothing_given", **names)
+        dismissed = location.dismissed == "balance"
+        return t("reason.balance_dismissed" if dismissed else "reason.nothing_given", **names)
     if location.stale and owes(location.amounts):
         if location.last_reported_at is None:
             return t("reason.location_never", **names)
@@ -186,17 +210,21 @@ def _location_reason(t: Translator, account: AccountView, location: LocationView
     return None
 
 
-def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[str]:
+def _location_reasons(t: Translator, accounts: Iterable[AccountView]) -> list[Reason]:
     found = []
     for account in accounts:
         for location in account.locations:
             # The age of the whole account is told already, but not that nothing is known.
             if not account.stale or location.nothing_known:
-                found.append(_location_reason(t, account, location))
+                reason = _location_reason(t, account, location)
+                # An address the provider dropped can be left out on the accounts page.
+                link = "/accounts" if location.vanished and location.stale else None
+                found += [] if reason is None else [Reason(reason, link)]
             if location.balance_unexplained:
                 names = {"account": clean(account.label), "location": clean(location.label)}
-                found.append(t("reason.balance_unexplained", **names))
-    return [reason for reason in found if reason is not None]
+                link = "/accounts" if dismissible(location, "balance") else None
+                found.append(Reason(t("reason.balance_unexplained", **names), link))
+    return found
 
 
 def _refusal_reasons(
@@ -219,31 +247,82 @@ def _refusal_reasons(
     return reasons
 
 
+def _limit_reasons(
+    t: Translator, accounts: Iterable[AccountView], limited: Mapping[str, str]
+) -> list[str]:
+    found = {account.id: account for account in accounts if account.id in limited}
+    return [
+        t("reason.login_limit", account=clean(account.label), why=limited[account.id])
+        for account in found.values()
+    ]
+
+
+def _waiting_for_owner(t: Translator, accounts: list[AccountView]) -> list[tuple[str, Reason]]:
+    """The accounts that are paused until the owner signs in, each with what to say about it."""
+    found = {account.id: account for account in accounts if account.state in PAUSED}
+    return [
+        (
+            account_id,
+            Reason(
+                t("reason.waiting_sign_in", account=clean(account.label)),
+                f"/accounts/{account_id}/signin",
+            ),
+        )
+        for account_id, account in found.items()
+    ]
+
+
 def reasons(
     t: Translator,
     view: Overview,
     next_check: Callable[[str], datetime | None],
     clock: Callable[[], datetime],
-) -> list[str]:
+    switched_off: Set[str],
+    limited: Mapping[str, str],
+    held: Set[str],
+) -> list[Reason]:
     """Why the totals may not be the whole truth, in words.
 
     ``next_check`` tells when an account is checked next, or ``None`` if it waits for its owner.
+    ``switched_off`` holds the accounts whose provider is not offered, and ``held`` those whose
+    provider is being left alone. ``limited`` says why for each account that was not checked
+    because of the login limit.
     """
     accounts = _accounts(view)
-    refused = [account for account in accounts if account.last_error in REFUSALS]
-    found = _account_reasons(t, accounts) + _location_reasons(t, accounts)
+    off = [account for account in accounts if account.id in switched_off]
+    on = [account for account in accounts if account.id not in switched_off]
+    # A later run, such as one the login limit stopped, does not end the refusal.
+    refused = [a for a in on if a.id in held or a.last_error in REFUSALS]
+    first = [*map(Reason, _account_reasons(t, accounts)), *_location_reasons(t, accounts)]
+    found: list[str] = []
+    if off:
+        found.append(t("reason.switched_off", accounts=_names(off)))
     found += _refusal_reasons(t, refused, next_check, clock)
+    found += _limit_reasons(t, on, limited)
     if view.unknown_bills:
         found.append(t.count("reason.unknown_bills", view.unknown_bills))
     known = [account for account in accounts if account.last_success is not None]
-    waiting = [account for account in known if account.state is AccountState.NEW]
+    waiting = [a for a in known if a.state is AccountState.NEW and a.id not in switched_off]
     fine = (AccountState.NEW, AccountState.OK)
-    troubled = [a for a in known if a.state not in fine and a not in refused]
+    told = limited.keys() | {account.id for account in refused}
+    owners = _waiting_for_owner(t, [a for a in on if a.id not in told])
+    told |= {account_id for account_id, _ in owners}
+    troubled = [
+        a
+        for a in known
+        # A check stopped by the login limit leaves the state as it was.
+        if (a.state not in fine or a.last_error == ErrorCategory.LOGIN_LIMIT) and a.id not in told
+    ]
+    last = []
     if troubled:
-        found.append(t("reason.problems", accounts=_names(troubled)))
+        last.append(t("reason.problems", accounts=_names(troubled)))
     if waiting:
-        found.append(t("reason.not_checked_yet", accounts=_names(waiting)))
-    return found
+        last.append(t("reason.not_checked_yet", accounts=_names(waiting)))
+    return first + [
+        *(Reason(text) for text in found),
+        *(reason for _, reason in owners),
+        *(Reason(text) for text in last),
+    ]
 
 
 def mismatches(view: Overview) -> list[tuple[AccountView, LocationView]]:
@@ -274,6 +353,9 @@ def due_text(amounts: Amounts, completeness: Completeness | None) -> str:
 
 def problem_text(account: AccountView) -> str:
     """What went wrong at the last check."""
+    if account.last_error == ErrorCategory.LOGIN_LIMIT:
+        # While the limit holds, the page says so with the time instead.
+        return "health.limit_over"
     if account.last_error in CATEGORIES:
         return CATEGORIES[ErrorCategory(account.last_error)]
     if account.last_outcome is None:
@@ -284,6 +366,12 @@ def problem_text(account: AccountView) -> str:
 
 
 # Pages
+
+
+def whole_minute(moment: datetime) -> datetime:
+    """Rounded up, because pages show minutes and nobody should come back too early."""
+    later = moment + timedelta(minutes=1, microseconds=-1)
+    return later.replace(second=0, microsecond=0)
 
 
 def renderer_of(request: Request) -> Renderer:
@@ -364,12 +452,51 @@ def _unchecked(request: Request, t: Translator) -> str:
     return t(_SIGNED_IN_ONLY)
 
 
-def _notice(request: Request) -> str | None:
+def hold_mark(hold: datetime) -> str:
+    """What a form sends along to say which refusal its page showed."""
+    return hold.isoformat()
+
+
+@dataclass(frozen=True, slots=True)
+class HeldCheck:
+    """A check that did not start because of a refusal, and can be asked for anyway."""
+
+    account_id: str
+    label: str
+    until: datetime
+    mark: str
+
+
+def _held_check(request: Request) -> HeldCheck | None:
+    """What the address says was held back, if a refusal holds for it now."""
+    if NOTICES.get(request.query_params.get("notice", "")) != _CHECK_HELD:
+        return None
+    scheduler, about = request.app.state.services.scheduler, request.query_params.get("about", "")
+    # Without a next check the account is paused, switched off or gone.
+    hold = scheduler.held_until(about) if scheduler.next_check(about) else None
+    if hold is None:
+        return None
+    label = find_account(request, about).label
+    return HeldCheck(about, label, whole_minute(hold), hold_mark(hold))
+
+
+def _limited_notice(request: Request, t: Translator) -> str | None:
+    """From when the account in the address can be checked again, if the limit still says so."""
+    scheduler, about = request.app.state.services.scheduler, request.query_params.get("about", "")
+    until = scheduler.stopped_until(about)
+    return None if until is None else t(_CHECK_LIMITED, moment=t.moment(whole_minute(until)))
+
+
+def _notice(request: Request, held: HeldCheck | None) -> str | None:
     """What the last change led to, in words."""
     key = NOTICES.get(request.query_params.get("notice", ""))
     t = renderer_of(request).translator(request)
     if key is None:
         return None
+    if key == _CHECK_HELD:
+        return t(key, moment=t.moment(held.until)) if held else None
+    if key == _CHECK_LIMITED:
+        return _limited_notice(request, t)
     return _unchecked(request, t) if key == _SIGNED_IN_ONLY else t(key)
 
 
@@ -382,12 +509,14 @@ def page(
     **values: object,
 ) -> Response:
     """A page for the administrator, with the notice a redirect may have brought."""
+    held = _held_check(request)
     return renderer_of(request).page(
         request,
         template,
         status=status,
         headers=headers,
-        notice=_notice(request),
+        notice=_notice(request, held),
+        held_check=held,
         statuses=STATUSES,
         completeness_texts=COMPLETENESS,
         states=STATES,

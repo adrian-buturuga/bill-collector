@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_parts.html" import account_action, badge, bill_line, household_filter, money, notice_line, reason_list, waiting_line with context %}
+{% from "_parts.html" import account_action, badge, bill_line, count_again, household_filter, money, not_counted, notice_line, reason_list, waiting_line with context %}
 {% block title %}{{ t("overview.title") }}{% endblock %}
 {% macro address(slug) %}{{ "/?household=" ~ slug if slug else "/" }}{% endmacro %}
 {% block content %}
@@ -58,7 +58,7 @@
       <li>{{ account.label }}, <bdi>{{ location.label|clean }}</bdi>:
         <span class="note">{{ t("mismatch.balance") }} <span class="amount">{{ t.amount(location.balance.minor, location.balance.currency) }}</span>
           {%- if location.balance_from %} ({{ t("mismatch.balance_from", moment=t.moment(location.balance_from)) }}){% endif %}</span>
-        <span class="note">{{ t("mismatch.bills_now") }} {{ money(location.amounts.due_now, t("data.none")) }}</span>
+        <span class="note">{{ t("mismatch.bills_now") }} {{ money(location.amounts.due_now, t("data.none_known" if account.partial else "data.none")) }}</span>
         {% if location.amounts.upcoming %}
         <span class="note">{{ t("mismatch.bills_later") }} {{ money(location.amounts.upcoming, "") }}</span>
         {% endif %}
@@ -104,12 +104,31 @@
     {% else %}
     <p class="hint">{{ t("overview.no_open_bills") }}</p>
     {% endfor %}
+    {% set left_out = [] %}
+    {% for account in household.accounts %}
+    {% for location in account.locations if location.dismissed %}{% set _ = left_out.append((account, location)) %}{% endfor %}
+    {% endfor %}
+    {% if left_out %}
+    <div id="{{ household.slug }}-not-counted">
+      <h3>{{ t("dismiss.not_counted") }}</h3>
+      <ul class="accounts">
+        {% for account, location in left_out %}
+        <li>
+          <span class="what"><strong>{{ account.label }}</strong> <bdi>{{ location.label|clean }}</bdi>
+            {{ not_counted(location) }}
+          </span>
+          {{ count_again(account.id, location) }}
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
     <h3>{{ t("accounts.title") }}</h3>
     <ul class="accounts">
       {% for account in household.accounts %}
       <li>
         <span class="what"><strong>{{ account.label }}</strong>
-          <span class="note{{ ' warn' if account.state not in ('ok', 'new') }}">{{ t(states[account.state]) }}</span>
+          <span class="note{{ ' warn' if account.id in switched_off or account.state not in ('ok', 'new') }}">{{ t("state.switched_off" if account.id in switched_off else states[account.state]) }}</span>
           <span class="note">{{ t("account.data_from", moment=t.moment(account.last_success)) if account.last_success else t("account.never") }}</span>
         </span>
         {{ account_action(account.id, account.label, account.state) }}

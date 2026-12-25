@@ -171,16 +171,64 @@ def _owed(bills: Sequence[BillFacts], currency: str) -> int:
     return _sum(bill.remaining for bill in bills if bill.remaining is not None).get(currency, 0)
 
 
-def _disagrees(balance: Money, open_bills: Sequence[BillFacts], paid: Sequence[BillFacts]) -> bool:
+def _explained_by_marks(paid: Sequence[BillFacts], currency: str, today: date) -> int:
+    """How much of a balance the bills marked as paid by the owner may account for.
+
+    A bill of unknown amount counts as its total, or as nothing if that is unknown too.
+    """
+    amounts = (
+        bill.total if derive_status(bill, today) is BillStatus.UNKNOWN else bill.remaining
+        for bill in paid
+    )
+    return _sum(amount for amount in amounts if amount is not None).get(currency, 0)
+
+
+def _disagrees(
+    balance: Money, open_bills: Sequence[BillFacts], paid: Sequence[BillFacts], today: date
+) -> bool:
     """Tell whether the bills and a balance that does not stand in for them conflict.
 
     A manual payment may or may not have reached the provider yet, so any balance from the
-    open debt up to the open debt plus the manually paid amounts is expected. An amount that
-    was never known explains nothing, so it counts as zero.
+    open debt up to the open debt plus the manually paid amounts is expected.
     """
     floor = max(balance.minor, 0)
     known = _owed(open_bills, balance.currency)
-    return floor < known or floor > known + _owed(paid, balance.currency)
+    return floor < known or floor > known + _explained_by_marks(paid, balance.currency, today)
+
+
+def _says_nothing_of_newer(
+    balance: Money, open_bills: Sequence[BillFacts], newer: Collection[str]
+) -> bool:
+    """Tell whether a balance of 0 or less is older than every amount owed in its currency.
+
+    ``newer`` are the bills whose amount was given after the balance. A balance above 0 may
+    hold a debt that no bill names, however old it is.
+    """
+    return balance.minor <= 0 and all(
+        bill.provider_bill_id in newer
+        for bill in open_bills
+        if bill.remaining is not None
+        and bill.remaining.currency == balance.currency
+        and bill.remaining.minor > 0
+    )
+
+
+def _lags(
+    balance: Money,
+    open_bills: Sequence[BillFacts],
+    unknown: Sequence[BillFacts],
+    changed_bills: Collection[str],
+) -> bool:
+    """Tell whether a balance may not have caught up with a bill whose total changed.
+
+    Once there is such a bill, what is left of none of the unknown bills can be told apart in
+    the balance, so it is expected to reach all their totals on top of the known open amounts.
+    """
+    if not any(bill.provider_bill_id in changed_bills for bill in unknown):
+        return False
+    totals = _sum(bill.total for bill in unknown if bill.total is not None)
+    needed = _owed(open_bills, balance.currency) + totals.get(balance.currency, 0)
+    return max(balance.minor, 0) < needed
 
 
 def _covers(balance: Money, bill: BillFacts) -> bool:
@@ -193,6 +241,7 @@ def _stand_in(
     unknown: Sequence[BillFacts],
     kept_bills: Collection[str],
     balance_is_kept: bool,
+    today: date,
 ) -> Money | None:
     """The balance, if it counts instead of the bills."""
     if balance is None:
@@ -204,17 +253,10 @@ def _stand_in(
     outdated = (
         not balance_is_kept
         and any(bill.provider_bill_id in kept_bills for bill in open_bills)
-        and floor > owed + _owed(paid, balance.currency)
+        and floor > owed + _explained_by_marks(paid, balance.currency, today)
     )
     wanted = bool(unknown) or not bills or outdated
     return balance if wanted and floor >= owed else None
-
-
-def location_amounts(
-    bills: Sequence[tuple[BillFacts, bool]], balance: Money | None, today: date
-) -> Amounts:
-    """The totals of :func:`location_breakdown`."""
-    return location_breakdown(bills, balance, today).amounts
 
 
 def location_breakdown(
@@ -224,6 +266,8 @@ def location_breakdown(
     *,
     kept_bills: Collection[str] = (),
     balance_is_kept: bool = False,
+    changed_bills: Collection[str] = (),
+    newer_bills: Collection[str] = (),
 ) -> LocationBreakdown:
     """Total what one location owes. Each pair is a bill and its manually-paid flag.
 
@@ -236,20 +280,33 @@ def location_breakdown(
     left it out. A new balance above such bills replaces them too. A kept balance says nothing
     about bills of unknown amount, so the total is then incomplete.
 
+    ``newer_bills`` are the provider's IDs of the bills whose remaining amount was given after
+    the balance. A balance of 0 or less, below the known open amounts, is no disagreement if all
+    of those are of such bills.
+
+    ``changed_bills`` are the provider's IDs of the bills whose total changed without the
+    provider saying what is left. While one of them is open and unknown, a balance below the
+    totals of all unknown bills plus the known open amounts stands in, but the total is
+    incomplete.
+
     No bills and no balance give empty, unflagged totals: the caller has to say that nothing
     is known.
     """
     open_bills = [bill for bill, manual in bills if not manual]
     paid = [bill for bill, manual in bills if manual]
     unknown = [bill for bill in open_bills if derive_status(bill, today) is BillStatus.UNKNOWN]
-    stand_in = _stand_in(bills, balance, unknown, kept_bills, balance_is_kept)
+    stand_in = _stand_in(bills, balance, unknown, kept_bills, balance_is_kept, today)
     mismatch = False
     if stand_in is None:
         incomplete = bool(unknown)
         if balance is not None:
-            mismatch = _disagrees(balance, open_bills, paid)
+            mismatch = _disagrees(balance, open_bills, paid, today) and not (
+                _says_nothing_of_newer(balance, open_bills, newer_bills)
+            )
     else:
-        incomplete = any(balance_is_kept or not _covers(stand_in, bill) for bill in unknown)
+        incomplete = _lags(stand_in, open_bills, unknown, changed_bills) or any(
+            balance_is_kept or not _covers(stand_in, bill) for bill in unknown
+        )
     lines = tuple(None if manual else _counted(bill, stand_in, today) for bill, manual in bills)
     balance_line = None
     if stand_in is not None and stand_in.minor > 0:

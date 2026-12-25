@@ -41,7 +41,8 @@ USER 10001:10001
 WORKDIR /
 VOLUME /data
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --start-interval=2s --retries=3 \
+# Starting Python for it takes more than 5 seconds on a slow computer.
+HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --start-interval=2s --retries=3 \
     CMD ["python", "-m", "bill_collector.healthcheck"]
 ENTRYPOINT ["bill-collector"]
 CMD ["serve"]

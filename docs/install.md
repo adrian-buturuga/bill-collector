@@ -13,6 +13,13 @@ terminal **in that folder**. It is the folder that holds `pyproject.toml`.
 - Windows: open the folder in Explorer, right-click, choose **Open in Terminal**.
 - Linux: `cd` into the folder.
 
+If you have Git, you can use this instead. It makes [updating](#update-to-a-newer-version) easier:
+
+```sh
+git clone https://github.com/adrian-buturuga/bill-collector.git
+cd bill-collector
+```
+
 ## 2. Install uv
 
 uv is the tool that installs the program.
@@ -71,9 +78,10 @@ Without the key, the saved passwords cannot be read.
 **Linux with a desktop:** you may use the key file as above, or skip it. Then the key goes into
 the desktop's keyring. If there is none, the program says so and you use the key file.
 
-## 4. Turn on the invented provider
+## 4. Turn on the invented provider, if you want to try first
 
-Real providers are not ready. To try the program, turn on the invented one.
+PPC and Engie are offered without any setting. To try the program without a real account, also
+turn on the invented provider. Otherwise go on with step 5.
 
 Windows:
 
@@ -89,6 +97,10 @@ export BILL_COLLECTOR_ENABLE_SIMULATED=true
 
 This lasts until you close the terminal.
 
+**Before you connect a real account, delete the simulated one:** open **Accounts** and choose
+**Delete account** under it. Turning the setting off is not enough: the account stays, and its
+invented bills stay in your totals.
+
 ## 5. Start it
 
 Windows and Linux:
@@ -103,7 +115,7 @@ After a few seconds you see:
 Bill Collector is running. Its data is in ...
 Open http://localhost:8080/setup and enter this setup token:
 
-    (32 letters and digits)
+    (32 characters: letters, digits, - and _)
 ```
 
 Leave this window open. The program runs only while it is open.
@@ -115,18 +127,64 @@ Leave this window open. The program runs only while it is open.
 3. Choose **Create administrator**. You see the sign-in page.
 4. Type your new password and choose **Sign in**. You see the overview.
 5. Choose **Add a household**. Type a name, for example `Home`, and choose **Add a household**.
-6. Under **Add an account**, choose **Simulated provider**, your household and a name. Choose
-   **Add and sign in**.
-7. Type any user name and password. Leave **Scenario** empty. Choose **Sign in**.
+6. Before you add a real account, read
+   [Connect PPC or Engie](connectors.md#connect-ppc-or-engie): what the program does with your
+   password, and how often it uses it. Then, under **Add an account**, choose **PPC Energie** or
+   **Engie Romania**, your household and a name. Choose **Add and sign in**.
+7. Type the email address and password of your account at that provider. Choose **Sign in**.
 
-You see that the sign-in worked and a check was started. The **Overview** then shows invented
-bills.
+You see that the sign-in worked and a check was started. The **Overview** then shows your bills.
+
+To try the invented provider instead, choose **Simulated provider**, type any user name and
+password, and leave **Scenario** empty. Never type a real password there. Delete that account
+before you connect a real one, as said in step 4.
 
 ## 7. Stop it
 
 Press **Ctrl+C** in the terminal. You see `Stopping.` and then `Stopped.`
 
 Start it again with step 5. Your data is still there.
+
+## Update to a newer version
+
+Your accounts, bills and settings stay: they are not in the program's folder.
+
+1. Stop the program: press **Ctrl+C** in its terminal and wait for `Stopped.`
+2. In the program's folder, make a backup. Use a new file name each time, for example with the
+   date in it:
+
+    ```sh
+    uv run --locked --no-dev bill-collector backup --out "$HOME/bill-collector-2026-01-31.db"
+    ```
+
+    You see `The backup is in ...`. The file holds your bills and addresses **not encrypted**.
+    Keep it private.
+
+3. Get the new version.
+
+    With Git:
+
+    ```sh
+    git pull --ff-only
+    ```
+
+    You see a list of changed files, or `Already up to date.`
+
+    Without Git: download the ZIP again as in [step 1](#1-get-the-files), unzip it to a **new**
+    folder and open a terminal there.
+
+4. Start it. Packages that changed are installed first:
+
+    ```sh
+    uv run --locked --no-dev bill-collector serve
+    ```
+
+If you set environment variables only for one terminal, set them again in a new one before you
+start. If a step shows an error, stop there: nothing is lost, and the old version still starts as
+long as step 3 has not changed the files.
+
+Then open **Health** and see that your accounts are as before. To go back, see
+[Back to the version before](backup.md#back-to-the-version-before).
 
 ## Where your data is
 
@@ -137,6 +195,9 @@ Start it again with step 5. Your data is still there.
 
 `BILL_COLLECTOR_DATA_DIR` chooses another folder. See [Backup and keys](backup.md) before you
 rely on it.
+
+After an update, the first start may copy the database to `bill-collector.before-<number>.db` in
+this folder before changing it. See [Upgrading](backup.md#upgrading).
 
 ## Settings
 
@@ -150,5 +211,26 @@ Set these as environment variables before you start the program.
 | `BILL_COLLECTOR_KEY_FILE` | Path of the key file | none: system keychain |
 | `BILL_COLLECTOR_WINDOW_START`, `_END` | Time of the daily check | `06:00`, `09:00` |
 | `BILL_COLLECTOR_ENABLE_SIMULATED` | Offer the invented providers | `false` |
+| `BILL_COLLECTOR_PROVIDERS` | Real providers to offer: `ppc`, `engie` | all of them |
+
+`BILL_COLLECTOR_PROVIDERS` takes names with commas between them, such as `ppc,engie`. Left
+unset, it means all real providers. The word `none` means none. A name that is not known stops
+the program from starting, with a message.
+
+Windows:
+
+```powershell
+$env:BILL_COLLECTOR_PROVIDERS = "ppc"
+```
+
+Linux:
+
+```sh
+export BILL_COLLECTOR_PROVIDERS=ppc
+```
+
+An account of a provider that is not offered keeps its data and saved sign-in details. It is not
+checked, the pages say that the provider is switched off, and its data becomes old after 48 hours.
+When you offer the provider again, it is checked as before.
 
 Do not change `BILL_COLLECTOR_HOST` before you have read [Security](security.md#other-devices).

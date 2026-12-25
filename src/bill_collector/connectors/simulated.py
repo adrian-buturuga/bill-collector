@@ -22,6 +22,7 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
+from bill_collector.connectors.common import believable
 from bill_collector.connectors.http import parse_json, send
 from bill_collector.domain.bills import BillFacts, LocationFacts, today_in_bucharest
 from bill_collector.domain.money import Money
@@ -179,7 +180,7 @@ def _text(value: object) -> str:
 
 
 def _money(minor: int | None) -> Money | None:
-    return None if minor is None else Money(minor, "RON")
+    return None if minor is None else believable(Money(minor, "RON"))
 
 
 def _facts(bill: dict[str, Any], today: date) -> BillFacts:

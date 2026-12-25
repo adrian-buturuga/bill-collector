@@ -19,11 +19,13 @@ from typing import Any
 
 import httpx
 
+from bill_collector.attempts import Attempts
 from bill_collector.config import Settings
 from bill_collector.connectors.registry import Registry
+from bill_collector.domain.bills import LocationFacts
 from bill_collector.runner import Runner
 from bill_collector.scheduler import Scheduler
-from bill_collector.storage.repo import Repo, open_database
+from bill_collector.storage.repo import Repo, RunOutcome, open_database
 from bill_collector.vault import Vault, generate_key
 from bill_collector.web.app import Services, create_app
 
@@ -64,6 +66,15 @@ def _ids(client: httpx.Client, pattern: str, path: str = "/accounts") -> list[st
 def _must(happened: object, what: str) -> None:
     if not happened:
         raise SystemExit(f"this change did not work: {what}")
+
+
+def not_simulated(page: str) -> list[str]:
+    """The providers that the page offers for a new account and that are not invented."""
+    found = re.search(r'<select id="connector" name="connector">(.*?)</select>', page, re.DOTALL)
+    if found is None:
+        raise SystemExit("/accounts offers no provider")
+    offered = re.findall(r'<option value="([^"]*)"', found[1])
+    return [name for name in offered if name not in ("simulated", "simulated_sms")]
 
 
 def _households(client: httpx.Client) -> list[str]:
@@ -174,6 +185,15 @@ def _delete_household(client: httpx.Client, household: str) -> None:
     _must(household not in _households(client), "delete a household")
 
 
+def _require_only_simulated(client: httpx.Client) -> None:
+    """Stop before anything is scanned if the attacks could reach a real provider."""
+    # The form for a new account is only there once there is a household.
+    household = _add_household(client, "Offer")
+    if real := not_simulated(client.get("/accounts").text):
+        raise SystemExit(f"the application offers real providers: {', '.join(real)}")
+    _delete_household(client, household)
+
+
 def _prove(client: httpx.Client, old: str, new: str) -> list[tuple[str, str]]:
     """Make every change once, look at its effect, and leave nothing behind but the password."""
     home, other = _add_household(client, "Proof"), _add_household(client, "Proof 2")
@@ -205,6 +225,44 @@ def _prove(client: httpx.Client, old: str, new: str) -> list[tuple[str, str]]:
     return [("POST", path) for path in paths]
 
 
+def make_stoppable(repo: Repo, account: str, now: datetime) -> dict[str, list[str]]:
+    """Report, as a provider could, one address no longer and no balance for the other.
+
+    Both can then be stopped counting. The account was checked with the two invented addresses.
+    """
+    places = {item.provider_location_id: item for item in repo.list_locations(account)}
+    cabin, home = places["SIM-CABIN"], places["SIM-HOME"]
+    run = repo.start_run(account, now)
+    repo.save_locations(account, [LocationFacts("SIM-CABIN", cabin.label, ())], now)
+    repo.finish_run(run, RunOutcome.OK, None, 0, now)
+    return {"stop_account_id": [account], "stop_location_id": [cabin.id, home.id]}
+
+
+def _stoppable(client: httpx.Client, household: str) -> dict[str, list[str]]:
+    """An account of its own, so that the other pages keep what they need."""
+    account = _add_account(client, "simulated", household, "Stop")
+    _sign_in(client, account)
+    engine = open_database(Settings().data_dir)
+    try:
+        repo = Repo(engine)
+        for _ in range(100):
+            # The first check has to end, or it would report everything again.
+            runs = repo.list_runs(account, 1)
+            if runs and runs[0].outcome is RunOutcome.OK:
+                break
+            time.sleep(0.2)
+        else:
+            raise SystemExit("this change did not work: the check of the account to stop")
+        ids = make_stoppable(repo, account, _now())
+    finally:
+        engine.dispose()
+    cabin, home = ids["stop_location_id"]
+    for location, what in ((cabin, "balance"), (home, "location")):
+        page = client.get(f"/accounts/{account}/locations/{location}/stop/{what}")
+        _must(page.status_code == 200, f"offer to stop counting the {what}")
+    return ids
+
+
 def _fill(client: httpx.Client) -> dict[str, list[str]]:
     """Two households, an account with bills, one that waits for a code, and some to delete."""
     households = [_add_household(client, name) for name in ("Home", "Cabin")]
@@ -222,20 +280,29 @@ def _fill(client: httpx.Client) -> dict[str, list[str]]:
         "bill_id": bills,
         "spare_household": [_add_household(client, "Spare")],
         "spare_account": [_add_account(client, "simulated", households[0], _SPARE)],
+        **_stoppable(client, households[0]),
     }
+
+
+def _offer(parameter: dict[str, Any], known: list[str] | None) -> None:
+    if known:
+        parameter["schema"] = {"anyOf": [{"enum": known}, {"type": "string"}]}
+        parameter["example"] = known[0]
 
 
 def _description(ids: dict[str, list[str]], tokens: dict[str, str]) -> dict[str, Any]:
     """The OpenAPI file, with values that lead past the first checks of a page."""
     folder = Path(tempfile.mkdtemp())
-    repo, registry = Repo(open_database(folder)), Registry(enable_simulated=True)
+    engine = open_database(folder)
+    repo, registry = Repo(engine), Registry(enable_simulated=True, providers=())
     vault = Vault(repo, generate_key(), _now)
-    runner = Runner(repo, vault, registry, _now)
+    runner = Runner(repo, vault, registry, _now, Attempts(_now))
     settings = Settings()
     window = (settings.window_start, settings.window_end)
     scheduler = Scheduler(runner, repo, registry, _now, window=window)
     services = Services(repo, vault, registry, runner, scheduler, _now)
     found = create_app(settings, services, describe=True).openapi()
+    engine.dispose()
     # It would end the session of the scan.
     del found["paths"]["/signout"]
     schemas = found["components"]["schemas"]
@@ -243,12 +310,16 @@ def _description(ids: dict[str, list[str]], tokens: dict[str, str]) -> dict[str,
         for method, operation in operations.items():
             for parameter in operation.get("parameters", []):
                 name = parameter["name"]
+                if "/stop/" in path:
+                    # Only what the provider has dropped leads past the first checks.
+                    known_here = {**ids, "what": ["balance", "location"]}
+                    known_here |= {key: ids[f"stop_{key}"] for key in ("account_id", "location_id")}
+                    _offer(parameter, known_here.get(name))
+                    continue
                 if method == "post" and path.endswith("/delete"):
                     # What the other operations need has to stay.
                     name = "spare_" + name.removesuffix("_id")
-                if known := ids.get(name):
-                    parameter["schema"] = {"anyOf": [{"enum": known}, {"type": "string"}]}
-                    parameter["example"] = known[0]
+                _offer(parameter, ids.get(name))
             if method == "post":
                 _add_token(operation, schemas, tokens.get(path, tokens[""]), ids)
     return dict(found)
@@ -289,6 +360,7 @@ def before(setup_token: str) -> dict[str, Any]:
         secret = {"setup_token": setup_token, "password": chosen, "password_repeat": chosen}
         _submit(client, "/setup", "/setup", **secret)
         _submit(client, "/signin", "/signin", password=chosen)
+        _require_only_simulated(client)
         proven = _prove(client, chosen, final)
         ids = _fill(client)
         cookies = dict(client.cookies)

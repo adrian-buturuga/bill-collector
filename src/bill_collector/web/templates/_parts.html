@@ -8,6 +8,15 @@
 {% if notice %}
 <p class="notice" id="notice" role="status">{{ notice }}</p>
 {% endif %}
+{% if held_check %}
+<form method="post" action="/accounts/{{ held_check.account_id }}/check/anyway" hx-post="/accounts/{{ held_check.account_id }}/check/anyway" hx-target="#live" hx-select="#live" hx-swap="outerHTML" hx-disabled-elt="find button">
+  {{ csrf() }}
+  <input type="hidden" name="hold" value="{{ held_check.mark }}">
+  <input type="hidden" name="next" value="{{ here }}">
+  <p>{{ t("account.check_anyway_explained") }}</p>
+  <button class="quiet">{{ t("account.check_anyway") }}<span class="hidden"> {{ held_check.label }}</span></button>
+</form>
+{% endif %}
 {% endmacro %}
 
 {# Asks again after a while. Without scripts, and when it gives up, the link does the same. #}
@@ -50,9 +59,28 @@
 {% if reasons %}
 <ul class="reasons" id="reasons">
   {% for reason in reasons %}
-  <li>{{ reason }}</li>
+  <li>{{ reason.text }}{% if reason.link %} <a href="{{ reason.link }}">{{ t("accounts.title") }}</a>{% endif %}</li>
   {% endfor %}
 </ul>
+{% endif %}
+{% endmacro %}
+
+{# Counting again can only add a debt, so nothing is asked first. #}
+{% macro count_again(account_id, location) %}
+<form method="post" action="/accounts/{{ account_id }}/locations/{{ location.id }}/count">
+  {{ csrf() }}
+  <input type="hidden" name="next" value="{{ here }}">
+  <button class="quiet">{{ t("dismiss.count_again") }}<span class="hidden"> {{ location.label|clean }}</span></button>
+</form>
+{% endmacro %}
+
+{# What the owner dismissed stays in sight. #}
+{% macro not_counted(location) %}
+{% if location.dismissed == "location" %}
+<span class="note warn">{{ t("dismiss.not_counted") }}{% if location.left_out %}: {{ money(location.left_out, "") }}{% endif %}
+{% if location.left_out_unsure %} · {{ t("dismiss.unknown") }}{% endif %}</span>
+{% else %}
+<span class="note warn">{% if location.balance %}{{ t("dismiss.balance_not_counted", amount=t.amount(location.balance.minor, location.balance.currency)) }}{% else %}{{ t("dismiss.not_counted") }}{% endif %}</span>
 {% endif %}
 {% endmacro %}
 
@@ -72,16 +100,21 @@
 
 {% macro bill_line(row) %}
 <li class="bill" id="bill-{{ row.bill_id }}">
+  {# A bill that is not counted says so instead of how urgent it is. #}
+  {% if row.not_counted %}
+  <span class="status">{{ t("dismiss.not_counted") }}</span>
+  {% else %}
   <span class="status {{ row.status }}">{{ t("status.by_hand") if row.manually_paid else t(statuses[row.status]) }}</span>
+  {% endif %}
   <span class="what">
     <strong>{{ row.account_label }}</strong> <bdi>{{ row.location_label|clean }}</bdi>
-    {% if row.no_longer_listed %}
+    {% if row.no_longer_listed and not row.not_counted %}
     <span class="note warn">{{ t("bill.not_listed") }}</span>
     {% endif %}
-    {% if row.remaining_from %}
+    {% if row.remaining_from and not row.not_counted %}
     <span class="note warn">{{ t("bill.amount_kept", moment=t.moment(row.remaining_from)) }}</span>
     {% endif %}
-    {% if row.status != "paid" and row.remaining and row.counted is none %}
+    {% if row.status != "paid" and row.remaining and row.counted is none and not row.not_counted %}
     <span class="note">{{ t("bill.in_balance") }}</span>
     {% endif %}
     {% if row.status == "partial" %}
@@ -101,7 +134,7 @@
     <form method="post" action="/bills/{{ row.bill_id }}/paid">
       {{ csrf() }}
       <input type="hidden" name="paid" value="{{ '0' if row.manually_paid else '1' }}">
-      <input type="hidden" name="shown" value="{{ row.remaining.minor ~ ' ' ~ row.remaining.currency if row.remaining }}">
+      <input type="hidden" name="shown" value="{{ row.remaining.minor ~ ' ' ~ row.remaining.currency if row.remaining }} of {{ row.total.minor ~ ' ' ~ row.total.currency if row.total }}">
       <input type="hidden" name="next" value="{{ here }}">
       <button class="quiet">{{ t("bill.clear_paid") if row.manually_paid else t("bill.set_paid") }}</button>
       <p class="hint">{{ t("bill.paid_hint") }}</p>
@@ -111,11 +144,12 @@
 </li>
 {% endmacro %}
 
-{# What can be done about an account: sign in if it waits for that, otherwise check it. #}
+{# What can be done about an account: sign in if it waits for that, otherwise check it.
+   Without its provider a sign-in is not possible, and the check says why it does not start. #}
 {% macro account_action(id, label, state) %}
 {% if id in busy_accounts %}
 <span class="none">{{ t("live.busy") }}</span>
-{% elif state in paused %}
+{% elif state in paused and id not in switched_off %}
 <a class="button" href="/accounts/{{ id }}/signin">{{ t("account.fix") }}<span class="hidden"> {{ label }}</span></a>
 {% else %}
 <form method="post" action="/accounts/{{ id }}/check" hx-post="/accounts/{{ id }}/check" hx-target="#live" hx-select="#live" hx-swap="outerHTML" hx-disabled-elt="find button">

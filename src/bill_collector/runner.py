@@ -1,24 +1,29 @@
 """One check of one account: get a session, fetch a snapshot, store the result.
 
 A failed sign-in can lock the owner out of their account, so a check signs in at most once
-and refreshes at most once, and an account that needs its owner is left alone. Since the
+and refreshes at most once, no more often than the limit that it shares with the sign-ins of
+the owner, and an account that needs its owner is left alone. Since the
 result of a sign-in can get lost, the account is marked as waiting for its owner before the
-password is sent. There is one operation at a time per account.
+password is sent. There is one operation at a time per account. An account whose provider is
+switched off is left alone too: nothing is recorded or changed until it is offered again.
 """
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+import re
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum, auto
 
+from bill_collector.attempts import Attempts
 from bill_collector.connectors.base import (
     Challenge,
     Connector,
     ConnectorError,
     Context,
+    Credentials,
     ErrorCategory,
     Session,
     SessionExpired,
@@ -26,6 +31,7 @@ from bill_collector.connectors.base import (
 )
 from bill_collector.connectors.http import client_for
 from bill_collector.connectors.registry import Registry
+from bill_collector.domain.bills import LocationFacts
 from bill_collector.logs import SafeLogger
 from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault, VaultError
@@ -34,12 +40,22 @@ _log = logging.getLogger(__name__)
 
 _TIME_LIMIT = timedelta(minutes=5)
 _GRACE = timedelta(seconds=10)
+# A household has a handful of addresses and some dozens of bills a year. An answer far beyond
+# that is not believed: storing and showing it would block the application.
+_MOST_LOCATIONS = 200
+_MOST_BILLS = 2000
+# What SQLite cannot store, or would cut short.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 # Only the owner can get these accounts going again; trying anyway risks a lockout.
 PAUSED = frozenset({AccountState.INVALID_CREDENTIALS, AccountState.ACTION_REQUIRED})
 
 
 class AccountPausedError(RuntimeError):
     """The account waits for its owner, so it is not checked."""
+
+
+class ProviderOffError(RuntimeError):
+    """The provider of the account is not offered, so it is not checked."""
 
 
 class Refresh(StrEnum):
@@ -52,6 +68,10 @@ class Refresh(StrEnum):
 
 
 type KeepAlive = Refresh | ErrorCategory
+
+
+class _LoginLimitError(Exception):
+    """A check would have to sign in, and that was done too often of late."""
 
 
 class _UnclearLoginError(Exception):
@@ -73,6 +93,13 @@ class _Result:
     event: str = "check"
 
 
+def category_of(error: ConnectorError) -> ErrorCategory:
+    """What to make of an error of a connector. Only the application sets the login limit."""
+    if error.category is ErrorCategory.LOGIN_LIMIT:
+        return ErrorCategory.FORMAT_CHANGED
+    return error.category
+
+
 def _failed(category: ErrorCategory) -> _Result:
     states = {
         ErrorCategory.INVALID_CREDENTIALS: AccountState.INVALID_CREDENTIALS,
@@ -84,6 +111,8 @@ def _failed(category: ErrorCategory) -> _Result:
 # Our own fault, not the provider's, so it gets no category.
 _VAULT_FAILED = _Result(RunOutcome.FAILED, AccountState.FAILING, event="check_vault_error")
 _INTERRUPTED = _Result(RunOutcome.INTERRUPTED, None)
+# Nothing was sent, so there is nothing new to say about the account.
+_LIMITED = _Result(RunOutcome.FAILED, None, ErrorCategory.LOGIN_LIMIT)
 
 
 def _unexpected(error: Exception) -> _Result:
@@ -97,7 +126,7 @@ def _unclear_login(error: Exception) -> _Result:
     if isinstance(error, VaultError):
         result = _VAULT_FAILED
     elif isinstance(error, ConnectorError):
-        result = _failed(error.category)
+        result = _failed(category_of(error))
     else:
         result = _unexpected(error)
     return replace(result, state=AccountState.ACTION_REQUIRED)
@@ -120,6 +149,26 @@ async def _finish_within(task: asyncio.Task[None], seconds: float) -> None:
         _log.error("a refresh that outlived a cancellation failed", exc_info=error)
 
 
+def _texts(location: LocationFacts) -> Iterator[str | None]:
+    """Every text of an address that would be stored."""
+    yield location.provider_location_id
+    yield location.label
+    for bill in location.bills:
+        yield bill.provider_bill_id
+        yield bill.number
+        yield bill.provider_status
+
+
+def _require_storable(snapshot: Snapshot) -> None:
+    """What every answer of every connector has to pass before any of it is stored."""
+    bills = sum(len(location.bills) for location in snapshot.locations)
+    if len(snapshot.locations) > _MOST_LOCATIONS or bills > _MOST_BILLS:
+        raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "response_too_large")
+    texts = (text for location in snapshot.locations for text in _texts(location))
+    if any(text is not None and _UNSTORABLE.search(text) for text in texts):
+        raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "bad_response")
+
+
 def _needs_owner() -> ConnectorError:
     return ConnectorError(ErrorCategory.ACTION_REQUIRED, "sign_in_needed")
 
@@ -133,11 +182,14 @@ class Runner:
         vault: Vault,
         registry: Registry,
         clock: Callable[[], datetime],
+        attempts: Attempts,
         *,
         limit: timedelta = _TIME_LIMIT,
         grace: timedelta = _GRACE,
     ) -> None:
-        """``clock`` returns the time in UTC; ``limit`` bounds a whole check.
+        """``clock`` returns the time in UTC; ``attempts`` counts every password sent.
+
+        ``limit`` bounds a whole check.
 
         ``grace`` is how long a refresh that has started may still run after a cancellation.
         """
@@ -145,10 +197,16 @@ class Runner:
         self._vault = vault
         self._registry = registry
         self._clock = clock
+        self._attempts = attempts
         self._limit = limit.total_seconds()
         self._grace = grace.total_seconds()
         self._events = SafeLogger()
         self._locks: dict[str, asyncio.Lock] = {}
+
+    @property
+    def attempts(self) -> Attempts:
+        """The count of passwords sent, for everybody else who sends one or waits for it."""
+        return self._attempts
 
     def lock(self, account_id: str) -> asyncio.Lock:
         """The lock that every operation on this account holds."""
@@ -177,11 +235,14 @@ class Runner:
     async def check(self, account_id: str) -> RunOutcome:
         """Check one account and record how it went.
 
-        Raises :class:`AccountPausedError`, without a run or a request, if the account
-        waits for its owner.
+        Without a run or a request, raises :class:`ProviderOffError` if the provider of the
+        account is switched off, and :class:`AccountPausedError` if it waits for its owner.
         """
         async with self.lock(account_id):
             account = self._account(account_id)
+            connector = self._connector(account)
+            if connector is None:
+                raise ProviderOffError("the provider of the account is switched off")
             if account.state in PAUSED:
                 raise AccountPausedError("the account waits for its owner")
             started = self._clock()
@@ -189,7 +250,7 @@ class Runner:
             # What the check decided counts even if closing the client then fails.
             decided: list[_Result] = []
             try:
-                await self._bounded_check(account, decided)
+                await self._bounded_check(account, connector, decided)
             except asyncio.CancelledError:
                 # Shutting down says nothing about the account, so its state goes back.
                 interrupted = replace(_INTERRUPTED, state=account.state)
@@ -224,8 +285,9 @@ class Runner:
                 self._note("keep_alive_expired", account)
             return Refresh.REFUSED
         except ConnectorError as error:
-            self._note("keep_alive_failed", account, category=error.category)
-            return error.category
+            category = category_of(error)
+            self._note("keep_alive_failed", account, category=category)
+            return category
         except TimeoutError:
             category = ErrorCategory.PROVIDER_UNAVAILABLE
             self._note("keep_alive_failed", account, category=category)
@@ -259,13 +321,10 @@ class Runner:
         async with client_for(connector) as http:
             yield Context(http=http, log=self._events, now=self._clock, save_session=save_session)
 
-    async def _bounded_check(self, account: Account, decided: list[_Result]) -> None:
+    async def _bounded_check(
+        self, account: Account, connector: Connector, decided: list[_Result]
+    ) -> None:
         async with asyncio.timeout(self._limit):
-            connector = self._connector(account)
-            if connector is None:
-                # Waiting for the owner, so that it is not retried every day.
-                decided.append(_failed(ErrorCategory.ACTION_REQUIRED))
-                return
             async with self._context(account.id, connector) as ctx:
                 decided.append(await self._attempt(account, connector, ctx))
 
@@ -273,9 +332,11 @@ class Runner:
         """Fetch and store, turning every failure into what to record."""
         try:
             snapshot = await self._fetch(account, connector, ctx)
-            return self._store(account.id, snapshot)
+            return self._store(account.id, connector, snapshot)
         except ConnectorError as error:
-            return _failed(error.category)
+            return _failed(category_of(error))
+        except _LoginLimitError:
+            return _LIMITED
         except SessionExpired:
             # A new session that never works may mean the password was not accepted.
             return _failed(ErrorCategory.ACTION_REQUIRED)
@@ -314,12 +375,15 @@ class Runner:
         credentials = self._vault.load(account.id, "credentials")
         if credentials is None:
             raise _needs_owner()
+        # Before the account is touched: if nothing is sent, it stays as it was.
+        if self._attempts.limit(account.id) is not None:
+            raise _LoginLimitError
         # Committed first: if the result gets lost, the password is not sent again.
         self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
         try:
-            session = await connector.login(ctx, credentials)
+            session = await self._send_password(account.id, connector, ctx, credentials)
         except ConnectorError as error:
-            if error.category is ErrorCategory.FORMAT_CHANGED:
+            if category_of(error) is ErrorCategory.FORMAT_CHANGED:
                 raise _UnclearLoginError(error) from None
             raise
         except TimeoutError:
@@ -328,13 +392,35 @@ class Runner:
             raise _UnclearLoginError(error) from None
         if isinstance(session, Challenge):
             raise _needs_owner()
-        ctx.save_session(session)
+        try:
+            ctx.save_session(session)
+        except Exception as error:
+            # Signing in again at the next try would send the password by itself.
+            raise _UnclearLoginError(error) from None
         # The sign-in is on record now, so a kill from here on must not pause the account.
         self._repo.set_state(account.id, account.state)
         return session
 
-    def _store(self, account_id: str, snapshot: Snapshot) -> _Result:
-        self._repo.save_locations(account_id, snapshot.locations, self._clock())
+    async def _send_password(
+        self, account_id: str, connector: Connector, ctx: Context, credentials: Credentials
+    ) -> Session | Challenge:
+        """Sign in once, counted before it is sent, and note how it went."""
+        self._attempts.add(account_id)
+        try:
+            result = await connector.login(ctx, credentials)
+        except BaseException:
+            self._attempts.fail(account_id)
+            raise
+        if not isinstance(result, Challenge):
+            self._attempts.succeed(account_id)
+        return result
+
+    def _store(self, account_id: str, connector: Connector, snapshot: Snapshot) -> _Result:
+        _require_storable(snapshot)
+        unique = connector.manifest.unique_bill_ids
+        self._repo.save_locations(
+            account_id, snapshot.locations, self._clock(), unique_bill_ids=unique
+        )
         bills = sum(len(location.bills) for location in snapshot.locations)
         # No address at all is more likely the provider's trouble, or ours, than the truth.
         if not snapshot.locations or not snapshot.complete:

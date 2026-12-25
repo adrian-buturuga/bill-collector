@@ -2,8 +2,10 @@
 
 ## utilitati_romania
 
-`tools/discovery/ppc.py` and `tools/discovery/engie.py` contain request formats, field names
-and small pieces of logic adapted from
+`tools/discovery/ppc.py`, `tools/discovery/engie.py`,
+`src/bill_collector/connectors/engie.py`, `src/bill_collector/connectors/ppc.py` and
+`src/bill_collector/connectors/soap.py` contain
+request formats, field names and small pieces of logic adapted from
 [HAForgeLabs/utilitati_romania](https://github.com/HAForgeLabs/utilitati_romania), used under
 the following licence.
 

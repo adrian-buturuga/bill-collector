@@ -1,8 +1,9 @@
 import asyncio
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date, datetime, timedelta
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 
 import httpx
@@ -10,7 +11,10 @@ import pytest
 from fastapi.routing import iter_route_contexts
 from website import LOCAL, NOW, RIGHT, Browser, Site, csrf_in, open_site, part, words
 
+from prepare import not_simulated
+
 from bill_collector.connectors.base import ErrorCategory
+from bill_collector.connectors.simulated import SimulatedConnector
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
 from bill_collector.runner import PAUSED
@@ -81,7 +85,7 @@ class Home:
         state: AccountState = AccountState.OK,
         connector: str = "simulated",
     ) -> str:
-        account_id = self.repo.add_account(household, connector, label, {}).id
+        account_id = self.repo.add_account(household, connector, label).id
         if checked is not None:
             self.check(account_id, checked, *locations)
         self.repo.set_state(account_id, state)
@@ -166,7 +170,7 @@ def test_a_balance_that_stands_in_for_bills_is_a_line_of_its_own(
     home.account(home.household(), "Engie", facts)
     page = browser.get("/")
     due = part(page, "home-due")
-    assert "Balance reported by the provider" in due and "150.00 RON" in due
+    assert "From the provider's balance" in due and "150.00 RON" in due
     # The overdue bill is part of that balance, so the lines still explain the total.
     assert "included in the balance" in part(page, "home-overdue")
     assert "Outstanding 150.00 RON" in part(page, "totals")
@@ -428,6 +432,25 @@ def test_problems_are_told_even_if_the_data_is_complete(home: Home, browser: Bro
     assert "last check had problems" in reasons and "Digi" in reasons
 
 
+@pytest.mark.parametrize("state", [AccountState.ACTION_REQUIRED, AccountState.INVALID_CREDENTIALS])
+@pytest.mark.parametrize("checked", [NOW, None])
+def test_an_account_that_waits_for_its_owner_says_so(
+    home: Home, browser: Browser, state: AccountState, checked: datetime | None
+) -> None:
+    account = home.account(
+        home.household(), "PPC", place("Main", OVERDUE), checked=checked, state=state
+    )
+    for language, said in (
+        ("en", "PPC is not checked until you sign in."),
+        ("ro", "PPC nu este verificat până nu vă conectați."),
+    ):
+        reasons = part_html(browser.get(f"/?lang={language}"), "reasons").partition("</ul>")[0]
+        [line] = [item for item in reasons.split("<li>") if said in unescape(item)]
+        assert f'href="/accounts/{account}/signin"' in line
+        # One reason about it, not a second about problems.
+        assert "had problems" not in reasons and "a avut probleme" not in reasons
+
+
 def test_an_account_signed_in_again_is_not_called_faulty(home: Home, browser: Browser) -> None:
     home.account(home.household(), "Digi", place("Main", OVERDUE), state=AccountState.NEW)
     text = part(browser.get("/"), "reasons")
@@ -548,7 +571,7 @@ def test_bills_say_when_an_address_only_has_a_balance(home: Home, browser: Brows
 
 def paid_form(site: Site, name: str, **changes: str) -> tuple[str, dict[str, str]]:
     bill_id = Home(site).bill(name)
-    return f"/bills/{bill_id}/paid", {"paid": "1", "shown": "8900 RON", **changes}
+    return f"/bills/{bill_id}/paid", {"paid": "1", "shown": "8900 RON of 8900 RON", **changes}
 
 
 def test_a_bill_can_be_marked_as_paid_and_back(home: Home, browser: Browser, site: Site) -> None:
@@ -561,6 +584,29 @@ def test_a_bill_can_be_marked_as_paid_and_back(home: Home, browser: Browser, sit
     answer = submit(browser, "/bills", path, **form | {"paid": "0"})
     assert "Overdue" in part(browser.follow(answer), "bills")
     assert "89.00 RON" in part(browser.get("/"), "totals")
+
+
+@pytest.mark.parametrize("remaining", [None, ron(5000)])
+def test_a_total_that_changed_meanwhile_is_not_marked(
+    home: Home, browser: Browser, remaining: Money | None
+) -> None:
+    def stored(total: int) -> LocationFacts:
+        given = replace(bill("late", date(2026, 12, 15), remaining), total=ron(total))
+        return place("Main", given)
+
+    account = home.account(home.household(), "Digi", stored(10000))
+    path = f"/bills/{home.bill('late')}/paid"
+    page = browser.get("/bills")
+    [shown] = re.findall(r'name="shown" value="([^"]*)"', page.text)
+    form = {"paid": "1", "shown": shown, "csrf_token": csrf_in(page)}
+    home.check(account, NOW, stored(25000))
+    answer = browser.post(path, **form)
+    assert "notice=paid_changed" in answer.headers["location"]
+    assert home.repo.list_bills()[0].manual_paid_at is None
+    # What the page shows now is what can be marked.
+    [shown] = re.findall(r'name="shown" value="([^"]*)"', browser.get("/bills").text)
+    answer = browser.post(path, **form | {"shown": shown})
+    assert "notice=paid_set" in answer.headers["location"]
 
 
 def test_an_amount_that_changed_meanwhile_is_not_marked(
@@ -622,7 +668,7 @@ def test_repeated_spaces_in_names_do_not_count(site: Site, browser: Browser) -> 
     [account] = site.repo.list_accounts()
     assert account.label == "Digi at home"
     # An account from before that may still have several.
-    other = site.repo.add_account(household.id, "simulated", "Digi  two", {})
+    other = site.repo.add_account(household.id, "simulated", "Digi  two")
     for account_id, typed in ((account.id, "Digi   at home"), (other.id, "Digi two")):
         path = f"/accounts/{account_id}/delete"
         assert submit(browser, path, path, label=typed).status_code == 303
@@ -968,7 +1014,14 @@ def test_provider_text_keeps_its_words_apart(text: str, shown: str) -> None:
 def test_every_page_with_a_form_names_this_site_as_its_referrer(
     site: Site, home: Home, browser: Browser
 ) -> None:
-    account = home.account(home.household(), "Digi", place("Main", OVERDUE, UNKNOWN, PAID))
+    account, location = gone(home)
+    params = {"{account_id}": account, "{location_id}": location, "{what}": "location"}
+
+    def filled(path: str) -> str:
+        for name, value in params.items():
+            path = path.replace(name, value)
+        return path
+
     seen = set()
     visitor = site.browser()
     for route in iter_route_contexts(site.app.routes):
@@ -976,8 +1029,8 @@ def test_every_page_with_a_form_names_this_site_as_its_referrer(
         if not route.methods or "GET" not in route.methods or path == "/healthz":
             continue
         who = visitor if path in ("/signin", "/setup") else browser
-        page = who.get(path.replace("{account_id}", account))
-        assert "{" not in path.replace("{account_id}", ""), "give this route its parameters"
+        page = who.get(filled(path))
+        assert "{" not in filled(path), "give this route its parameters"
         if page.status_code == 303:
             assert path == "/setup"
             continue
@@ -989,11 +1042,12 @@ def test_every_page_with_a_form_names_this_site_as_its_referrer(
         # Nothing the content security policy forbids, and nothing from elsewhere.
         assert not re.search(r"<style|\sstyle=|\son\w+=|hx-on|<script(?! src=\"/static)", page.text)
         assert not re.search(r'(?:src|href|action)="(?:https?:)?//', page.text), path
-        romanian = who.get(path.replace("{account_id}", account) + "?lang=ro")
+        romanian = who.get(filled(path) + "?lang=ro")
         assert '<html lang="ro">' in romanian.text
         who.get("/signin?lang=en")
     assert {"/", "/accounts", "/bills", "/settings", "/health", "/signin"} <= seen
     assert {"/accounts/{account_id}/signin", "/accounts/{account_id}/delete"} <= seen
+    assert "/accounts/{account_id}/locations/{location_id}/stop/{what}" in seen
 
 
 def test_every_form_works_without_scripts(site: Site, home: Home, browser: Browser) -> None:
@@ -1014,3 +1068,780 @@ def test_the_menu_is_only_for_the_administrator(site: Site, browser: Browser) ->
 def test_an_unknown_notice_shows_nothing(browser: Browser) -> None:
     page = browser.get("/accounts", params={"notice": HOSTILE})
     assert 'id="notice"' not in page.text and "alert(1)" not in part(page, "live")
+
+
+def test_the_attack_scan_notices_a_real_provider(site: Site, browser: Browser) -> None:
+    site.repo.add_household("Home")
+    assert not_simulated(browser.get("/accounts").text) == []
+    real = SimulatedConnector()
+    real.manifest = replace(real.manifest, id="example")
+    site.services.registry._connectors["example"] = real
+    assert not_simulated(browser.get("/accounts").text) == ["example"]
+
+
+# A provider that is switched off
+
+OFF = {
+    "en": (
+        "The provider is switched off",
+        "Not checked, because the provider is switched off: Old.",
+        "The check did not start: the provider of this account is switched off.",
+        "Switch the provider on again to check the account.",
+    ),
+    "ro": (
+        "Furnizorul este dezactivat",
+        "Neverificate, deoarece furnizorul este dezactivat: Old.",
+        "Verificarea nu a pornit: furnizorul acestui cont este dezactivat.",
+        "Activați din nou furnizorul pentru a verifica contul.",
+    ),
+}
+
+
+@pytest.mark.parametrize("language", sorted(OFF))
+@pytest.mark.parametrize(
+    "state", [AccountState.OK, AccountState.FAILING, AccountState.ACTION_REQUIRED]
+)
+def test_a_switched_off_provider_is_said_instead_of_asking_for_a_sign_in(
+    site: Site, home: Home, browser: Browser, language: str, state: AccountState
+) -> None:
+    flat = home.household()
+    account = home.account(flat, "Old", place("Main", OVERDUE), state=state, connector="gone")
+    said, reason, notice, step = OFF[language]
+    signin = f'href="/accounts/{account}/signin">{"Sign in" if language == "en" else "Conect"}'
+    for path in ("/", "/accounts", "/health"):
+        page = browser.get(f"{path}?lang={language}")
+        assert said in words(page)
+        assert signin not in page.text
+    overview = browser.get(f"/?lang={language}")
+    assert reason in part(overview, "reasons")
+    # What is owed stays in the totals.
+    assert "89" in part(overview, "totals")
+    assert step in words(browser.get(f"/health?lang={language}"))
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == "/?notice=check_off"
+    assert notice in part(browser.follow(answer), "notice")
+    assert len(home.repo.list_runs(account, 10)) == 1
+    assert home.repo.list_accounts()[0].state is state
+
+
+def test_a_refusal_of_a_switched_off_provider_asks_for_no_sign_in(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(home.household(), "Old", place("Main", OVERDUE), connector="gone")
+    run = home.repo.start_run(account, NOW)
+    home.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.BLOCKED, 0, NOW)
+    found = part(browser.get("/"), "reasons")
+    assert "switched off" in found and "sign in" not in found
+
+
+# The login limit, and checking during a refusal
+
+
+def signed_out(site: Site, home: Home, state: AccountState = AccountState.OK) -> str:
+    """An account whose next check has to sign in."""
+    account = home.account(home.household(), "Digi", place("Main", PAID), state=state)
+    site.services.vault.store(
+        account, "credentials", {"username": "demo", "password": "x", "scenario": "normal"}
+    )
+    return account
+
+
+def logins(site: Site) -> int:
+    connector = site.services.registry.get("simulated")
+    assert isinstance(connector, SimulatedConnector)
+    return connector.provider.logins
+
+
+def refused(site: Site, home: Home, account: str) -> None:
+    home.check(account, site.now, outcome=RunOutcome.FAILED, category=ErrorCategory.BLOCKED)
+    site.wait(minutes=20)
+
+
+def offered(page: httpx.Response) -> dict[str, str]:
+    """What the form of "Check anyway" sends."""
+    found = re.search(r'(?s)action="[^"]*/check/anyway".*?</form>', page.text)
+    assert found is not None, "the page does not offer to check anyway"
+    fields = dict(re.findall(r'name="(\w+)" value="([^"]*)"', found[0]))
+    return fields
+
+
+def anyway(browser: Browser, account: str, form: dict[str, str]) -> httpx.Response:
+    return browser.post(f"/accounts/{account}/check/anyway", **form)
+
+
+@pytest.mark.parametrize("target", ["/", "/accounts"])
+def test_check_now_during_a_refusal_sends_nothing_and_offers_to_check_anyway(
+    site: Site, home: Home, browser: Browser, target: str
+) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    answer = submit(browser, target, f"/accounts/{account}/check", next=target)
+    assert "notice=check_held" in answer.headers["location"]
+    site.settle()
+    assert logins(site) == 0 and len(site.repo.list_runs(account, 10)) == 2
+    page = browser.follow(answer)
+    # Six hours after the refusal at 10:00 in Bucharest.
+    assert "refused" in part(page, "notice") and "23 Dec 2026, 16:00" in part(page, "notice")
+    done = anyway(browser, account, offered(page))
+    assert done.headers["location"] == f"{target}?notice=check_started"
+    site.settle()
+    assert logins(site) == 1 and len(site.repo.list_runs(account, 10)) == 3
+    # The cooldown holds for it as for any other check.
+    again = anyway(browser, account, offered(page))
+    assert again.headers["location"] == f"{target}?notice=check_too_soon"
+    site.settle()
+    assert len(site.repo.list_runs(account, 10)) == 3
+
+
+def test_an_old_page_does_not_check_during_a_later_refusal(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    old = offered(browser.follow(submit(browser, "/", f"/accounts/{account}/check")))
+    refused(site, home, account)
+    answer = anyway(browser, account, old)
+    assert "notice=check_held" in answer.headers["location"]
+    site.settle()
+    assert logins(site) == 0
+    # The page now shows the later one, and that can be confirmed.
+    anyway(browser, account, offered(browser.follow(answer)))
+    site.settle()
+    assert logins(site) == 1
+
+
+def test_the_offer_goes_with_the_refusal(site: Site, home: Home, browser: Browser) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    site.wait(hours=6)
+    browser.sign_in()
+    page = browser.follow(answer)
+    assert "/check/anyway" not in page.text and 'id="notice"' not in page.text
+    for path in ("/?notice=check_held", "/?notice=check_held&about=x"):
+        assert "/check/anyway" not in browser.get(path).text
+
+
+def test_checking_anyway_needs_the_token(site: Site, home: Home, browser: Browser) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    form = offered(browser.follow(submit(browser, "/", f"/accounts/{account}/check")))
+    del form["csrf_token"]
+    assert anyway(browser, account, form).status_code == 403
+    assert browser.get(f"/accounts/{account}/check/anyway").status_code == 405
+    assert logins(site) == 0
+
+
+@pytest.mark.parametrize(
+    ("language", "said", "why"),
+    [
+        ("en", "Digi was not checked.", "at most 3 times"),
+        ("ro", "Digi nu a fost verificat.", "cel mult 3 ori"),
+    ],
+)
+def test_a_check_stopped_by_the_login_limit_says_from_when(
+    site: Site, home: Home, browser: Browser, language: str, said: str, why: str
+) -> None:
+    account = signed_out(site, home)
+    # Past the cooldown of the check that made the account.
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    submit(browser, "/", f"/accounts/{account}/check")
+    site.settle()
+    assert logins(site) == 0
+    for path, text in (
+        ("/", lambda page: part(page, "reasons")),
+        ("/bills", lambda page: part(page, "reasons")),
+        ("/accounts", words),
+        ("/health", words),
+    ):
+        found = text(browser.get(f"{path}?lang={language}"))
+        assert why in found and "10:31" in found, path
+    assert said in part(browser.get(f"/?lang={language}"), "reasons")
+
+
+def test_after_the_limit_a_stopped_check_still_counts_as_a_problem(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    run = home.repo.start_run(account, NOW)
+    home.repo.finish_run(run, RunOutcome.FAILED, ErrorCategory.LOGIN_LIMIT, 0, NOW)
+    assert "last check had problems: Digi" in part(browser.get("/"), "reasons")
+    assert "tried too often" in row(browser.get("/health"), "Problem")
+
+
+@pytest.mark.parametrize(
+    "state", [AccountState.FAILING, AccountState.ACTION_REQUIRED, AccountState.INVALID_CREDENTIALS]
+)
+def test_a_switched_off_account_that_failed_still_counts_as_a_problem(
+    home: Home, browser: Browser, state: AccountState
+) -> None:
+    home.account(home.household(), "Old", place("Main", OVERDUE), state=state, connector="gone")
+    found = part(browser.get("/"), "reasons")
+    assert "switched off" in found and "last check had problems: Old" in found
+
+
+COMBINED = {
+    "en": ("refused", "was not checked", "Signing in was tried too often", "at most 3 times"),
+    "ro": ("refuzat", "nu a fost verificat", "a fost încercată prea des", "cel mult 3 ori"),
+}
+
+
+@pytest.mark.parametrize("language", sorted(COMBINED))
+def test_a_refusal_and_the_limit_are_both_told_with_the_later_time(
+    site: Site, home: Home, browser: Browser, language: str
+) -> None:
+    refusal, unchecked, waiting, limit = COMBINED[language]
+    account = signed_out(site, home, AccountState.FAILING)
+    refused(site, home, account)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    held = browser.follow(submit(browser, "/", f"/accounts/{account}/check"))
+    anyway(browser, account, offered(held))
+    site.settle()
+    assert site.repo.list_runs(account, 1)[0].category == ErrorCategory.LOGIN_LIMIT
+
+    def told(path: str) -> str:
+        page = browser.get(f"{path}?lang={language}")
+        return part(page, "reasons") if path == "/" else words(page)
+
+    for path in ("/", "/accounts", "/health"):
+        found = told(path)
+        assert refusal in found and limit in found, path
+        # The limit ends at 10:35, the refusal holds until 16:00.
+        assert "16:00" in found and "10:35" not in found, path
+    assert unchecked in told("/")
+    # The limit is over, the refusal holds on.
+    site.wait(minutes=16)
+    for path in ("/", "/accounts", "/health"):
+        found = told(path)
+        # The overview names the next automatic check, which is not before the end.
+        moment = "24 " if path == "/" else "16:00"
+        assert refusal in found and moment in found, path
+        assert limit not in found and waiting not in found, path
+
+
+def test_check_now_works_at_the_promised_minute(site: Site, home: Home, browser: Browser) -> None:
+    account = signed_out(site, home)
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    site.wait(minutes=10)
+    submit(browser, "/", f"/accounts/{account}/check")
+    site.settle()
+    assert "from 23 Dec 2026, 10:31" in part(browser.get("/"), "reasons")
+    site.wait(minutes=5)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == "/?notice=check_started"
+    site.settle()
+    assert logins(site) == 1
+
+
+def test_the_promised_time_includes_the_wait_after_a_sign_in(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    site.wait(minutes=10)
+    home.repo.begin_sign_in(account, site.now)
+    home.check(account, site.now, outcome=RunOutcome.FAILED, category=ErrorCategory.LOGIN_LIMIT)
+    # The limit ends at 10:31, the cooldown of that sign-in at 10:41.
+    assert "10:41" in part(browser.get("/"), "reasons")
+
+
+def test_health_no_longer_says_to_wait_once_the_limit_is_over(home: Home, browser: Browser) -> None:
+    account = home.account(home.household(), "Digi", checked=None)
+    home.check(account, NOW, outcome=RunOutcome.FAILED, category=ErrorCategory.LOGIN_LIMIT)
+    problem = row(browser.get("/health"), "Problem")
+    assert problem.startswith("The last check sent no password")
+    assert "Wait" not in problem
+
+
+def test_checking_anyway_with_success_ends_the_refusal(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home)
+    refused(site, home, account)
+    held = browser.follow(submit(browser, "/", f"/accounts/{account}/check"))
+    anyway(browser, account, offered(held))
+    site.settle()
+    assert site.services.scheduler.held_until(account) is None
+    site.wait(minutes=16)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == "/?notice=check_started"
+    site.settle()
+
+
+@pytest.mark.parametrize(
+    ("language", "said"),
+    [
+        ("en", "You can check again from 23 Dec 2026, 10:31."),
+        ("ro", "Puteți verifica din nou de la 23 dec. 2026, 10:31."),
+    ],
+)
+def test_check_now_while_limited_says_from_when(
+    site: Site, home: Home, browser: Browser, language: str, said: str
+) -> None:
+    account = signed_out(site, home)
+    site.wait(minutes=16)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    submit(browser, "/", f"/accounts/{account}/check")
+    site.settle()
+    site.wait(minutes=1)
+    answer = submit(browser, "/", f"/accounts/{account}/check")
+    assert answer.headers["location"] == f"/?notice=check_limited&about={account}"
+    site.settle()
+    assert len(site.repo.list_runs(account, 10)) == 2
+    assert said in part(browser.get(f"{answer.headers['location']}&lang={language}"), "notice")
+    site.wait(minutes=14)
+    assert 'id="notice"' not in browser.get(answer.headers["location"]).text
+
+
+def test_check_anyway_while_limited_says_from_when(
+    site: Site, home: Home, browser: Browser
+) -> None:
+    account = signed_out(site, home, AccountState.FAILING)
+    refused(site, home, account)
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    form = offered(browser.follow(submit(browser, "/", f"/accounts/{account}/check")))
+    anyway(browser, account, form)
+    site.settle()
+    answer = anyway(browser, account, form)
+    assert answer.headers["location"] == f"/?notice=check_limited&about={account}"
+    assert "10:35" in part(browser.follow(answer), "notice")
+    for about in ("", "&about=x"):
+        assert 'id="notice"' not in browser.get(f"/?notice=check_limited{about}").text
+
+
+# Addresses and balances the owner no longer wants counted
+
+HOUR = timedelta(hours=1)
+NEW_ID = place("Flat", OVERDUE)
+
+
+def gone(home: Home, *old: BillFacts, balance: Money | None = None) -> tuple[str, str]:
+    """An account with an address that the latest check no longer reported."""
+    account = home.account(
+        home.household(),
+        "Digi",
+        place("Gone", *(old or (THIS_MONTH, UNKNOWN)), balance=balance),
+        checked=NOW - 2 * HOUR,
+    )
+    home.check(account, NOW - HOUR, NEW_ID)
+    return account, home.location(account, "Gone")
+
+
+def stop_page(account: str, location: str, what: str = "location") -> str:
+    return f"/accounts/{account}/locations/{location}/stop/{what}"
+
+
+def stop_form(browser: Browser, path: str) -> dict[str, str]:
+    page = browser.get(path)
+    assert page.status_code == 200, path
+    return dict(re.findall(r'name="(shown|csrf_token)" value="([^"]*)"', page.text))
+
+
+def test_stop_counting_is_offered_only_for_what_the_provider_dropped(
+    home: Home, browser: Browser
+) -> None:
+    account, location = gone(home)
+    page = browser.get("/accounts")
+    assert f'href="{stop_page(account, location)}"' in page.text
+    kept = home.location(account, "Flat")
+    assert stop_page(account, kept) not in page.text
+    assert stop_page(account, location, "balance") not in page.text
+    refused = browser.get(stop_page(account, kept))
+    assert refused.headers["location"] == "/accounts?notice=dismiss_refused"
+    answer = submit(browser, "/settings", stop_page(account, kept), shown="")
+    assert answer.headers["location"] == "/accounts?notice=dismiss_refused"
+    assert home.repo.list_locations(account)[0].dismissed is None
+
+
+def test_an_old_address_is_dismissed_after_a_confirmation_and_counted_again(
+    home: Home, browser: Browser
+) -> None:
+    account, location = gone(home)
+    asked = browser.get(stop_page(account, location))
+    assert "1,234.56 RON" in words(asked)
+    assert "amount that is not known" in words(asked)
+    assert "Gone Street" in words(asked)
+    assert "Total due now 1,323.56 RON" in part(browser.get("/"), "totals")
+
+    path = stop_page(account, location)
+    answer = browser.post(path, **stop_form(browser, path))
+    assert answer.headers["location"] == "/accounts?notice=dismissed"
+    assert "no longer counted" in part(browser.follow(answer), "notice")
+    overview = browser.get("/")
+    totals = part(overview, "totals")
+    assert "Total due now 89.00 RON" in totals and "Data complete" in totals
+    assert "unknown" not in totals
+    left_out = part(overview, "home-not-counted")
+    assert "Gone Street" in left_out and "Not counted" in left_out and "Count again" in left_out
+    assert "Gone Street" not in part(overview, "home-overdue")
+    assert "Not counted" in part(browser.get("/bills?month=2026-12"), "bills")
+    listed = browser.get("/accounts")
+    assert stop_page(account, location) not in listed.text
+    assert "Not counted" in words(listed)
+
+    path = f"/accounts/{account}/locations/{location}/count"
+    answer = submit(browser, "/", path, next="/")
+    assert answer.headers["location"] == "/?notice=counted_again"
+    assert "1,323.56 RON" in part(browser.follow(answer), "totals")
+
+
+def test_what_changed_since_the_confirmation_is_shown_again(home: Home, browser: Browser) -> None:
+    account, location = gone(home)
+    form = stop_form(browser, stop_page(account, location))
+    raised = bill("now", date(2026, 12, 28), ron(200000))
+    home.check(account, NOW, place("Gone", raised), outcome=RunOutcome.PARTIAL)
+    home.check(account, NOW + timedelta(seconds=30), NEW_ID)
+    home.site.wait(minutes=1)
+    answer = browser.post(stop_page(account, location), **form)
+    assert answer.status_code == 409
+    assert "2,000.00 RON" in words(answer) and "has changed" in words(answer)
+    assert home.repo.list_locations(account)[1].dismissed is None
+    again = dict(re.findall(r'name="(shown|csrf_token)" value="([^"]*)"', answer.text))
+    assert browser.post(stop_page(account, location), **again).status_code == 303
+
+
+def test_a_balance_is_dismissed_after_a_confirmation(home: Home, browser: Browser) -> None:
+    account = home.account(
+        home.household(),
+        "Digi",
+        place("Main", OVERDUE, UNKNOWN, balance=ron(50000)),
+        checked=NOW - 2 * HOUR,
+    )
+    home.check(account, NOW - HOUR, place("Main", OVERDUE, UNKNOWN))
+    location = home.location(account, "Main")
+    path = stop_page(account, location, "balance")
+    assert f'href="{path}"' in browser.get("/accounts").text
+    asked = words(browser.get(path))
+    assert "500.00 RON" in asked and "89.00 RON" in asked and "not known" in asked
+    answer = browser.post(path, **stop_form(browser, path))
+    assert answer.headers["location"] == "/accounts?notice=dismissed"
+    overview = browser.get("/")
+    assert "89.00 RON" in part(overview, "totals") and "500.00" not in part(overview, "totals")
+    left_out = part(overview, "home-not-counted")
+    assert "500.00 RON" in left_out and "Count again" in left_out
+
+
+@pytest.mark.parametrize("language", ["en", "ro"])
+def test_the_confirmation_is_in_both_languages(home: Home, browser: Browser, language: str) -> None:
+    account, location = gone(home, balance=ron(700))
+    page = browser.get(f"{stop_page(account, location)}?lang={language}")
+    assert f'<html lang="{language}">' in page.text
+    assert ("1,234.56 RON" if language == "en" else "1.234,56 RON") in words(page)
+
+
+def test_dismissing_needs_the_token_and_things_that_exist(home: Home, browser: Browser) -> None:
+    account, location = gone(home)
+    other = home.account(home.household("Else"), "Other", place("Other", UPCOMING))
+    foreign = home.location(other, "Other")
+    for path in (stop_page(account, location), f"/accounts/{account}/locations/{location}/count"):
+        assert browser.post(path, shown="").status_code == 403
+    for path in (
+        stop_page("x", location),
+        stop_page(account, "x"),
+        stop_page(account, foreign),
+        stop_page(account, location, "bills"),
+    ):
+        assert browser.get(path).status_code == 404, path
+        assert submit(browser, "/settings", path, shown="").status_code == 404, path
+    unknown = (f"{account}/locations/x", f"x/locations/{location}")
+    for path in (f"/accounts/{ids}/count" for ids in unknown):
+        assert submit(browser, "/settings", path).status_code == 404, path
+
+
+def test_an_address_left_without_anything_by_a_dismissal_says_why(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Main", balance=ron(500)), checked=NOW - 2 * HOUR
+    )
+    home.check(account, NOW - HOUR, place("Main"))
+    path = stop_page(account, home.location(account, "Main"), "balance")
+    browser.post(path, **stop_form(browser, path))
+    reasons = part(browser.get("/"), "reasons")
+    assert "its balance is not counted" in reasons and "neither bills nor" not in reasons
+
+
+def test_a_bill_that_is_not_counted_asks_for_no_attention(home: Home, browser: Browser) -> None:
+    late = place("Gone", bill("left", date(2026, 12, 15), ron(5500)))
+    account = home.account(home.household(), "Digi", late, checked=NOW - 3 * HOUR)
+    # The address was last reported without the bill, and then not at all.
+    home.check(account, NOW - 2 * HOUR, place("Gone"))
+    home.check(account, NOW - HOUR, NEW_ID)
+    location = home.location(account, "Gone")
+    before = part(browser.get("/bills?month=2026-12"), f"bill-{home.bill('left')}")
+    assert "Overdue" in before and "please check" in before
+    path = stop_page(account, location)
+    browser.post(path, **stop_form(browser, path))
+    after = part(browser.get("/bills?month=2026-12"), f"bill-{home.bill('left')}")
+    assert "Not counted" in after and "55.00 RON" in after
+    assert "Overdue" not in after and "please check" not in after
+
+
+def test_the_confirmation_names_a_balance_that_is_not_what_counts(
+    home: Home, browser: Browser
+) -> None:
+    account, location = gone(home, OVERDUE, balance=ron(90000))
+    asked = words(browser.get(stop_page(account, location)))
+    assert "89.00 RON" in asked
+    assert "last balance" in asked and "900.00 RON" in asked and "23 Dec 2026" in asked
+
+
+def test_a_balance_that_is_what_counts_is_not_named_twice(home: Home, browser: Browser) -> None:
+    account, location = gone(home, OVERDUE, balance=ron(8900))
+    assert "last balance" not in words(browser.get(stop_page(account, location)))
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+@pytest.mark.parametrize("given", [ron(95000), ron(90000)], ids=["changed", "given-again"])
+def test_a_balance_given_since_the_confirmation_needs_another_look(
+    home: Home, browser: Browser, what: str, given: Money
+) -> None:
+    old = place("Gone", OVERDUE, balance=ron(90000))
+    account = home.account(home.household(), "Digi", old, checked=NOW - 3 * HOUR)
+    home.check(account, NOW - 2 * HOUR, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW - HOUR, NEW_ID)
+    location = home.location(account, "Gone")
+    path = stop_page(account, location, what)
+    form = stop_form(browser, path)
+    # Given once more, and then left out again in the same ways.
+    again = place("Gone", OVERDUE, balance=given)
+    home.check(account, NOW, again, outcome=RunOutcome.PARTIAL)
+    home.check(account, NOW + HOUR / 60, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW + HOUR / 30, NEW_ID)
+    home.site.wait(minutes=5)
+    answer = browser.post(path, **form)
+    assert answer.status_code == 409
+    assert home.repo.list_locations(account)[1].dismissed is None
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+@pytest.mark.parametrize("language", ["en", "ro"])
+def test_the_confirmation_says_that_it_may_still_be_owed(
+    home: Home, browser: Browser, what: str, language: str
+) -> None:
+    old = place("Gone", OVERDUE, balance=ron(90000))
+    account = home.account(home.household(), "Digi", old, checked=NOW - 3 * HOUR)
+    home.check(account, NOW - 2 * HOUR, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW - HOUR, NEW_ID)
+    path = stop_page(account, home.location(account, "Gone"), what)
+    text = words(browser.get(f"{path}?lang={language}"))
+    said = {
+        "en": ("Nothing changes at the provider", "may still be owed", "check with the provider"),
+        "ro": ("La furnizor nu se schimbă nimic", "poate fi încă datorat", "la furnizor"),
+    }[language]
+    assert all(part in text for part in said), text
+    if what == "location":
+        when = {"en": ("left it", "new entry"), "ro": ("v-ați mutat", "intrare nouă")}[language]
+        assert all(part in text for part in when), text
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+def test_a_second_click_is_answered_like_the_first(home: Home, browser: Browser, what: str) -> None:
+    old = place("Gone", OVERDUE, balance=ron(90000))
+    account = home.account(home.household(), "Digi", old, checked=NOW - 3 * HOUR)
+    home.check(account, NOW - 2 * HOUR, place("Gone", OVERDUE), NEW_ID)
+    home.check(account, NOW - HOUR, NEW_ID)
+    path = stop_page(account, home.location(account, "Gone"), what)
+    form = stop_form(browser, path)
+    for _ in range(2):
+        answer = browser.post(path, **form)
+        assert answer.headers["location"] == "/accounts?notice=dismissed"
+
+
+def test_a_dismissed_address_shows_the_amount_left_out(home: Home, browser: Browser) -> None:
+    account, location = gone(home)
+    path = stop_page(account, location)
+    browser.post(path, **stop_form(browser, path))
+    left_out = part(browser.get("/"), "home-not-counted")
+    assert "Not counted: 1,234.56 RON" in left_out
+    assert "an amount that is not known" in left_out
+    assert "1,234.56 RON" in words(browser.get("/accounts"))
+
+
+def test_dismissing_the_only_thing_known_says_what_is_left(home: Home, browser: Browser) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Main", balance=ron(500)), checked=NOW - 2 * HOUR
+    )
+    home.check(account, NOW - HOUR, place("Main"))
+    path = stop_page(account, home.location(account, "Main"), "balance")
+    asked = words(browser.get(path))
+    assert "Nothing is left to count" in asked and "show as unknown" in asked
+    assert "will still count" not in asked
+    browser.post(path, **stop_form(browser, path))
+    totals = part(browser.get("/"), "totals")
+    assert "Nothing to pay" not in totals and "Unknown" in totals
+
+
+def test_the_reason_about_a_dropped_address_leads_to_the_action(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Gone", OVERDUE), checked=NOW - timedelta(days=3)
+    )
+    home.check(account, NOW - HOUR, NEW_ID)
+    reasons = part_html(browser.get("/"), "reasons").partition("</ul>")[0]
+    [line] = [item for item in reasons.split("<li>") if "no longer reported" in item]
+    assert 'href="/accounts"' in line
+    assert reasons.count("href=") == 1
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_the_reason_about_a_high_balance_leads_to_the_action_if_there_is_one(
+    home: Home, browser: Browser, kept: bool
+) -> None:
+    given = place("Main", OVERDUE, balance=ron(50000))
+    account = home.account(home.household(), "Digi", given, checked=NOW - 2 * HOUR)
+    home.check(account, NOW - HOUR, place("Main", OVERDUE) if kept else given)
+    reasons = part_html(browser.get("/"), "reasons").partition("</ul>")[0]
+    [line] = [item for item in reasons.split("<li>") if "higher than the known bills" in item]
+    # Only a balance that the latest report left out can be dropped.
+    assert ('href="/accounts"' in line) is kept
+
+
+@pytest.mark.parametrize(
+    ("language", "said"),
+    [
+        ("en", ("complete check that no longer found it", "try again after the next one")),
+        ("ro", ("verificare completă care nu a mai găsit-o", "după următoarea")),
+    ],
+)
+def test_a_refusal_to_stop_counting_says_when_it_is_possible(
+    home: Home, browser: Browser, language: str, said: tuple[str, str]
+) -> None:
+    account, _ = gone(home)
+    refused = browser.get(stop_page(account, home.location(account, "Flat")))
+    text = part(browser.get(f"{refused.headers['location']}&lang={language}"), "notice")
+    assert all(item in text for item in said), text
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [(RunOutcome.INTERRUPTED,), (RunOutcome.RUNNING,), (RunOutcome.INTERRUPTED, RunOutcome.FAILED)],
+    ids=["interrupted", "running", "interrupted, then failed"],
+)
+@pytest.mark.parametrize(
+    ("language", "said"),
+    [
+        ("en", "A recent check was interrupted or is still running, so this address cannot be"),
+        ("ro", "O verificare recentă a fost întreruptă sau este încă în curs, așa că adresa"),
+    ],
+)
+def test_the_accounts_page_says_why_an_address_cannot_be_left_out_yet(
+    home: Home, browser: Browser, outcomes: tuple[RunOutcome, ...], language: str, said: str
+) -> None:
+    account, location = gone(home)
+    assert said not in words(browser.get(f"/accounts?lang={language}"))
+    for outcome in outcomes:
+        run = home.repo.start_run(account, NOW)
+        if outcome is not RunOutcome.RUNNING:
+            home.repo.finish_run(run, outcome, None, 0, NOW)
+    page = browser.get(f"/accounts?lang={language}")
+    assert words(page).count(said) == 1  # for the address that was not found only
+    assert stop_page(account, location) not in page.text
+    home.check(account, NOW, NEW_ID)
+    page = browser.get(f"/accounts?lang={language}")
+    assert said not in words(page) and stop_page(account, location) in page.text
+
+
+def test_the_romanian_confirmation_says_the_address_will_be_unknown(
+    home: Home, browser: Browser
+) -> None:
+    account = home.account(
+        home.household(), "Digi", place("Main", balance=ron(500)), checked=NOW - 2 * HOUR
+    )
+    home.check(account, NOW - HOUR, place("Main"))
+    path = stop_page(account, home.location(account, "Main"), "balance")
+    asked = words(browser.get(f"{path}?lang=ro"))
+    assert "Situația ei va apărea apoi ca necunoscută, nu ca plătită." in asked
+
+
+# A check that did not read everything
+
+
+SHORT_EN = "could not read everything, so something may be missing"
+SHORT_RO = "nu a putut citi totul, așa că poate lipsi ceva"
+IF_IT_LASTS = {
+    "en": "If this lasts, compare with the provider's own site or app.",
+    "ro": "Dacă situația persistă, comparați cu site-ul sau aplicația furnizorului.",
+}
+
+
+def part_read(home: Home, *facts: LocationFacts, connector: str = "simulated") -> str:
+    """An account that owes nothing as far as is known, after a check that missed something."""
+    account = home.account(home.household(), "Engie", *facts, connector=connector)
+    home.check(account, NOW, *facts, outcome=RunOutcome.PARTIAL)
+    return account
+
+
+@pytest.mark.parametrize(
+    ("language", "reason", "forbidden", "badge"),
+    [
+        ("en", SHORT_EN, ("Nothing to pay", "None", "Data complete"), "Data incomplete"),
+        ("ro", SHORT_RO, ("Nimic de plată", "Date complete"), "Date incomplete"),
+    ],
+)
+def test_after_a_partial_check_nothing_is_said_to_be_nothing(
+    home: Home,
+    browser: Browser,
+    language: str,
+    reason: str,
+    forbidden: tuple[str, ...],
+    badge: str,
+) -> None:
+    part_read(home, place("Main", PAID, balance=ron(0)))
+    page = browser.get(f"/?lang={language}")
+    totals = part(page, "totals")
+    assert badge in totals
+    for text in forbidden:
+        assert text not in totals
+    found = part(page, "reasons")
+    assert reason in found and IF_IT_LASTS[language] in found
+
+
+@pytest.mark.parametrize("outcome", [RunOutcome.FAILED, RunOutcome.INTERRUPTED])
+def test_the_reason_stays_until_a_check_succeeds(
+    home: Home, browser: Browser, outcome: RunOutcome
+) -> None:
+    facts = place("Main", balance=ron(0))
+    account = part_read(home, facts)
+    home.check(account, NOW, outcome=outcome)
+    assert SHORT_EN in part(browser.get("/"), "reasons")
+    home.check(account, NOW, facts)
+    page = browser.get("/")
+    assert SHORT_EN not in words(page)
+    assert "Nothing to pay" in part(page, "totals")
+
+
+def test_partial_checks_for_two_days_show_both_the_age_and_what_is_missing(
+    home: Home, browser: Browser
+) -> None:
+    facts = place("Main", balance=ron(0))
+    account = home.account(home.household(), "Engie", facts, checked=NOW - timedelta(hours=49))
+    home.check(account, NOW, facts, outcome=RunOutcome.PARTIAL)
+    page = browser.get("/")
+    assert "Data incomplete" in part(page, "totals")
+    found = part(page, "reasons")
+    assert "Engie has old data" in found and SHORT_EN in found
+
+
+def test_a_partial_account_that_is_switched_off_says_both(home: Home, browser: Browser) -> None:
+    part_read(home, place("Main", balance=ron(0)), connector="gone")
+    page = browser.get("/")
+    found = part(page, "reasons")
+    assert "switched off" in found and SHORT_EN in found
+    assert "Nothing to pay" not in part(page, "totals")
+
+
+def test_a_mismatch_beside_a_partial_check_names_no_nothing(home: Home, browser: Browser) -> None:
+    part_read(home, place("Main", balance=ron(500)), place("Other", PAID, balance=ron(700)))
+    warning = part(browser.get("/"), "mismatch")
+    assert "None known" in warning and "None" not in warning.replace("None known", "")

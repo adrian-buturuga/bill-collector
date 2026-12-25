@@ -27,7 +27,7 @@ from keyring.backends.chainer import ChainerBackend
 
 from bill_collector.config import Settings
 from bill_collector.files import give_name
-from bill_collector.storage.repo import VAULT_MARKER, Repo, SecretKind
+from bill_collector.storage.repo import DATABASE_ID, VAULT_MARKER, Repo, SecretKind
 
 _log = logging.getLogger(__name__)
 
@@ -508,6 +508,34 @@ def _first_key(repo: Repo, service: str) -> bytes:
     key = generate_key()
     _write_entry(service, key)
     return key
+
+
+def check_key(settings: Settings, repo: Repo) -> None:
+    """Raise :class:`VaultError` unless the key in use opens the database.
+
+    Only reads: no key is made, moved or deleted, and nothing is written to the database. A
+    database without saved secrets needs no key yet.
+    """
+    marker = repo.get_meta(VAULT_MARKER)
+    if marker is None:
+        if repo.list_secrets():
+            raise VaultError("the database has secrets but nothing to check the key against")
+        return
+    if settings.key_file is not None:
+        if not _opens(_cipher(read_key_file(settings.key_file)), marker):
+            raise VaultError("the key does not match the database")
+        return
+    database_id = repo.get_meta(DATABASE_ID)
+    if database_id is None:
+        raise VaultError(
+            "the database was not used with the system keychain before; "
+            "set BILL_COLLECTOR_KEY_FILE to its key file"
+        )
+    name = database_id.decode()
+    # Everywhere that load_or_create_key would look.
+    services = (f"{_CURRENT}:{name}", f"{_PENDING}:{name}", *_copies(name))
+    if all(_matching_key(service, marker) is None for service in services):
+        raise VaultError("the system keychain has no key that matches the database")
 
 
 def load_or_create_key(settings: Settings, repo: Repo) -> bytes:

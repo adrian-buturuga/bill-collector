@@ -16,10 +16,18 @@ from sqlalchemy import Engine
 
 from bill_collector import vault
 from bill_collector.config import Settings
-from bill_collector.storage.repo import Account, NotFoundError, Repo, SecretKind, open_database
+from bill_collector.storage.repo import (
+    VAULT_MARKER,
+    Account,
+    NotFoundError,
+    Repo,
+    SecretKind,
+    open_database,
+)
 from bill_collector.vault import (
     Vault,
     VaultError,
+    check_key,
     decode_key,
     encode_key,
     generate_key,
@@ -86,7 +94,7 @@ def settings(data_dir: Path) -> Settings:
 @pytest.fixture
 def accounts(repo: Repo) -> list[Account]:
     home = repo.add_household("Home")
-    return [repo.add_account(home.id, "simulated", name, {}) for name in ("A", "B")]
+    return [repo.add_account(home.id, "simulated", name) for name in ("A", "B")]
 
 
 @pytest.fixture
@@ -950,7 +958,7 @@ def test_databases_of_one_user_rotate_independently(
     try:
         other = Repo(engine)
         home = other.add_household("Home")
-        other_account = other.add_account(home.id, "simulated", "A", {}).id
+        other_account = other.add_account(home.id, "simulated", "A").id
         other_key = load_or_create_key(settings, other)
         Vault(other, other_key, clock).store(other_account, "credentials", VALUE)
         assert other_key != old_key
@@ -994,7 +1002,7 @@ def test_fresh_key_after_a_reset(
 
 def test_a_sign_in_is_stored_as_a_whole(repo: Repo) -> None:
     home = repo.add_household("Home")
-    account = repo.add_account(home.id, "simulated", "Main", {})
+    account = repo.add_account(home.id, "simulated", "Main")
     vault = Vault(repo, KEY, clock)
     vault.store_sign_in(account.id, {"password": HIDDEN}, {"token": "t"})
     assert vault.load(account.id, "credentials") == {"password": HIDDEN}
@@ -1002,3 +1010,62 @@ def test_a_sign_in_is_stored_as_a_whole(repo: Repo) -> None:
     with pytest.raises(VaultError):
         vault.store_sign_in(account.id, {"password": "other"}, {"token": object()})
     assert vault.load(account.id, "credentials") == {"password": HIDDEN}
+
+
+# Looking without changing
+
+
+def assert_only_read(settings: Settings, repo: Repo, keychain: Keychain, opens: bool) -> None:
+    before = dict(keychain), repo.get_meta(VAULT_MARKER), repo.get_meta("database-id")
+    if opens:
+        check_key(settings, repo)
+    else:
+        with pytest.raises(VaultError) as caught:
+            check_key(settings, repo)
+        assert_reveals_nothing(caught.value)
+    assert (dict(keychain), repo.get_meta(VAULT_MARKER), repo.get_meta("database-id")) == before
+
+
+def test_nothing_saved_needs_no_key(settings: Settings, repo: Repo, keychain: Keychain) -> None:
+    assert_only_read(settings, repo, keychain, opens=True)
+    assert not keychain
+
+
+def test_saved_secrets_without_a_marker_open_with_no_key(
+    settings: Settings, repo: Repo, account_id: str, keychain: Keychain
+) -> None:
+    repo.put_secret(account_id, "credentials", b"sealed", clock())
+    assert_only_read(settings, repo, keychain, opens=False)
+
+
+@pytest.mark.parametrize("where", ["current", "pending", "a copy", "gone"])
+def test_looking_for_the_key_in_the_keychain(
+    settings: Settings, repo: Repo, keychain: Keychain, where: str
+) -> None:
+    Vault(repo, load_or_create_key(settings, repo), clock)
+    service, user = main_entry(repo)
+    key = keychain.pop((service, user))
+    keychain[service, user] = encode_key(OTHER_KEY)
+    if where == "current":
+        keychain[service, user] = key
+    elif where == "pending":
+        keychain[pending_entry(repo)] = key
+    elif where == "a copy":
+        keychain[f"master-key@{service}", user] = key
+    assert_only_read(settings, repo, keychain, opens=where != "gone")
+
+
+def test_a_database_that_never_used_the_keychain(
+    settings: Settings, repo: Repo, keychain: Keychain
+) -> None:
+    Vault(repo, KEY, clock)
+    assert_only_read(settings, repo, keychain, opens=False)
+
+
+@pytest.mark.parametrize("key", [KEY, OTHER_KEY])
+def test_looking_at_the_key_file(
+    settings: Settings, repo: Repo, tmp_path: Path, keychain: Keychain, key: bytes
+) -> None:
+    Vault(repo, KEY, clock)
+    path = write_key_file(tmp_path / "key", encode_key(key).encode())
+    assert_only_read(with_key_file(settings, path), repo, keychain, opens=key == KEY)

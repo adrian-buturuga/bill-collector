@@ -2,11 +2,11 @@
 
 A test class for a connector subclasses :class:`ConnectorContract` and supplies the
 connector, its credentials and the provider's responses. The suite supplies the failures
-that look the same everywhere: 429, 5xx and an unexpected page.
+that look the same everywhere: 429, 5xx, an unexpected page and a bot page.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
@@ -30,6 +30,8 @@ from bill_collector.logs import SafeLogger
 
 NOW = datetime(2026, 3, 15, 12, tzinfo=UTC)
 Handler = Callable[[httpx.Request], httpx.Response]
+type Start[T] = Callable[[], tuple["Harness", Callable[[], T]]]
+"""Makes a fresh harness and the operation to run on it."""
 
 
 class Harness:
@@ -91,6 +93,10 @@ def empty_object(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={})
 
 
+def blocked_page(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, html="<html><body>Incapsula incident</body></html>")
+
+
 FAILURES = [
     pytest.param(rate_limited, ErrorCategory.RATE_LIMITED, id="429"),
     pytest.param(server_error, ErrorCategory.PROVIDER_UNAVAILABLE, id="5xx"),
@@ -103,6 +109,30 @@ def _broken_request(harness: Harness, number: int, failing: Handler) -> Handler:
     """The harness's responses, except to its ``number``-th request."""
     working = harness.handler
     return lambda request: (failing if len(harness.requests) == number else working)(request)
+
+
+def _break_each_request[T](
+    start: Start[T], failing: Callable[[Connector, httpx.Request], httpx.Response]
+) -> tuple[T, Iterator[tuple[int, Callable[[], T]]]]:
+    """Run an operation whole, then again for each of its requests, with that one ``failing``.
+
+    Returns the whole result, and the position and operation of each broken run.
+    """
+    harness, action = start()
+    before = len(harness.requests)
+    whole = action()
+    count = len(harness.requests) - before
+    assert count
+
+    def broken() -> Iterator[tuple[int, Callable[[], T]]]:
+        for position in range(1, count + 1):
+            harness, action = start()
+            number = len(harness.requests) + position
+            answer = partial(failing, harness.connector)
+            harness.handler = _broken_request(harness, number, answer)
+            yield position, action
+
+    return whole, broken()
 
 
 class ConnectorContract:
@@ -158,6 +188,10 @@ class ConnectorContract:
 
     def _refresh(self, harness: Harness, session: Session) -> Session:
         return harness.run(lambda ctx: harness.connector.refresh(ctx, session))
+
+    def _fetching(self) -> tuple[Harness, Callable[[], Snapshot]]:
+        harness, session = self._signed_in()
+        return harness, partial(self._fetch, harness, session)
 
     def _require_refresh(self) -> None:
         if not self.supports_refresh:
@@ -220,20 +254,10 @@ class ConnectorContract:
         out every location that could not be read in full. Retrying is the application's job,
         so a connector does not ask again by itself.
         """
-        harness, session = self._signed_in()
-        before = len(harness.requests)
-        whole = self._fetch(harness, session)
-        count = len(harness.requests) - before
-        assert count
-        for position in range(1, count + 1):
-            harness, session = self._signed_in()
-            harness.handler = _broken_request(
-                harness,
-                len(harness.requests) + position,
-                partial(failing, harness.connector),
-            )
+        whole, broken = _break_each_request(self._fetching, failing)
+        for position, fetch in broken:
             try:
-                snapshot = self._fetch(harness, session)
+                snapshot = fetch()
             except (ConnectorError, SessionExpired) as error:
                 assert expected(error), f"request {position} of the fetch"
             else:
@@ -252,6 +276,34 @@ class ConnectorContract:
         self._break_each_fetch_request(
             self.respond_expired, lambda error: isinstance(error, SessionExpired)
         )
+
+    def _assert_blocked_at_every_request[T](self, start: Start[T]) -> None:
+        """Answer one request of an operation at a time with a bot page."""
+        _, broken = _break_each_request(start, lambda connector, request: blocked_page(request))
+        for position, action in broken:
+            with pytest.raises(ConnectorError) as caught:
+                action()
+            assert caught.value.category is ErrorCategory.BLOCKED, f"request {position}"
+
+    def test_bot_page_while_signing_in(self) -> None:
+        def start() -> tuple[Harness, Callable[[], object]]:
+            harness = self._harness()
+            sign_in = partial(self.sign_in, harness.connector, credentials=self.credentials())
+            return harness, lambda: harness.run(lambda ctx: sign_in(ctx=ctx))
+
+        self._assert_blocked_at_every_request(start)
+
+    def test_bot_page_while_refreshing(self) -> None:
+        self._require_refresh()
+
+        def start() -> tuple[Harness, Callable[[], object]]:
+            harness, session = self._signed_in()
+            return harness, partial(self._refresh, harness, session)
+
+        self._assert_blocked_at_every_request(start)
+
+    def test_bot_page_while_fetching(self) -> None:
+        self._assert_blocked_at_every_request(self._fetching)
 
     def _assert_saved_in_time(self, harness: Harness, first: int, rotates: bool) -> list[str]:
         """Every token handed out from request ``first`` on was saved before the next one."""

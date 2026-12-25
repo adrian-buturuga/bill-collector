@@ -8,19 +8,25 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import time
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum, auto
+from functools import partial
+from itertools import count
 from pathlib import Path
 from typing import Any, Literal
 
 from alembic import command
 from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import (
     URL,
     ColumnClause,
@@ -34,7 +40,9 @@ from sqlalchemy import (
     case,
     delete,
     func,
+    literal,
     literal_column,
+    not_,
     or_,
     select,
     update,
@@ -45,8 +53,11 @@ from sqlalchemy.sql.dml import Delete, Update
 
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
+from bill_collector.storage.backup import BackupError, back_up
 from bill_collector.storage.engine import IMMEDIATE, sqlite_engine
+from bill_collector.storage.schema import migration_config as migration_config
 from bill_collector.storage.tables import (
+    UTCDateTime,
     account,
     admin,
     bill,
@@ -68,6 +79,7 @@ VAULT_MARKER = "vault-marker"
 DATABASE_ID = "database-id"
 
 SecretKind = Literal["credentials", "session"]
+Dismissed = Literal["location", "balance"]
 
 
 class AccountState(StrEnum):
@@ -102,6 +114,14 @@ class HouseholdInUseError(ValueError):
     """A household cannot be deleted while something belongs to it."""
 
 
+class UpgradeBackupError(Exception):
+    """The database could not be copied, so it was not upgraded."""
+
+
+class NewerDatabaseError(Exception):
+    """A database of a later version, which this one cannot open."""
+
+
 @dataclass(frozen=True, slots=True)
 class Household:
     """A group of accounts and locations whose bills are totalled together."""
@@ -123,7 +143,6 @@ class Account:
     household_id: str
     connector: str
     label: str
-    settings: dict[str, str] = field(repr=False)
     state: AccountState
     last_sign_in_at: datetime | None = None
 
@@ -134,7 +153,8 @@ class Location:
 
     ``balance_at`` is when the provider last reported the location, with a balance or not.
     Bills of that report have the same ``last_seen``. ``balance`` is the last one given, at
-    ``balance_given_at``, which is earlier if the latest report left it out.
+    ``balance_given_at``, which is earlier if the latest report left it out. A kept balance is
+    lowered when a bill that it included moves to another location.
     """
 
     id: str
@@ -146,6 +166,7 @@ class Location:
     balance: Money | None
     balance_at: datetime | None
     balance_given_at: datetime | None
+    dismissed: Dismissed | None = None
 
     @property
     def balance_from(self) -> datetime | None:
@@ -176,6 +197,7 @@ class Bill:
     first_seen: datetime
     last_seen: datetime
     manual_paid_at: datetime | None
+    total_changed_at: datetime | None = None
 
     @property
     def remaining_from(self) -> datetime | None:
@@ -251,6 +273,12 @@ class Records:
     last_category: dict[str, str | None]
     # Accounts being checked right now.
     running: frozenset[str]
+    # Accounts for which a check did not read everything, and no later one has succeeded.
+    partial: frozenset[str]
+    # Per account: when its last OK run started, unless the clock was set back since then.
+    full_reports: dict[str, datetime]
+    # The same if a later run that is open or was interrupted did not count against it.
+    held_reports: dict[str, datetime]
 
 
 def _new_id() -> str:
@@ -334,6 +362,72 @@ def _last_runs(connection: Connection, *outcomes: RunOutcome) -> Sequence[RowMap
     return connection.execute(select(check_run).where(rowid.in_(newest))).mappings().all()
 
 
+def _full_reports(
+    connection: Connection, runs: Sequence[RowMapping], *, unfinished_count: bool = True
+) -> dict[str, datetime]:
+    """When these OK runs started, except where the clock was, or may have been, set back.
+
+    Set back during the run, or during or before a later one, which would date what that one
+    saved too early. A later run that is still open or was interrupted has no end that tells,
+    so it counts against the run unless ``unfinished_count`` is false.
+    """
+    later = check_run.alias("later")
+    rowid: ColumnClause[int] = literal_column("check_run.rowid")
+    later_rowid: ColumnClause[int] = literal_column("later.rowid")
+    reasons = [
+        later.c.started_at < check_run.c.started_at,
+        later.c.finished_at < later.c.started_at,
+        later.c.finished_at < check_run.c.started_at,
+    ]
+    if unfinished_count:
+        reasons.append(later.c.outcome.in_((RunOutcome.RUNNING, RunOutcome.INTERRUPTED)))
+    doubtful = (
+        select(later.c.id)
+        .where(
+            later.c.account_id == check_run.c.account_id,
+            later_rowid > rowid,
+            or_(*reasons),
+        )
+        .exists()
+    )
+    query = select(check_run.c.id).where(check_run.c.id.in_([run["id"] for run in runs]), ~doubtful)
+    held = set(connection.execute(query).scalars())
+    return {
+        run["account_id"]: run["started_at"]
+        for run in runs
+        if run["id"] in held and run["finished_at"] >= run["started_at"]
+    }
+
+
+def _read_records(connection: Connection) -> Records:
+    def rows(query: Select[Any]) -> Sequence[RowMapping]:
+        return connection.execute(query).mappings().all()
+
+    answered = (RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED)
+    finished = _last_runs(connection, *answered, RunOutcome.INTERRUPTED)
+    running = select(check_run.c.account_id).where(check_run.c.outcome == RunOutcome.RUNNING)
+    succeeded = _last_runs(connection, RunOutcome.OK)
+    # A failed or interrupted check says nothing about what the one before it missed.
+    read = _last_runs(connection, RunOutcome.OK, RunOutcome.PARTIAL)
+    return Records(
+        households=[Household(**row) for row in rows(_household_query())],
+        accounts=[_account(row) for row in rows(_account_query())],
+        locations=[_location(row) for row in rows(_location_query())],
+        bills=[_bill(row) for row in rows(_bill_query())],
+        last_success={row["account_id"]: row["finished_at"] for row in succeeded},
+        last_outcome={row["account_id"]: RunOutcome(row["outcome"]) for row in finished},
+        last_category={
+            row["account_id"]: row["category"] for row in _last_runs(connection, *answered)
+        },
+        running=frozenset(connection.execute(running).scalars()),
+        partial=frozenset(
+            row["account_id"] for row in read if row["outcome"] == RunOutcome.PARTIAL
+        ),
+        full_reports=_full_reports(connection, succeeded),
+        held_reports=_full_reports(connection, succeeded, unfinished_count=False),
+    )
+
+
 def _require(connection: Connection, table: Table, row_id: str) -> None:
     query = select(table.c.id).where(table.c.id == row_id)
     if connection.execute(query).first() is None:
@@ -351,8 +445,10 @@ def _upsert_location(
     """Store a location, leaving a chosen household alone, and return its ID.
 
     No balance means that the provider did not say, so the last one is kept with its time.
+    What the owner dismissed counts again once it is reported: the location by any report of
+    it, its balance only by one that gives a balance.
     """
-    reported = {"label": item.label, "balance_at": now}
+    reported: dict[str, Any] = {"label": item.label, "balance_at": now}
     if item.balance is not None:
         reported |= {**_money_columns("balance", item.balance), "balance_given_at": now}
     statement = (
@@ -365,33 +461,33 @@ def _upsert_location(
         )
         .on_conflict_do_update(
             index_elements=[location.c.account_id, location.c.provider_location_id],
-            set_=reported,
+            set_=reported
+            | {
+                "dismissed": None
+                if item.balance is not None
+                else case((location.c.dismissed == "balance", location.c.dismissed))
+            },
         )
         .returning(location.c.id)
     )
     return str(connection.execute(statement).scalar_one())
 
 
-def _has_new_total(new: Any) -> ColumnElement[bool]:
-    """Whether a report names another total than the one known, or than the remaining amount."""
+def _differs_from(new: Any, minor: Any, currency: Any) -> ColumnElement[bool]:
+    """Whether a report names a total other than this amount. None on either side is no change."""
     return and_(
         new.total_minor.is_not(None),
-        or_(
-            new.total_minor.is_distinct_from(
-                func.coalesce(bill.c.total_minor, bill.c.remaining_minor)
-            ),
-            new.total_currency.is_distinct_from(
-                func.coalesce(bill.c.total_currency, bill.c.remaining_currency)
-            ),
-        ),
+        minor.is_not(None),
+        or_(new.total_minor.is_distinct_from(minor), new.total_currency.is_distinct_from(currency)),
     )
 
 
 def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now: datetime) -> None:
     """Store a bill. What the provider did not say this time keeps its last value.
 
-    Except that with another total, the last remaining amount and the owner's mark no longer
-    hold: how much is left is unknown until the provider says so.
+    Except that with another total the owner's mark no longer holds, and without a remaining
+    amount neither does the last one: how much is left is unknown until the provider says so.
+    When that happened is kept until a remaining amount arrives.
     """
     said: dict[str, Any] = {
         "number": facts.number,
@@ -420,18 +516,136 @@ def _upsert_bill(connection: Connection, location_id: str, facts: BillFacts, now
             bill.c.remaining_minor.is_not_distinct_from(statement.excluded.remaining_minor),
             bill.c.remaining_currency.is_not_distinct_from(statement.excluded.remaining_currency),
         )
-        reported["manual_paid_at"] = case((same_remaining, bill.c.manual_paid_at))
+        other_total = _differs_from(statement.excluded, bill.c.total_minor, bill.c.total_currency)
+        holds = and_(same_remaining, not_(other_total))
+        reported["manual_paid_at"] = case((holds, bill.c.manual_paid_at))
+        reported["total_changed_at"] = None
     else:
-        new_total = _has_new_total(statement.excluded)
+        # Without an earlier total, the remaining amount is what a new total differs from.
+        new_total = _differs_from(
+            statement.excluded,
+            func.coalesce(bill.c.total_minor, bill.c.remaining_minor),
+            func.coalesce(bill.c.total_currency, bill.c.remaining_currency),
+        )
         kept = ["manual_paid_at"]
         if not facts.explicitly_paid:
             kept += ["remaining_minor", "remaining_currency", "remaining_given_at"]
         reported |= {name: case((new_total, None), else_=bill.c[name]) for name in kept}
+        # Also when the bill is called paid, which the provider may take back.
+        reported["total_changed_at"] = case(
+            (new_total, literal(now, UTCDateTime)), else_=bill.c.total_changed_at
+        )
     connection.execute(
         statement.on_conflict_do_update(
             index_elements=[bill.c.location_id, bill.c.provider_bill_id], set_=reported
         )
     )
+
+
+def _claim(row: RowMapping) -> tuple[int, int]:
+    """How much of a debt a stored bill stands for; the higher, the more would be lost."""
+    if row["manual_paid_at"] is not None:
+        return 1, 0
+    remaining = row["remaining_minor"]
+    if remaining is None:
+        return (0, 0) if row["explicitly_paid"] else (2, 0)
+    return (3, remaining) if remaining > 0 else (0, 0)
+
+
+def _stood_for(row: RowMapping) -> tuple[Money | None, datetime]:
+    """What a balance may include of a stored bill, and when that was last said.
+
+    For one that the owner marked, it is what the mark explains: the total, if what is left is
+    not known.
+    """
+    marked = row["manual_paid_at"] is not None
+    name, at = "remaining", row["remaining_given_at"]
+    if marked and row["remaining_minor"] is None and not row["explicitly_paid"]:
+        name, at = "total", row["last_seen"]
+    minor = row[f"{name}_minor"]
+    return (None if minor is None else Money(minor, row[f"{name}_currency"])), at
+
+
+def _take_off_balance(connection: Connection, row: RowMapping) -> None:
+    """Lower the kept balance of the location a bill leaves by what the bill stood for.
+
+    Only a balance given no earlier than that amount: an older one may be another debt. The
+    time of the balance stays.
+    """
+    amount, said = _stood_for(row)
+    if amount is None or amount.minor <= 0:
+        return
+    lowered = func.max(location.c.balance_minor - amount.minor, 0)
+    connection.execute(
+        update(location)
+        .where(
+            location.c.id == row["location_id"],
+            location.c.balance_currency == amount.currency,
+            location.c.balance_minor > 0,
+            location.c.balance_given_at >= said,
+        )
+        .values(balance_minor=lowered)
+    )
+
+
+def _move_bills(
+    connection: Connection, account_id: str, placed: Sequence[tuple[str, LocationFacts]]
+) -> None:
+    """Bring every reported bill that is stored elsewhere to the location that names it.
+
+    A location that it leaves, and for which the report gives no balance, no longer counts it
+    in the balance that is kept.
+
+    It stays where the report lists it as well. Of two stored copies one remains: the one that
+    claims most, then the one with the higher total, the later report, or the one there already.
+    """
+    listed: defaultdict[str, set[str]] = defaultdict(set)
+    for location_id, item in placed:
+        for facts in item.bills:
+            listed[facts.provider_bill_id].add(location_id)
+    given = {location_id for location_id, item in placed if item.balance is not None}
+    for location_id, item in placed:
+        for facts in item.bills:
+            key = facts.provider_bill_id
+            stays = listed[key] - {location_id}
+            _move_bill(connection, account_id, location_id, key, stays, given)
+
+
+def _move_bill(
+    connection: Connection,
+    account_id: str,
+    target: str,
+    provider_bill_id: str,
+    stays: set[str],
+    balance_given: set[str],
+) -> None:
+    query = (
+        select(bill)
+        .join(location)
+        .where(
+            location.c.account_id == account_id,
+            bill.c.provider_bill_id == provider_bill_id,
+            bill.c.location_id.not_in(stays),
+        )
+    )
+    copies = connection.execute(query).mappings().all()
+    if not copies:
+        return
+    kept = max(
+        copies,
+        key=lambda row: (
+            _claim(row),
+            -1 if row["total_minor"] is None else row["total_minor"],
+            row["last_seen"],
+            row["location_id"] == target,
+        ),
+    )
+    for row in copies:
+        if row["location_id"] != target and row["location_id"] not in balance_given:
+            _take_off_balance(connection, row)
+    others = [row["id"] for row in copies if row["id"] != kept["id"]]
+    connection.execute(delete(bill).where(bill.c.id.in_(others)))
+    connection.execute(update(bill).where(bill.c.id == kept["id"]).values(location_id=target))
 
 
 def _upsert_secret(connection: Connection, record: SecretRecord) -> None:
@@ -489,30 +703,7 @@ class Repo:
     def read_records(self) -> Records:
         """Everything the outputs show, in one transaction, so that nothing is half new."""
         with self._engine.connect() as connection:
-
-            def rows(query: Select[Any]) -> Sequence[RowMapping]:
-                return connection.execute(query).mappings().all()
-
-            answered = (RunOutcome.OK, RunOutcome.PARTIAL, RunOutcome.FAILED)
-            finished = _last_runs(connection, *answered, RunOutcome.INTERRUPTED)
-            running = select(check_run.c.account_id).where(
-                check_run.c.outcome == RunOutcome.RUNNING
-            )
-            return Records(
-                households=[Household(**row) for row in rows(_household_query())],
-                accounts=[_account(row) for row in rows(_account_query())],
-                locations=[_location(row) for row in rows(_location_query())],
-                bills=[_bill(row) for row in rows(_bill_query())],
-                last_success={
-                    row["account_id"]: row["finished_at"]
-                    for row in _last_runs(connection, RunOutcome.OK)
-                },
-                last_outcome={row["account_id"]: RunOutcome(row["outcome"]) for row in finished},
-                last_category={
-                    row["account_id"]: row["category"] for row in _last_runs(connection, *answered)
-                },
-                running=frozenset(connection.execute(running).scalars()),
-            )
+            return _read_records(connection)
 
     # Households
 
@@ -545,9 +736,7 @@ class Repo:
 
     # Accounts
 
-    def add_account(
-        self, household_id: str, connector: str, label: str, settings: dict[str, str]
-    ) -> Account:
+    def add_account(self, household_id: str, connector: str, label: str) -> Account:
         """Create an account in state ``new``."""
         created = Account(
             id=_new_id(),
@@ -555,7 +744,6 @@ class Repo:
             household_id=household_id,
             connector=connector,
             label=label,
-            settings=dict(settings),
             state=AccountState.NEW,
         )
         with self._writer.begin() as connection:
@@ -567,7 +755,6 @@ class Repo:
                     household_id=created.household_id,
                     connector=created.connector,
                     label=created.label,
-                    settings=created.settings,
                     state=created.state,
                 )
             )
@@ -614,12 +801,18 @@ class Repo:
             _change_one(connection, statement, "location")
 
     def save_locations(
-        self, account_id: str, items: Sequence[LocationFacts], now: datetime
+        self,
+        account_id: str,
+        items: Sequence[LocationFacts],
+        now: datetime,
+        *,
+        unique_bill_ids: bool = False,
     ) -> None:
         """Store what a provider reported, all or nothing.
 
         Locations and bills that are not reported keep their last state, and so do the
-        balance, amounts and dates that a report leaves out.
+        balance, amounts and dates that a report leaves out. With ``unique_bill_ids`` a bill
+        named at a location and no longer at the one where it is stored moves there.
         """
         require_aware(now)
         _require_unique((item.provider_location_id for item in items), "location")
@@ -627,10 +820,31 @@ class Repo:
             _require_unique((facts.provider_bill_id for facts in item.bills), "bill")
         with self._writer.begin() as connection:
             _require(connection, account, account_id)
-            for item in items:
-                location_id = _upsert_location(connection, account_id, item, now)
+            placed = [(_upsert_location(connection, account_id, item, now), item) for item in items]
+            if unique_bill_ids:
+                _move_bills(connection, account_id, placed)
+            for location_id, item in placed:
                 for facts in item.bills:
                     _upsert_bill(connection, location_id, facts, now)
+
+    def set_dismissed(
+        self,
+        location_id: str,
+        what: Dismissed | None,
+        allowed: Callable[[Records], bool] | None = None,
+    ) -> bool:
+        """Stop counting a location or its balance, or with ``None`` count both again.
+
+        ``allowed`` judges what is stored at the moment of the write, so that no check can
+        come between. ``False``, changing nothing, if it says no.
+        """
+        statement = update(location).where(location.c.id == location_id).values(dismissed=what)
+        with self._writer.begin() as connection:
+            _require(connection, location, location_id)
+            if allowed is not None and not allowed(_read_records(connection)):
+                return False
+            connection.execute(statement)
+        return True
 
     def set_manual_paid(self, bill_id: str, paid: bool, now: datetime) -> None:
         """Set or remove the owner's own "paid" mark on a bill."""
@@ -940,11 +1154,13 @@ def _private_database_file(data_dir: Path) -> Path:
     return path
 
 
-def migration_config() -> Config:
-    """Where the revisions are, wherever the package is installed."""
-    config = Config()
-    config.set_main_option("script_location", "bill_collector.storage:migrations")
-    return config
+def require_known_revision(database: Path) -> None:
+    """Raise :class:`NewerDatabaseError` if this version could not open the database."""
+    with closing(sqlite3.connect(database)) as raw:
+        found = raw.execute("SELECT version_num FROM alembic_version").fetchone()
+    scripts = ScriptDirectory.from_config(migration_config())
+    if found[0] not in {script.revision for script in scripts.walk_revisions()}:
+        raise NewerDatabaseError
 
 
 def _connect_first(engine: Engine) -> None:
@@ -966,11 +1182,69 @@ def _connect_first(engine: Engine) -> None:
         time.sleep(0.05)
 
 
-def open_database(data_dir: Path) -> Engine:
-    """Open the database in ``data_dir``, creating and migrating it as needed."""
-    url = URL.create("sqlite", database=str(_private_database_file(data_dir)))
-    engine = sqlite_engine(url)
+def _timestamp() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _copy_names(revision: str) -> Iterator[str]:
+    """Names for the copy of a database at this revision, the plainest first."""
+    stem = f"{Path(_DATABASE).stem}.before-{revision}"
+    yield f"{stem}.db"
+    stamped = f"{stem}.{_timestamp()}"
+    yield f"{stamped}.db"
+    for number in count(2):
+        yield f"{stamped}-{number}.db"
+
+
+def _copy_beside(database: Path, revision: str) -> Path:
+    """Keep this state of the database in a copy beside it and return the copy.
+
+    No copy is added if an earlier one of this revision has the same content, or starts that
+    fail again and again would fill the disk. Earlier copies are never replaced.
+    """
+    earlier = sorted(database.parent.glob(f"{database.stem}.before-{revision}*.db"))
+    names = _copy_names(revision)
+    while True:
+        try:
+            return back_up(database, database.with_name(next(names)), unless_in=earlier)
+        except FileExistsError:
+            continue
+        except (BackupError, OSError) as error:
+            raise UpgradeBackupError("no copy of the database could be made") from error
+
+
+def partial_upgrade_copies(data_dir: Path) -> list[Path]:
+    """What a start that was killed while it copied the database left; it holds its data."""
+    return sorted(data_dir.resolve().glob(f".{Path(_DATABASE).stem}.before-*.tmp"))
+
+
+def _copy_if_older(
+    connection: Connection, config: Config, database: Path, on_copy: Callable[[Path], None] | None
+) -> None:
+    """Copy a database that an earlier version left, before it is changed."""
+    found = MigrationContext.configure(connection).get_current_revision()
+    scripts = ScriptDirectory.from_config(config)
+    # Not a new database, which has no revision, nor one of a later version, which is refused.
+    earlier = {script.revision for script in scripts.walk_revisions()}
+    if found in earlier - {scripts.get_current_head()}:
+        kept = _copy_beside(database, str(found))
+        if on_copy is not None:
+            on_copy(kept)
+
+
+def open_database(data_dir: Path, *, on_copy: Callable[[Path], None] | None = None) -> Engine:
+    """Open the database in ``data_dir``, creating and migrating it as needed.
+
+    A database of an earlier version is first copied to ``bill-collector.before-<revision>.db``
+    beside it, and ``on_copy`` is told which file holds it. Raises :class:`UpgradeBackupError`,
+    with nothing changed, if that fails.
+    """
+    database = _private_database_file(data_dir)
+    engine = sqlite_engine(URL.create("sqlite", database=str(database)))
     config = migration_config()
+    config.attributes["before_upgrade"] = partial(
+        _copy_if_older, config=config, database=database, on_copy=on_copy
+    )
     try:
         _connect_first(engine)
         with engine.execution_options(**{IMMEDIATE: True}).connect() as connection:

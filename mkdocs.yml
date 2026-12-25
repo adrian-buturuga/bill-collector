@@ -7,14 +7,16 @@ nav:
   - Home: index.md
   - Install: install.md
   - Docker: docker.md
+  - Providers: connectors.md
   - Backup and keys: backup.md
   - Security:
       - Overview: security.md
       - Threat model: threat-model.md
       - Review of M1: security/2026-m1-review.md
-  - Providers: connectors.md
+      - Review of M2: security/2026-m2-review.md
   - Provider discovery:
       - Overview: discovery/README.md
+      - First check with real accounts: discovery/first-check.md
       - PPC: discovery/ppc.md
       - Engie: discovery/engie.md
 markdown_extensions:

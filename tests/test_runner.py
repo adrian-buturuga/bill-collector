@@ -4,11 +4,14 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
 
+from bill_collector.attempts import Attempts
 from bill_collector.connectors.base import (
     Challenge,
     Connector,
@@ -24,8 +27,9 @@ from bill_collector.connectors.base import (
 )
 from bill_collector.connectors.registry import Registry
 from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
-from bill_collector.domain.bills import LocationFacts
-from bill_collector.runner import AccountPausedError, Refresh, Runner
+from bill_collector.domain.bills import BillFacts, LocationFacts
+from bill_collector.domain.money import Money
+from bill_collector.runner import AccountPausedError, ProviderOffError, Refresh, Runner
 from bill_collector.storage.repo import (
     Account,
     AccountState,
@@ -58,8 +62,8 @@ def returns[T](value: T) -> Step[T]:
     return step
 
 
-def raises(error: BaseException) -> Step[Snapshot]:
-    async def step(ctx: Context, session: Session) -> Snapshot:
+def raises[T](error: BaseException) -> Step[T]:
+    async def step(ctx: Context, session: Session) -> T:
         raise error
 
     return step
@@ -110,7 +114,7 @@ class Scripted:
 
 class Connectors(Registry):
     def __init__(self, *connectors: Connector) -> None:
-        super().__init__(enable_simulated=False)
+        super().__init__(enable_simulated=False, providers=())
         self._connectors = {connector.manifest.id: connector for connector in connectors}
 
 
@@ -122,6 +126,8 @@ class World:
         self.sms = SimulatedSmsConnector()
         self.scripted = Scripted()
         self.household = self.repo.add_household("Home").id
+        self.now = NOW
+        self.attempts = Attempts(lambda: self.now)
 
     def runner(
         self,
@@ -129,7 +135,9 @@ class World:
         grace: timedelta = timedelta(seconds=10),
     ) -> Runner:
         registry = Connectors(self.simulated, self.sms, self.scripted)
-        return Runner(self.repo, self.vault, registry, clock, limit=limit, grace=grace)
+        return Runner(
+            self.repo, self.vault, registry, clock, self.attempts, limit=limit, grace=grace
+        )
 
     def account(
         self,
@@ -138,7 +146,7 @@ class World:
         session: Session | None = None,
         scenario: str | None = "normal",
     ) -> str:
-        account_id = self.repo.add_account(self.household, connector, "Account", {}).id
+        account_id = self.repo.add_account(self.household, connector, "Account").id
         if scenario is not None:
             self.credentials(account_id, scenario)
         if session is not None:
@@ -422,10 +430,19 @@ def test_an_unexpected_error_is_recorded_and_contained(
     assert world.scripted.clients[-1].is_closed
 
 
-def test_an_unknown_connector_waits_for_the_owner(world: World) -> None:
-    account_id = world.account("switched-off")
-    assert world.check(account_id) is RunOutcome.FAILED
-    assert_failed(world, account_id, ErrorCategory.ACTION_REQUIRED, AccountState.ACTION_REQUIRED)
+@pytest.mark.parametrize("state", [AccountState.OK, AccountState.ACTION_REQUIRED])
+def test_an_account_of_a_provider_that_is_off_is_left_alone(
+    world: World, state: AccountState
+) -> None:
+    account_id = world.account("switched-off", session=STORED)
+    world.repo.set_state(account_id, state)
+    with pytest.raises(ProviderOffError):
+        world.check(account_id)
+    world.keep_alive(account_id)
+    assert world.repo.list_runs(account_id, 1) == []
+    assert world.state(account_id) is state
+    assert world.session(account_id) == STORED
+    assert world.scripted.calls == []
 
 
 def test_a_vault_error_is_not_blamed_on_the_provider(
@@ -1009,3 +1026,189 @@ def test_a_session_that_cannot_be_saved_after_cancellation_is_logged(
     (record,) = [item for item in caplog.records if item.levelno == logging.ERROR]
     assert record.getMessage() == "a refresh that outlived a cancellation failed"
     assert record.exc_info and record.exc_info[0] is VaultError
+
+
+# The login limit
+
+
+def made(world: World, account_id: str, count: int, apart: timedelta) -> None:
+    """Sign-ins somebody else made, such as the owner on the sign-in page."""
+    for _ in range(count):
+        world.attempts.add(account_id)
+        world.now += apart
+
+
+@pytest.mark.parametrize(("count", "apart"), [(3, timedelta(minutes=1)), (8, timedelta(hours=1))])
+@pytest.mark.parametrize("state", [AccountState.NEW, AccountState.OK, AccountState.FAILING])
+def test_a_check_beyond_the_login_limit_sends_nothing(
+    world: World, count: int, apart: timedelta, state: AccountState
+) -> None:
+    account_id = world.account()
+    world.repo.set_state(account_id, state)
+    made(world, account_id, count, apart)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.LOGIN_LIMIT, state)
+    assert world.scripted.calls == []
+
+
+def test_the_logins_of_checks_count(world: World) -> None:
+    account_id = world.account()
+    world.scripted.logins = [raises(down())]
+    for _ in range(5):
+        world.check(account_id)
+    assert world.scripted.calls == ["login"] * 3
+    assert world.repo.list_runs(account_id, 1)[0].category == ErrorCategory.LOGIN_LIMIT
+    for _ in range(20):
+        world.now += timedelta(minutes=15)
+        world.check(account_id)
+    assert world.scripted.calls == ["login"] * 8
+
+
+def test_a_check_with_a_working_session_is_not_limited(world: World) -> None:
+    account_id = world.account(session=STORED)
+    made(world, account_id, 8, timedelta(0))
+    assert world.check(account_id) is RunOutcome.OK
+    assert world.scripted.calls == ["fetch"]
+
+
+def test_a_new_login_after_an_expired_session_is_limited(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.repo.set_state(account_id, AccountState.OK)
+    made(world, account_id, 3, timedelta(0))
+    world.scripted.fetches = [raises(SessionExpired())]
+    world.scripted.refreshes = [raises(SessionExpired())]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, ErrorCategory.LOGIN_LIMIT, AccountState.OK)
+    assert "login" not in world.scripted.calls
+
+
+@pytest.mark.parametrize("ending", [down(), RuntimeError("no"), TimeoutError()])
+def test_failed_logins_of_checks_warn_and_a_success_clears(world: World, ending: Exception) -> None:
+    account_id = world.account()
+    for _ in range(2):
+        world.repo.set_state(account_id, AccountState.OK)
+        world.scripted.logins = [raises(ending)]
+        world.check(account_id)
+    assert world.attempts.is_risky(account_id)
+    world.repo.set_state(account_id, AccountState.OK)
+    world.scripted.logins = [returns({"token": "new"})]
+    assert world.check(account_id) is RunOutcome.OK
+    assert not world.attempts.is_risky(account_id)
+
+
+@pytest.mark.parametrize("step", ["login", "fetch", "refresh"])
+def test_a_connector_may_not_raise_the_login_limit(world: World, step: str) -> None:
+    account_id = world.account(session=None if step == "login" else STORED)
+    error = ConnectorError(ErrorCategory.LOGIN_LIMIT, "network_error")
+    world.scripted.logins = [raises(error)]
+    world.scripted.fetches = [raises(SessionExpired() if step == "refresh" else error)]
+    world.scripted.refreshes = [raises(error)]
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert world.only_run(account_id).category == ErrorCategory.FORMAT_CHANGED
+
+
+def test_a_keep_alive_reports_no_login_limit_either(world: World) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.refreshes = [raises(ConnectorError(ErrorCategory.LOGIN_LIMIT, "network_error"))]
+    assert asyncio.run(world.runner().keep_alive(account_id)) is ErrorCategory.FORMAT_CHANGED
+
+
+# A session that cannot be kept
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (VaultError("no key"), None),
+        (OperationalError("insert", {}, Exception("disk full")), ErrorCategory.FORMAT_CHANGED),
+    ],
+)
+def test_a_session_that_cannot_be_saved_after_a_login_waits_for_the_owner(
+    world: World, monkeypatch: pytest.MonkeyPatch, error: Exception, category: ErrorCategory | None
+) -> None:
+    account_id = world.account()
+    store = world.vault.store
+
+    def refuse_sessions(owner: str, kind: str, value: dict[str, object]) -> None:
+        if kind == "session":
+            raise error
+        store(owner, "credentials", value)
+
+    monkeypatch.setattr(world.vault, "store", refuse_sessions)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, category, AccountState.ACTION_REQUIRED)
+    with pytest.raises(AccountPausedError):
+        world.check(account_id)
+    assert world.scripted.calls == ["login"]
+
+
+def test_cancelling_after_the_session_is_saved_does_not_pause(world: World) -> None:
+    account_id = world.account()
+    world.repo.set_state(account_id, AccountState.FAILING)
+    world.scripted.fetches = [raises(asyncio.CancelledError())]
+    with pytest.raises(asyncio.CancelledError):
+        world.check(account_id)
+    assert world.state(account_id) is AccountState.FAILING
+    assert world.session(account_id) == {"token": "from-login"}
+
+
+# What one answer may hold
+
+
+def bill(index: int = 1, **changes: Any) -> BillFacts:
+    money = Money(100, "RON")
+    facts = BillFacts(f"b{index}", f"N{index}", None, None, money, money)
+    return replace(facts, **changes)
+
+
+def answer(places: int = 1, bills: int = 0) -> Snapshot:
+    """This many addresses, with the bills spread over them."""
+    return Snapshot(
+        locations=tuple(
+            LocationFacts(f"a{place}", "Street", tuple(map(bill, range(place, bills, places))))
+            for place in range(places)
+        ),
+        complete=True,
+    )
+
+
+def one(location: LocationFacts) -> Snapshot:
+    return Snapshot(locations=(location,), complete=True)
+
+
+@pytest.mark.parametrize(("places", "bills"), [(200, 0), (1, 2000), (200, 2000)])
+def test_the_largest_answer_that_is_stored(world: World, places: int, bills: int) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [returns(answer(places, bills))]
+    assert world.check(account_id) is RunOutcome.OK
+    assert len(world.repo.list_locations(account_id)) == places
+    assert len(world.repo.list_bills(account_id)) == bills
+
+
+HOUSE = LocationFacts("home", "Home", (bill(),))
+TOO_MUCH = {
+    "addresses": answer(201),
+    "bills": answer(1, 2001),
+    "bills in all": answer(3, 2001),
+    "a label with a lone surrogate": one(replace(HOUSE, label="Home \ud800")),
+    "a label with a NUL": one(replace(HOUSE, label="Home\x00")),
+    "an address ID with a NUL": one(replace(HOUSE, provider_location_id="a\x00")),
+    "a bill ID with a surrogate": one(replace(HOUSE, bills=(bill(provider_bill_id="\udfff"),))),
+    "a number with a surrogate": one(replace(HOUSE, bills=(bill(number="\udc00"),))),
+    "a status with a NUL": one(replace(HOUSE, bills=(bill(provider_status="a\x00"),))),
+}
+
+
+@pytest.mark.parametrize("what", TOO_MUCH)
+def test_an_answer_that_is_not_to_be_stored(
+    world: World, caplog: pytest.LogCaptureFixture, what: str
+) -> None:
+    account_id = world.account(session=STORED)
+    world.scripted.fetches = [returns(HOME), returns(TOO_MUCH[what])]
+    world.check(account_id)
+    before = world.repo.list_locations(account_id), world.repo.list_bills(account_id)
+    assert world.check(account_id) is RunOutcome.FAILED
+    assert (world.repo.list_locations(account_id), world.repo.list_bills(account_id)) == before
+    assert world.repo.list_runs(account_id, 1)[0].category == ErrorCategory.FORMAT_CHANGED
+    assert world.state(account_id) is AccountState.FAILING
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]

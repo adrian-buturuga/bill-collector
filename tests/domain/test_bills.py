@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
@@ -9,7 +10,7 @@ from bill_collector.domain.bills import (
     BillFacts,
     BillStatus,
     derive_status,
-    location_amounts,
+    location_breakdown,
     today_in_bucharest,
 )
 from bill_collector.domain.money import Money
@@ -41,6 +42,11 @@ def bill(
         remaining=None if remaining is None else Money(remaining, currency),
         explicitly_paid=explicitly_paid,
     )
+
+
+def amounts_of(bills: list[tuple[BillFacts, bool]], balance: Money | None, today: date) -> Amounts:
+    """The totals the application takes from the breakdown of a location."""
+    return location_breakdown(bills, balance, today).amounts
 
 
 @pytest.mark.parametrize(
@@ -103,11 +109,11 @@ def test_bill_due_today_is_not_overdue_just_after_midnight() -> None:
     today = today_in_bucharest(datetime(2026, 12, 22, 22, 1, tzinfo=UTC))
     facts = bill(10000, T)
     assert derive_status(facts, today) is UNPAID
-    assert location_amounts([(facts, False)], None, today).this_month == {"RON": 10000}
+    assert amounts_of([(facts, False)], None, today).this_month == {"RON": 10000}
 
 
 def test_groups_do_not_overlap() -> None:
-    a = location_amounts(
+    a = amounts_of(
         [
             (bill(8900, date(2026, 12, 15)), False),
             (bill(41230, date(2026, 12, 30)), False),
@@ -137,71 +143,71 @@ def test_groups_do_not_overlap() -> None:
     ],
 )
 def test_group_boundaries(due: date | None, group: str) -> None:
-    a = location_amounts([(bill(100, due), False)], None, T)
+    a = amounts_of([(bill(100, due), False)], None, T)
     groups = {"outstanding": a.outstanding, "this_month": a.this_month, "upcoming": a.upcoming}
     assert {name: value for name, value in groups.items() if value} == {group: {"RON": 100}}
 
 
 def test_no_due_date_is_outstanding() -> None:
-    assert location_amounts([(bill(100, None), False)], None, T).outstanding == {"RON": 100}
+    assert amounts_of([(bill(100, None), False)], None, T).outstanding == {"RON": 100}
 
 
 @pytest.mark.parametrize("other", [bill(0, T), bill(-9000, date(2026, 12, 1))])
 def test_paid_and_overpaid_bills_do_not_reduce_other_amounts(other: BillFacts) -> None:
-    a = location_amounts([(bill(100, T), False), (other, False)], None, T)
+    a = amounts_of([(bill(100, T), False), (other, False)], None, T)
     assert a == Amounts({}, {"RON": 100}, {}, unknown_bills=0, mismatch=False, incomplete=False)
 
 
 def test_unknown_uses_balance_instead_of_bills() -> None:
-    a = location_amounts([(bill(None, None), False), (bill(100, T), False)], Money(900, "RON"), T)
+    a = amounts_of([(bill(None, None), False), (bill(100, T), False)], Money(900, "RON"), T)
     assert a.due_now == {"RON": 900} and a.unknown_bills == 1 and not a.incomplete
     assert a.outstanding == {"RON": 900} and a.this_month == {} and not a.mismatch
 
 
 def test_balance_replaces_upcoming_bills_too() -> None:
     bills = [(bill(None, None), False), (bill(100, date(2027, 1, 5)), False)]
-    a = location_amounts(bills, Money(900, "RON"), T)
+    a = amounts_of(bills, Money(900, "RON"), T)
     assert a.upcoming == {}
 
 
 def test_balance_does_not_hide_bills_in_another_currency() -> None:
     bills = [(bill(None, None, total=None), False), (bill(100, T, currency="EUR"), False)]
-    a = location_amounts(bills, Money(900, "RON"), T)
+    a = amounts_of(bills, Money(900, "RON"), T)
     assert a.due_now == {"RON": 900, "EUR": 100}
 
 
 def test_balance_does_not_cover_an_unknown_bill_in_another_currency() -> None:
-    a = location_amounts([(bill(None, T, currency="EUR"), False)], Money(900, "RON"), T)
+    a = amounts_of([(bill(None, T, currency="EUR"), False)], Money(900, "RON"), T)
     assert a.due_now == {"RON": 900} and a.incomplete
 
 
 @pytest.mark.parametrize("balance", [0, -500])
 def test_zero_balance_settles_unknown_bills(balance: int) -> None:
-    a = location_amounts([(bill(None, None), False)], Money(balance, "RON"), T)
+    a = amounts_of([(bill(None, None), False)], Money(balance, "RON"), T)
     assert a.due_now == {} and a.unknown_bills == 1 and not a.incomplete
 
 
 def test_unknown_without_balance_is_incomplete() -> None:
-    assert location_amounts([(bill(None, None), False)], None, T).incomplete
+    assert amounts_of([(bill(None, None), False)], None, T).incomplete
 
 
 def test_unknown_without_balance_keeps_known_amounts() -> None:
-    a = location_amounts([(bill(None, None), False), (bill(100, T), False)], None, T)
+    a = amounts_of([(bill(None, None), False), (bill(100, T), False)], None, T)
     assert a.due_now == {"RON": 100} and a.incomplete and a.unknown_bills == 1
 
 
 def test_balance_alone_is_outstanding() -> None:
-    a = location_amounts([], Money(900, "RON"), T)
+    a = amounts_of([], Money(900, "RON"), T)
     assert a == Amounts({"RON": 900}, {}, {}, unknown_bills=0, mismatch=False, incomplete=False)
 
 
 def test_known_bills_win_over_different_balance() -> None:
-    a = location_amounts([(bill(100, T), False)], Money(900, "RON"), T)
+    a = amounts_of([(bill(100, T), False)], Money(900, "RON"), T)
     assert a.due_now == {"RON": 100} and a.mismatch
 
 
 def test_paid_bills_with_positive_balance_are_a_mismatch() -> None:
-    a = location_amounts([(bill(0, T), False)], Money(900, "RON"), T)
+    a = amounts_of([(bill(0, T), False)], Money(900, "RON"), T)
     assert a.due_now == {} and a.mismatch
 
 
@@ -217,31 +223,31 @@ def test_paid_bills_with_positive_balance_are_a_mismatch() -> None:
 def test_agreeing_balance_is_not_a_mismatch(remaining: list[int], balance: int) -> None:
     dues = [T, date(2027, 1, 5)]
     bills = [(bill(amount, due), False) for amount, due in zip(remaining, dues, strict=False)]
-    assert not location_amounts(bills, Money(balance, "RON"), T).mismatch
+    assert not amounts_of(bills, Money(balance, "RON"), T).mismatch
 
 
 def test_mismatch_compares_only_the_balance_currency() -> None:
     bills = [(bill(100, T), False), (bill(50, T, currency="EUR"), False)]
-    assert not location_amounts(bills, Money(100, "RON"), T).mismatch
+    assert not amounts_of(bills, Money(100, "RON"), T).mismatch
 
 
 def test_no_mismatch_when_a_bill_is_manually_paid() -> None:
     bills = [(bill(100, T), True), (bill(200, T), False)]
-    a = location_amounts(bills, Money(300, "RON"), T)
+    a = amounts_of(bills, Money(300, "RON"), T)
     assert a.due_now == {"RON": 200} and not a.mismatch
 
 
 def test_negative_balance_counts_as_zero() -> None:
-    assert location_amounts([], Money(-500, "RON"), T).due_now == {}
+    assert amounts_of([], Money(-500, "RON"), T).due_now == {}
 
 
 def test_manual_paid_is_excluded() -> None:
-    assert location_amounts([(bill(100, T), True)], None, T).due_now == {}
+    assert amounts_of([(bill(100, T), True)], None, T).due_now == {}
 
 
 def test_manually_paid_unknown_bill_is_not_unknown() -> None:
     bills = [(bill(None, None), True), (bill(100, T), False)]
-    a = location_amounts(bills, Money(900, "RON"), T)
+    a = amounts_of(bills, Money(900, "RON"), T)
     assert a.due_now == {"RON": 100} and a.unknown_bills == 0 and not a.incomplete
 
 
@@ -284,14 +290,14 @@ balances = st.none() | st.builds(Money, amounts, currencies)
 def test_due_now_is_never_negative(
     bills: list[tuple[BillFacts, bool]], balance: Money | None
 ) -> None:
-    a = location_amounts(bills, balance, T)
+    a = amounts_of(bills, balance, T)
     for group in (a.outstanding, a.this_month, a.upcoming, a.due_now):
         assert all(value > 0 for value in group.values())
 
 
 @given(st.lists(bills_with_flags(known=True), max_size=8))
 def test_groups_sum_to_positive_remaining(bills: list[tuple[BillFacts, bool]]) -> None:
-    a = location_amounts(bills, None, T)
+    a = amounts_of(bills, None, T)
     for currency in ("RON", "EUR"):
         expected = sum(
             facts.remaining.minor
@@ -307,15 +313,15 @@ def test_groups_sum_to_positive_remaining(bills: list[tuple[BillFacts, bool]]) -
 
 @given(st.lists(bills_with_flags(known=True), max_size=8))
 def test_currencies_never_mix(bills: list[tuple[BillFacts, bool]]) -> None:
-    mixed = location_amounts(bills, None, T)
-    split = location_amounts([], None, T)
+    mixed = amounts_of(bills, None, T)
+    split = amounts_of([], None, T)
     for currency in ("RON", "EUR"):
         only = [
             (facts, manual)
             for facts, manual in bills
             if facts.remaining is not None and facts.remaining.currency == currency
         ]
-        split += location_amounts(only, None, T)
+        split += amounts_of(only, None, T)
     assert mixed == split
 
 
@@ -325,7 +331,7 @@ def test_balance_below_known_debt_does_not_replace_it(balance: int, manual_other
     bills = [(bill(None, None), False), (bill(50000, date(2026, 12, 1)), False)]
     if manual_other:
         bills.append((bill(700, T), True))
-    a = location_amounts(bills, Money(balance, "RON"), T)
+    a = amounts_of(bills, Money(balance, "RON"), T)
     assert a == Amounts({"RON": 50000}, {}, {}, unknown_bills=1, mismatch=True, incomplete=True)
 
 
@@ -336,14 +342,14 @@ def test_balance_below_known_debt_keeps_the_normal_groups() -> None:
         (bill(200, T), False),
         (bill(300, date(2027, 1, 5)), False),
     ]
-    a = location_amounts(bills, Money(599, "RON"), T)
+    a = amounts_of(bills, Money(599, "RON"), T)
     assert (a.outstanding, a.this_month, a.upcoming) == ({"RON": 100}, {"RON": 200}, {"RON": 300})
     assert a.mismatch and a.incomplete
 
 
 def test_balance_equal_to_known_debt_stands_in() -> None:
     bills = [(bill(None, None), False), (bill(100, T), False), (bill(300, date(2027, 1, 5)), False)]
-    a = location_amounts(bills, Money(400, "RON"), T)
+    a = amounts_of(bills, Money(400, "RON"), T)
     assert a == Amounts({"RON": 400}, {}, {}, unknown_bills=1, mismatch=False, incomplete=False)
 
 
@@ -353,27 +359,29 @@ def test_balance_equal_to_known_debt_stands_in() -> None:
 )
 def test_manual_payment_explains_only_its_own_amount(balance: int, mismatch: bool) -> None:
     bills = [(bill(1000, T), True), (bill(0, T), False)]
-    assert location_amounts(bills, Money(balance, "RON"), T).mismatch is mismatch
+    assert amounts_of(bills, Money(balance, "RON"), T).mismatch is mismatch
 
 
 @pytest.mark.parametrize("balance,mismatch", [(199, True), (200, False), (300, False), (301, True)])
 def test_balance_range_with_a_manual_payment(balance: int, mismatch: bool) -> None:
     bills = [(bill(100, T), True), (bill(200, T), False)]
-    assert location_amounts(bills, Money(balance, "RON"), T).mismatch is mismatch
+    assert amounts_of(bills, Money(balance, "RON"), T).mismatch is mismatch
 
 
 @pytest.mark.parametrize(
     "balance,mismatch", [(199, True), (200, False), (201, True), (500000, True)]
 )
-def test_unknown_manual_amount_counts_as_zero(balance: int, mismatch: bool) -> None:
-    bills = [(bill(None, None), True), (bill(200, T), False)]
-    assert location_amounts(bills, Money(balance, "RON"), T).mismatch is mismatch
+def test_a_marked_bill_without_amount_or_total_explains_nothing(
+    balance: int, mismatch: bool
+) -> None:
+    bills = [(bill(None, None, None), True), (bill(200, T), False)]
+    assert amounts_of(bills, Money(balance, "RON"), T).mismatch is mismatch
 
 
 @pytest.mark.parametrize("manual", [False, True])
 def test_balance_beside_a_bill_of_unknown_amount_called_paid_is_flagged(manual: bool) -> None:
     paid = bill(None, None, explicitly_paid=True)
-    a = location_amounts([(paid, manual)], Money(50000, "RON"), T)
+    a = amounts_of([(paid, manual)], Money(50000, "RON"), T)
     assert a.due_now == {} and a.mismatch
 
 
@@ -382,7 +390,7 @@ def test_balance_beside_a_bill_of_unknown_amount_called_paid_is_flagged(manual: 
 def test_known_open_debt_is_never_hidden(
     bills: list[tuple[BillFacts, bool]], balance: Money | None
 ) -> None:
-    a = location_amounts(bills, balance, T)
+    a = amounts_of(bills, balance, T)
     for currency in ("RON", "EUR"):
         known = sum(
             facts.remaining.minor
@@ -393,3 +401,138 @@ def test_known_open_debt_is_never_hidden(
             and facts.remaining.minor > 0
         )
         assert a.due_now.get(currency, 0) + a.upcoming.get(currency, 0) >= known
+
+
+def changed(bill_id: str, total: int, *, currency: str = "RON", paid: bool = False) -> BillFacts:
+    """A bill whose total changed without the provider saying what is left."""
+    return replace(
+        bill(None, T, total, currency=currency, explicitly_paid=paid), provider_bill_id=bill_id
+    )
+
+
+@pytest.mark.parametrize("balance,incomplete", [(0, True), (249, True), (250, False), (900, False)])
+def test_balance_below_the_new_total_of_a_changed_bill(balance: int, incomplete: bool) -> None:
+    bills = [(changed("a", 250), False)]
+    a = location_breakdown(bills, Money(balance, "RON"), T, changed_bills={"a"}).amounts
+    assert a.outstanding == ({"RON": balance} if balance else {})
+    assert a.incomplete is incomplete and not a.mismatch
+
+
+def test_a_bill_whose_amount_was_never_given_does_not_make_the_balance_outdated() -> None:
+    a = location_breakdown([(changed("a", 250), False)], Money(100, "RON"), T).amounts
+    assert not a.incomplete
+
+
+@pytest.mark.parametrize("balance,incomplete", [(599, True), (600, False)])
+def test_changed_bills_and_open_amounts_add_up_against_the_balance(
+    balance: int, incomplete: bool
+) -> None:
+    bills = [
+        (changed("a", 250), False),
+        (changed("b", 300), False),
+        (replace(bill(50, T), provider_bill_id="c"), False),
+        # Neither marked bills nor other currencies are expected in the balance.
+        (changed("d", 1000), True),
+        (replace(bill(70, T, currency="EUR"), provider_bill_id="e"), False),
+    ]
+    a = location_breakdown(bills, Money(balance, "RON"), T, changed_bills={"a", "b", "d"}).amounts
+    assert a.incomplete is incomplete
+
+
+def test_a_marked_changed_bill_does_not_count_against_the_balance() -> None:
+    bills = [(changed("a", 250), True), (changed("b", 40), False)]
+    a = location_breakdown(bills, Money(40, "RON"), T, changed_bills={"a", "b"}).amounts
+    assert not a.incomplete
+
+
+@pytest.mark.parametrize("balance,mismatch", [(119, False), (120, False), (121, True)])
+def test_a_marked_bill_of_unknown_amount_explains_its_total(balance: int, mismatch: bool) -> None:
+    breakdown = location_breakdown([(bill(None, T, 120), True)], Money(balance, "RON"), T)
+    assert breakdown.amounts.mismatch is mismatch
+    assert breakdown.balance_unexplained is mismatch
+
+
+def test_a_marked_bill_called_paid_explains_nothing() -> None:
+    bills = [(bill(None, T, 120, explicitly_paid=True), True)]
+    assert amounts_of(bills, Money(120, "RON"), T).mismatch
+
+
+@pytest.mark.parametrize("balance,used", [(220, False), (221, True)])
+def test_a_marked_total_explains_a_balance_above_kept_amounts(balance: int, used: bool) -> None:
+    bills = [
+        (replace(bill(100, T), provider_bill_id="a"), False),
+        (replace(bill(None, T, 120), provider_bill_id="b"), True),
+    ]
+    breakdown = location_breakdown(bills, Money(balance, "RON"), T, kept_bills={"a"})
+    assert (breakdown.balance is not None) is used
+    assert not breakdown.amounts.mismatch
+
+
+def unsaid(bill_id: str, total: int, *, currency: str = "RON") -> BillFacts:
+    """A bill whose amount was never given."""
+    return replace(bill(None, T, total, currency=currency), provider_bill_id=bill_id)
+
+
+@pytest.mark.parametrize("balance,incomplete", [(250, True), (399, True), (400, False)])
+def test_a_changed_bill_brings_the_other_unknown_totals_into_the_comparison(
+    balance: int, incomplete: bool
+) -> None:
+    bills = [
+        (changed("a", 250), False),
+        (unsaid("b", 150), False),
+        # Neither marked nor paid bills, nor other currencies, are expected in the balance.
+        (unsaid("c", 1000), True),
+        (replace(bill(None, T, 1000, explicitly_paid=True), provider_bill_id="d"), False),
+    ]
+    a = location_breakdown(bills, Money(balance, "RON"), T, changed_bills={"a"}).amounts
+    assert a.incomplete is incomplete
+
+
+def test_without_a_changed_bill_unknown_totals_are_not_compared() -> None:
+    bills = [(unsaid("a", 250), False), (unsaid("b", 150), False)]
+    assert not location_breakdown(bills, Money(100, "RON"), T).amounts.incomplete
+
+
+def owing(bill_id: str, remaining: int, *, currency: str = "RON") -> BillFacts:
+    return replace(bill(remaining, T, currency=currency), provider_bill_id=bill_id)
+
+
+@pytest.mark.parametrize(
+    ("balance", "newer", "mismatch"),
+    [
+        (0, ("a", "b"), False),
+        (-5, ("a", "b"), False),
+        # Above 0 it may hold a debt that no bill names.
+        (1, ("a", "b"), True),
+        (299, ("a", "b"), True),
+        # One of the amounts was not given after the balance.
+        (0, ("a",), True),
+        (0, (), True),
+        # A higher balance still says that something may be missing.
+        (301, ("a", "b"), True),
+    ],
+)
+def test_a_balance_says_nothing_about_newer_amounts(
+    balance: int, newer: tuple[str, ...], mismatch: bool
+) -> None:
+    bills = [(owing("a", 100), False), (owing("b", 200), False)]
+    amounts = location_breakdown(
+        bills, Money(balance, "RON"), T, balance_is_kept=True, newer_bills=newer
+    )
+    assert amounts.amounts.mismatch is mismatch
+    assert amounts.balance_used is mismatch
+    assert amounts.amounts.due_now == {"RON": 300}
+
+
+def test_a_new_balance_below_the_amounts_is_a_contradiction() -> None:
+    assert amounts_of([(owing("a", 100), False)], Money(0, "RON"), T).mismatch
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_an_old_amount_that_is_not_compared_does_not_matter(marked: bool) -> None:
+    other = owing("b", 50) if marked else owing("b", 50, currency="EUR")
+    bills = [(owing("a", 100), False), (other, marked)]
+    breakdown = location_breakdown(
+        bills, Money(0, "RON"), T, balance_is_kept=True, newer_bills={"a"}
+    )
+    assert not breakdown.amounts.mismatch

@@ -1,7 +1,7 @@
 # Threat model
 
 What an attacker could want from Bill Collector, from where, and what stands in the way. It is
-updated at every milestone. This version is for milestone M1, which knows only invented providers.
+updated as the program grows. It covers the connections to PPC Energie and Engie Romania.
 
 ## What is worth protecting
 
@@ -11,7 +11,7 @@ updated at every milestone. This version is for milestone M1, which knows only i
 | The encryption key | system keychain or a file of its own | never in the data folder; access check on Linux |
 | Bills, addresses, household names | database | file permissions only; **not encrypted** |
 | The administrator password | database | Argon2 hash |
-| Sessions of the page | database, as hashes; cookie in the browser | `HttpOnly`, `SameSite=Strict`, end at sign-out and at a new password |
+| Sessions of the page | database, as hashes; cookie in the browser | `HttpOnly`, `SameSite=Strict`; end at sign-out, at a new password, after 12 hours without use and after 7 days |
 | Good standing at the providers | outside | limits on checks and sign-ins, no repeated sign-in after a refusal |
 | The published program | repository and image | pinned actions and images, scans, signed image |
 
@@ -80,6 +80,9 @@ updated at every milestone. This version is for milestone M1, which knows only i
 - All text is escaped, and the content security policy forbids inline script.
 - Requests and redirects go only to the hosts of the connector, over verified TLS.
 - Size, time and redirects are limited. Broken content is an error of that account only.
+- One answer may name at most 200 addresses and 2,000 bills, no amount above 1,000,000,000.00
+  in either direction, and no text that the database cannot hold. Anything else is an error, and
+  nothing of it is stored. The largest accepted answer keeps the page waiting for about 2 seconds.
 - **What remains:** a provider can show wrong bills. Nothing can prove an amount.
 
 ### A stolen backup
@@ -94,11 +97,14 @@ updated at every milestone. This version is for milestone M1, which knows only i
 
 *Wants* to get back in, or to get code or false data into the program.
 
-- **An old backup** brings back its password, also one that was changed because somebody knew it. It
-  can bring back sessions that were ended. [After a restore](backup.md#after-a-restore), change the
-  password. The program does not do this by itself yet.
+- **An old backup** brings back its password, also one that was changed because somebody knew it.
+  `restore` ends every web session, also those in the backup; a file that is copied into place by
+  hand brings them back. [After a restore](backup.md#after-a-restore), change the password if
+  somebody else may know it.
 - **A changed backup** cannot hold secrets that the key does not open, and a saved secret cannot be
   moved to another account. All text in it is escaped like that of a provider.
+- **A backup with a trigger, a view, a virtual table, or a table or index of another's making** is
+  refused before anything of it runs, and no web session is left in what is restored.
 - **What remains:** nothing shows that a backup was changed. It can hold a password that the
   attacker knows, and false bills. The file is also read by SQLite, so a flaw there could be used. Keep
   backups where nobody else can write, and restore only your own.
@@ -112,6 +118,48 @@ updated at every milestone. This version is for milestone M1, which knows only i
   reviewer sees; a comment in the code cannot switch the secret scan off.
 - **What remains:** the review is done by people and can miss something. A dependency can turn bad
   before anybody has reported it.
+
+## What the connections to real providers add
+
+### Credentials leave the computer
+
+The email address and password of a provider account are sent to that provider, and a token it
+gives comes back.
+
+- Only over HTTPS with the certificate checked, and only to the one host of that connector.
+  Proxy settings of the environment are ignored.
+- A redirect of a request is not followed, so it cannot send the password a second time or
+  elsewhere.
+- The token is stored encrypted, like the password. Neither is logged.
+- **What remains:** the provider, and whoever controls its server, receives the password. So would
+  somebody who can issue a certificate that this computer trusts.
+
+### Replies that are hostile, or have changed
+
+- A reply is limited to 5 MB, a silent connection to 30 seconds, and a whole check to 5 minutes. XML with entity
+  tricks is refused. A reply that is not understood, or that holds an error beside empty data, is
+  an error: the last good data stays.
+- A balance of 0 is only derived from an answer that is complete: for an Engie address with no
+  bill owed or unknown, among several. At PPC, an unpaid document that fits no address makes the
+  answer incomplete only if its balance is above 0; 0 or a credit hides no debt.
+- **What remains:** the connections are unofficial and the providers can change them. A changed
+  reply that still looks valid could show wrong amounts, or a bill as paid. At PPC in particular,
+  "paid" means "no longer on the list of unpaid documents".
+
+### The account gets locked or blocked
+
+Repeated wrong passwords or too many requests could lock the owner out at the provider.
+
+- One check a day. After an outage it is repeated up to three times within about an hour; after an
+  answer that was not understood, or not complete, once, 5 minutes later. A repeat sends the
+  password only if no sign-in still works, so a provider whose sign-in is down gets it four times
+  that morning. A refused or unclear sign-in pauses the account until the owner acts.
+- The password of an account is sent at most 3 times in 15 minutes and 8 times in 24 hours, and
+  "Check now" works at most once in 15 minutes. After a provider refuses requests, nothing is
+  sent to it automatically for at least 6 hours.
+- **What remains:** the limits of the providers are not known. The count of sign-ins is forgotten
+  at a restart, and the same login added as two accounts, or used in another program, is counted
+  apart. A provider may block the account for automated access at all.
 
 ## Not defended against
 

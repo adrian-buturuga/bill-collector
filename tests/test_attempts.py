@@ -1,8 +1,8 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
-from website import NOW
+from bill_collector.attempts import Attempts
 
-from bill_collector.web.attempts import Attempts
+NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 
 
 def test_a_clock_that_was_ahead_does_not_block_for_longer() -> None:

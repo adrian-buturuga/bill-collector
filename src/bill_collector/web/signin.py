@@ -34,11 +34,11 @@ from bill_collector.connectors.base import (
     Session,
     SessionExpired,
 )
-from bill_collector.runner import PAUSED, Runner
+from bill_collector.runner import PAUSED, Runner, category_of
 from bill_collector.scheduler import REFUSALS, Scheduler
 from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault, VaultError
-from bill_collector.web.attempts import Attempts, Limit
+from bill_collector.attempts import Limit
 from bill_collector.web.auth import Admin
 from bill_collector.web.present import (
     CATEGORIES,
@@ -46,6 +46,7 @@ from bill_collector.web.present import (
     is_busy,
     live_page,
     provider_name,
+    whole_minute,
 )
 
 _log = logging.getLogger(__name__)
@@ -64,12 +65,16 @@ _LONGEST_REPLY = {"choice": 3, "code": 64, "paste": 5000}
 DETAILS = {
     "bad_request": "detail.unreadable",
     "bad_response": "detail.unreadable",
+    "bot_page": "detail.bot_page",
     "broken_encoding": "detail.unreadable",
+    "conflicting_entries": "detail.unreadable",
     "host_not_allowed": "detail.host_not_allowed",
     "http_status": "detail.http_status",
     "missing_fields": "detail.missing_fields",
     "network_error": "detail.network_error",
     "not_json": "detail.unreadable",
+    "not_soap": "detail.unreadable",
+    "soap_fault": "detail.soap_fault",
     "rejected": "detail.rejected",
     "response_too_large": "detail.response_too_large",
     "unexpected_challenge": "detail.unexpected_challenge",
@@ -145,13 +150,14 @@ _ENDED = _Failure(("connect.ended",))
 
 
 def _failure(error: ConnectorError) -> _Failure:
-    detail = DETAILS.get(error.detail_key)
-    if error.category is ErrorCategory.INVALID_CREDENTIALS:
+    detail, category = DETAILS.get(error.detail_key), category_of(error)
+    if category is ErrorCategory.INVALID_CREDENTIALS or error.detail_key == "soap_fault":
         # Also raised for a wrong code, so the general text about passwords would not fit.
+        # And an error at sign-in may be a refusal, which "please sign in" would not say.
         texts = [detail or "detail.rejected"]
     else:
-        texts = [CATEGORIES[error.category], *([detail] if detail else [])]
-    return _Failure(tuple(texts), error.category, error.category in _REPEATABLE)
+        texts = [CATEGORIES[category], *([detail] if detail else [])]
+    return _Failure(tuple(texts), category, category in _REPEATABLE)
 
 
 def _do_not_save(session: Session) -> None:
@@ -169,13 +175,13 @@ class SignIns:
         scheduler: Scheduler,
         clock: Callable[[], datetime],
     ) -> None:
-        """Start with none."""
+        """Start with none. Attempts are counted together with those of the checks."""
         self._repo = repo
         self._vault = vault
         self._runner = runner
         self._scheduler = scheduler
         self._clock = clock
-        self._history = Attempts(clock)
+        self._history = runner.attempts
         # By account: a second sign-in for the same one replaces the first.
         self._pending: dict[str, Pending] = {}
         # By web session and account.
@@ -663,12 +669,6 @@ async def _form(request: Request) -> dict[str, str]:
     return {name: value for name, value in form.items() if isinstance(value, str)}
 
 
-def _whole_minute(moment: datetime) -> datetime:
-    """Rounded up, because pages show minutes and nobody should come back too early."""
-    later = moment + timedelta(minutes=1, microseconds=-1)
-    return later.replace(second=0, microsecond=0)
-
-
 def _page(
     request: Request,
     session: Admin,
@@ -697,8 +697,8 @@ def _page(
         note=note.texts if note else (),
         inputs=entries.inputs() if entries else [],
         limit=limit,
-        limit_ends=_whole_minute(limit.until) if limit else None,
-        hold_ends=_whole_minute(hold) if hold else None,
+        limit_ends=whole_minute(limit.until) if limit else None,
+        hold_ends=whole_minute(hold) if hold else None,
         confirmed=hold is not None and signins.is_confirmed(owner, account.id, hold),
         risky=signins.is_risky(account.id),
         longest_value=_LONGEST_VALUE,

@@ -1,6 +1,6 @@
 import json
 from collections.abc import Iterator
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -8,19 +8,25 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine, event
 
-from bill_collector.domain.bills import BillFacts, BillStatus, DueGroup, LocationFacts
+from bill_collector.domain.bills import Amounts, BillFacts, BillStatus, DueGroup, LocationFacts
 from bill_collector.domain.money import Money
 from bill_collector.overview import (
     BillRow,
     Completeness,
+    Dismissal,
     HouseholdOverview,
+    LocationView,
     NextStep,
     build_overview,
+    dismissal_mark,
+    location_view,
     month_view,
+    stop_counting,
 )
 from bill_collector.storage.repo import (
     Account,
     AccountState,
+    Dismissed,
     NotFoundError,
     Repo,
     RunOutcome,
@@ -64,7 +70,7 @@ SETTLED = place("a", balance=ron(0))
 
 
 def add_account(repo: Repo, household_id: str, label: str = "Engie") -> Account:
-    return repo.add_account(household_id, "simulated", label, {})
+    return repo.add_account(household_id, "simulated", label)
 
 
 def run(
@@ -203,8 +209,11 @@ def test_partial_runs_do_not_refresh_the_age_however_many(repo: Repo) -> None:
     for hour in range(30, 0, -1):
         run(repo, account, timedelta(hours=hour), RunOutcome.PARTIAL)
 
-    assert only(repo).completeness is Completeness.STALE
-    assert only(repo).accounts[0].last_success == NOW - timedelta(hours=60)
+    # Old, and something may be missing on top of that: the worse of the two is said.
+    assert only(repo).completeness is Completeness.INCOMPLETE
+    (view,) = only(repo).accounts
+    assert view.stale and view.partial
+    assert view.last_success == NOW - timedelta(hours=60)
 
 
 def test_account_that_never_succeeded_makes_household_incomplete(repo: Repo) -> None:
@@ -272,6 +281,97 @@ def test_a_balance_above_the_bills_is_incomplete(
     )
 
 
+@pytest.mark.parametrize(("balance", "complete"), [(10000, False), (25000, True)])
+def test_a_balance_that_has_not_caught_up_with_a_changed_total(
+    repo: Repo, balance: int, complete: bool
+) -> None:
+    account = connected(repo, repo.add_household("Home").id, place("a", fact("1", ron(10000))))
+    grown = replace(fact("1", None), total=ron(25000))
+    repo.save_locations(account.id, [place("a", grown, balance=ron(balance))], NOW)
+
+    household = only(repo)
+
+    assert household.amounts.outstanding == {"RON": balance}
+    assert household.amounts.incomplete is not complete
+    expected = Completeness.COMPLETE if complete else Completeness.INCOMPLETE
+    assert household.completeness is expected
+
+
+@pytest.mark.parametrize(("balance", "mismatch"), [(12000, False), (15000, True)])
+def test_a_marked_bill_of_unknown_amount_explains_a_balance_up_to_its_total(
+    repo: Repo, balance: int, mismatch: bool
+) -> None:
+    unknown = replace(fact("1", None), total=ron(12000))
+    connected(repo, repo.add_household("Home").id, place("a", unknown, balance=ron(balance)))
+    repo.set_manual_paid(repo.list_bills()[0].id, True, NOW)
+
+    household = only(repo)
+
+    assert household.amounts.mismatch is mismatch
+    assert household.completeness is (
+        Completeness.INCOMPLETE if mismatch else Completeness.COMPLETE
+    )
+
+
+def told(repo: Repo, *reports: LocationFacts) -> HouseholdOverview:
+    """What is shown after these reports of one place, one after the other."""
+    account = connected(repo, repo.add_household("Home").id, reports[0])
+    for report in reports[1:]:
+        repo.save_locations(account.id, [report], NOW)
+    return only(repo)
+
+
+def billed(
+    total: int, remaining: int | None = None, *, name: str = "a", paid: bool = False
+) -> BillFacts:
+    amount = None if remaining is None else ron(remaining)
+    return replace(fact(name, amount), total=ron(total), explicitly_paid=paid)
+
+
+def test_a_bill_never_given_with_a_total_above_the_balance_is_complete(repo: Repo) -> None:
+    household = told(repo, place("a", billed(250), balance=ron(100)))
+
+    assert not household.amounts.incomplete
+    assert household.completeness is Completeness.COMPLETE
+
+
+def test_a_raised_bill_is_not_hidden_by_another_one(repo: Repo) -> None:
+    other = billed(150, name="b")
+    household = told(
+        repo,
+        place("a", billed(100), other, balance=ron(250)),
+        place("a", billed(250), other, balance=ron(250)),
+    )
+
+    assert household.amounts.due_now == {"RON": 250}
+    assert household.completeness is Completeness.INCOMPLETE
+
+
+@pytest.mark.parametrize(
+    "reports",
+    [
+        # Raised as it is called paid, and "paid" is taken back.
+        [(billed(100, 100), 100), (billed(250, paid=True), 100), (billed(250), 100)],
+        # Raised, then called paid, and "paid" is taken back.
+        [(billed(100, 0), 0), (billed(250), 0), (billed(250, paid=True), 0), (billed(250), 0)],
+    ],
+    ids=["raised as paid", "paid after the raise"],
+)
+def test_the_warning_returns_when_paid_is_taken_back(
+    repo: Repo, reports: list[tuple[BillFacts, int]]
+) -> None:
+    facts = [place("a", bill, balance=ron(balance)) for bill, balance in reports]
+    account = connected(repo, repo.add_household("Home").id, facts[0])
+    for report in facts[1:]:
+        repo.save_locations(account.id, [report], NOW)
+        # Nothing is flagged because of a bill that is paid.
+        if report.bills[0].explicitly_paid:
+            assert not only(repo).amounts.incomplete
+
+    assert only(repo).amounts.incomplete
+    assert only(repo).completeness is Completeness.INCOMPLETE
+
+
 def vanished_and_current(repo: Repo, vanished: LocationFacts) -> None:
     """One account, checked just now, that last reported one of its places 60 days ago."""
     home = repo.add_household("Home")
@@ -309,6 +409,26 @@ def test_a_vanished_location_that_owes_makes_totals_old(
     expected = Completeness.INCOMPLETE if household.unknown_bills else Completeness.STALE
     assert account.completeness is household.completeness is overview.completeness is expected
     assert not account.stale and overview.stale_accounts == 0
+
+
+@pytest.mark.parametrize("balance", [ron(0), ron(-3)])
+def test_a_vanished_location_with_a_kept_balance_of_nothing_is_not_old_data(
+    repo: Repo, balance: Money
+) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    # Given once, then left out of the last report that names the address.
+    repo.save_locations(account.id, [place("gone", balance=balance)], NOW - timedelta(days=60))
+    repo.save_locations(account.id, [place("gone")], NOW - timedelta(days=50))
+    repo.save_locations(account.id, [place("here", balance=ron(0))], NOW)
+    run(repo, account)
+    repo.set_state(account.id, AccountState.OK)
+
+    gone, _ = only(repo).accounts[0].locations
+
+    assert gone.vanished and gone.balance_from is not None
+    assert gone.old_since is None
+    assert only(repo).completeness is Completeness.COMPLETE
 
 
 @pytest.mark.parametrize(
@@ -389,7 +509,7 @@ def test_a_partial_check_is_visible_while_the_total_is_still_fresh(repo: Repo) -
     assert [a.last_outcome for a in second.accounts] == [None, RunOutcome.PARTIAL]
     assert (first.accounts_not_ok, second.accounts_not_ok) == (1, 2)
     assert overview.accounts_not_ok == 2
-    assert first.completeness is Completeness.COMPLETE
+    assert first.completeness is Completeness.INCOMPLETE
 
 
 def test_no_accounts_is_neither_complete_nor_incomplete(repo: Repo) -> None:
@@ -722,3 +842,436 @@ def test_a_check_finishing_meanwhile_does_not_mix_into_the_totals(
     assert not pending
     assert during.total.due_now == {"RON": 100}
     assert build_overview(repo, NOW).total.due_now == {"RON": 1000}
+
+
+# Addresses and balances the owner no longer wants counted
+
+
+def seen(
+    repo: Repo,
+    account: Account,
+    ago: timedelta,
+    *places: LocationFacts,
+    outcome: RunOutcome = RunOutcome.OK,
+) -> None:
+    """A check that long ago which reported these addresses."""
+    repo.save_locations(account.id, places, NOW - ago)
+    run(repo, account, ago, outcome)
+
+
+def view_of(repo: Repo, label: str, now: datetime = NOW) -> LocationView:
+    return next(
+        location
+        for household in build_overview(repo, now).households
+        for account in household.accounts
+        for location in account.locations
+        if location.label == label
+    )
+
+
+def stop(repo: Repo, label: str, what: Dismissed, now: datetime = NOW) -> Dismissal:
+    view = view_of(repo, label, now)
+    return stop_counting(repo, view.id, what, dismissal_mark(view, what), now)
+
+
+DAY = timedelta(days=1)
+OLD = place("old", fact("1", ron(100)), fact("2", None))
+NEW = place("new", fact("1", ron(100)))
+
+
+def moved(repo: Repo) -> Account:
+    """An address whose ID the provider changed."""
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    seen(repo, account, 3 * DAY, OLD)
+    seen(repo, account, DAY, NEW)
+    return account
+
+
+def test_an_address_has_vanished_once_a_later_full_check_left_it_out(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    seen(repo, account, 3 * DAY, OLD, NEW)
+    assert not view_of(repo, "old").vanished
+    # Neither a check that failed, one that only read part, nor one under way tells.
+    run(repo, account, 2 * DAY, RunOutcome.FAILED)
+    run(repo, account, 2 * DAY, RunOutcome.INTERRUPTED)
+    seen(repo, account, 2 * DAY, NEW, outcome=RunOutcome.PARTIAL)
+    repo.start_run(account.id, NOW - DAY)
+    assert not view_of(repo, "old").vanished
+    seen(repo, account, DAY, NEW)
+    assert view_of(repo, "old").vanished
+    assert not view_of(repo, "new").vanished
+    seen(repo, account, timedelta(hours=1), OLD, outcome=RunOutcome.PARTIAL)
+    assert not view_of(repo, "old").vanished
+
+
+def test_a_full_check_dated_ahead_makes_nothing_vanish(repo: Repo) -> None:
+    moved(repo)
+    assert not view_of(repo, "old", NOW - 2 * DAY).vanished
+    assert view_of(repo, "old", NOW).vanished
+
+
+def test_a_clock_set_back_during_a_check_makes_nothing_vanish(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    started = repo.start_run(account.id, NOW)
+    repo.save_locations(account.id, [OLD], NOW - timedelta(minutes=1))
+    repo.finish_run(started, RunOutcome.OK, None, 0, NOW + timedelta(seconds=1))
+    assert not view_of(repo, "old").vanished
+
+
+def test_only_what_the_provider_dropped_can_be_dismissed(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    seen(repo, account, 2 * DAY, place("a", fact("1", ron(100)), balance=ron(100)))
+    assert stop(repo, "a", "location") is Dismissal.REFUSED
+    assert stop(repo, "a", "balance") is Dismissal.REFUSED
+    seen(repo, account, DAY, place("a", fact("1", ron(100))))
+    assert stop(repo, "a", "location") is Dismissal.REFUSED
+    assert stop(repo, "a", "balance") is Dismissal.DONE
+    with pytest.raises(NotFoundError):
+        stop_counting(repo, "nothing", "location", "", NOW)
+
+
+def test_what_changed_since_it_was_shown_is_not_dismissed(repo: Repo) -> None:
+    account = moved(repo)
+    view = view_of(repo, "old")
+    mark = dismissal_mark(view, "location")
+    raised = place("old", fact("1", ron(900)))
+    seen(repo, account, timedelta(hours=2), raised, outcome=RunOutcome.PARTIAL)
+    seen(repo, account, timedelta(hours=1), NEW)
+    assert stop_counting(repo, view.id, "location", mark, NOW) is Dismissal.CHANGED
+    assert view_of(repo, "old").dismissed is None
+
+
+def test_an_address_reported_again_meanwhile_is_not_dismissed(repo: Repo) -> None:
+    account = moved(repo)
+    view = view_of(repo, "old")
+    mark = dismissal_mark(view, "location")
+    seen(repo, account, timedelta(hours=1), OLD, outcome=RunOutcome.PARTIAL)
+    assert stop_counting(repo, view.id, "location", mark, NOW) is Dismissal.REFUSED
+
+
+def test_a_debt_is_counted_once_after_the_old_address_is_dismissed(repo: Repo) -> None:
+    moved(repo)
+    before = build_overview(repo, NOW)
+    assert before.total.due_now == {"RON": 200}
+    assert before.unknown_bills == 1
+    assert before.completeness is Completeness.INCOMPLETE
+    assert stop(repo, "old", "location") is Dismissal.DONE
+
+    after = build_overview(repo, NOW)
+    assert after.total.due_now == {"RON": 100}
+    assert after.unknown_bills == 0
+    assert after.completeness is Completeness.COMPLETE
+    [household] = after.households
+    assert household.amounts.due_now == {"RON": 100}
+    assert household.unknown_bills == 0
+    assert household.accounts[0].amounts.due_now == {"RON": 100}
+    assert [row.location_label for row in household.bills] == ["new"]
+    view = view_of(repo, "old")
+    assert view.dismissed == "location"
+    assert [(row.counted, row.not_counted) for row in view.bills] == [(None, True)] * 2
+    assert {row.not_counted for row in month_view(repo, 2026, 12, None, now=NOW)} == {True, False}
+
+    repo.set_dismissed(view.id, None)
+    assert build_overview(repo, NOW).total.due_now == {"RON": 200}
+
+
+def test_an_address_that_is_no_longer_counted_needs_no_attention(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    # Disagreeing, unexplained and long gone; the other never gave anything.
+    old = place("old", fact("1", ron(100)), balance=ron(900))
+    seen(repo, account, 5 * DAY, old, place("empty"))
+    seen(repo, account, timedelta(), NEW)
+    assert stop(repo, "old", "location") is Dismissal.DONE
+    assert stop(repo, "empty", "location") is Dismissal.DONE
+    view = view_of(repo, "old")
+    assert not (view.stale or view.nothing_known or view.balance_unexplained or view.old_since)
+    assert not (view.amounts.mismatch or view.amounts.incomplete)
+    assert build_overview(repo, NOW).completeness is Completeness.COMPLETE
+
+
+def test_a_dismissed_balance_leaves_the_bills(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    bills = (fact("1", ron(100)), fact("2", None))
+    seen(repo, account, DAY, place("a", *bills, balance=ron(900)))
+    seen(repo, account, timedelta(), place("a", *bills))
+    assert build_overview(repo, NOW).total.due_now == {"RON": 900}
+    assert stop(repo, "a", "balance") is Dismissal.DONE
+
+    after = build_overview(repo, NOW)
+    assert after.total.due_now == {"RON": 100}
+    assert after.unknown_bills == 1
+    assert after.completeness is Completeness.INCOMPLETE
+    view = view_of(repo, "a")
+    assert (view.dismissed, view.balance, view.balance_counted) == ("balance", ron(900), None)
+
+
+def test_an_address_with_a_dismissed_balance_and_no_bills_is_not_paid(repo: Repo) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    repo.set_state(account.id, AccountState.OK)
+    seen(repo, account, DAY, place("a", balance=ron(900)))
+    seen(repo, account, timedelta(), place("a"))
+    assert stop(repo, "a", "balance") is Dismissal.DONE
+    assert view_of(repo, "a").nothing_known
+    assert build_overview(repo, NOW).completeness is Completeness.INCOMPLETE
+
+
+@pytest.mark.parametrize("ending", ["finished", "running", "interrupted"])
+def test_a_clock_set_back_during_a_later_check_makes_nothing_vanish(
+    repo: Repo, ending: str
+) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    hour = timedelta(hours=1)
+    seen(repo, account, 6 * hour, OLD, NEW)
+    seen(repo, account, hour, NEW)
+    # This one starts now, and reports the address after the clock went back three hours.
+    later = repo.start_run(account.id, NOW)
+    repo.save_locations(account.id, [OLD], NOW - 3 * hour)
+    if ending == "finished":
+        repo.finish_run(later, RunOutcome.PARTIAL, None, 0, NOW - 3 * hour)
+    if ending == "interrupted":
+        repo.interrupt_open_runs(NOW + hour)
+    assert not view_of(repo, "old", NOW - hour / 2).vanished
+    assert stop(repo, "old", "location", NOW - hour / 2) is Dismissal.REFUSED
+
+
+@pytest.mark.parametrize("what", ["location", "balance"])
+def test_asking_again_for_what_is_already_dismissed_succeeds(repo: Repo, what: Dismissed) -> None:
+    home = repo.add_household("Home")
+    account = add_account(repo, home.id)
+    seen(repo, account, 3 * DAY, place("old", balance=ron(900)))
+    seen(repo, account, 2 * DAY, place("old"), NEW)
+    seen(repo, account, DAY, NEW)
+    view = view_of(repo, "old")
+    mark = dismissal_mark(view, what)
+    assert stop_counting(repo, view.id, what, mark, NOW) is Dismissal.DONE
+    assert stop_counting(repo, view.id, what, mark, NOW) is Dismissal.DONE
+    assert view_of(repo, "old").dismissed == what
+
+
+def test_a_dismissed_address_still_says_what_it_leaves_out(repo: Repo) -> None:
+    moved(repo)
+    assert stop(repo, "old", "location") is Dismissal.DONE
+    view = view_of(repo, "old")
+    assert view.left_out == {"RON": 100}
+    assert view.left_out_unsure
+    assert view_of(repo, "new").left_out is None
+
+
+def test_a_lowered_balance_has_to_be_confirmed_again(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+
+    def report(*places: LocationFacts, ago: int) -> None:
+        now = NOW - timedelta(days=ago)
+        repo.save_locations(account.id, places, now, unique_bill_ids=True)
+
+    report(place("a", fact("1", ron(100)), balance=ron(150)), ago=2)
+    report(place("a"), ago=1)
+    records = repo.read_records()
+    first = records.locations[0].id
+    shown = dismissal_mark(location_view(records, first, NOW), "balance")
+    report(place("b", fact("1", ron(100))), ago=0)
+
+    assert stop_counting(repo, first, "balance", shown, NOW) is Dismissal.CHANGED
+    view = location_view(repo.read_records(), first, NOW)
+    assert view.balance == ron(50)
+    assert stop_counting(repo, first, "balance", dismissal_mark(view, "balance"), NOW) is (
+        Dismissal.DONE
+    )
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_bill_that_moves_takes_its_part_of_the_balance_along(repo: Repo, marked: bool) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    account = add_account(repo, home.id)
+
+    def report(*places: LocationFacts, ago: int) -> None:
+        now = NOW - timedelta(days=ago)
+        repo.save_locations(account.id, places, now, unique_bill_ids=True)
+
+    report(place("a", fact("1", ron(100)), balance=ron(100)), place("b", balance=ron(0)), ago=1)
+    second = next(x for x in repo.list_locations() if x.provider_location_id == "b")
+    repo.assign_location(second.id, parents.id)
+    if marked:
+        repo.set_manual_paid(repo.list_bills()[0].id, True, NOW - timedelta(days=1))
+    report(place("b", fact("1", ron(100)), balance=ron(100)), ago=0)
+    run(repo, account)
+
+    totals = {x.name: x.amounts.due_now for x in build_overview(repo, NOW).households}
+    assert totals == {"Home": {}, "Parents": {} if marked else {"RON": 100}}
+
+
+def test_a_balance_above_0_is_not_forgotten_when_the_amounts_are_repeated(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+
+    def report(*bills: BillFacts, balance: Money | None = None, ago: int) -> Amounts:
+        seen = NOW - timedelta(hours=ago)
+        repo.save_locations(account.id, [place("a", *bills, balance=balance)], seen)
+        run(repo, account, timedelta(hours=ago))
+        return only(repo).amounts
+
+    first = fact("1", ron(100))
+    assert report(first, balance=ron(140), ago=3).mismatch
+    assert report(first, ago=2).mismatch
+    assert only(repo).completeness is Completeness.INCOMPLETE
+    after = report(first, fact("2", ron(60)), ago=1)
+    assert after.due_now == {"RON": 160}
+    assert after.mismatch
+
+
+def test_the_rest_of_a_balance_is_not_forgotten_when_a_bill_comes_back(repo: Repo) -> None:
+    account = add_account(repo, repo.add_household("Home").id)
+
+    def report(*places: LocationFacts, ago: int) -> Amounts:
+        seen = NOW - timedelta(hours=ago)
+        repo.save_locations(account.id, places, seen, unique_bill_ids=True)
+        run(repo, account, timedelta(hours=ago))
+        return only(repo).amounts
+
+    first = fact("1", ron(100))
+    report(place("a", first, balance=ron(150)), ago=3)
+    assert report(place("a"), place("b", first), ago=2).due_now == {"RON": 150}
+    back = report(place("a", first), place("b"), ago=1)
+    assert back.due_now == {"RON": 100}
+    assert back.mismatch
+
+
+# A check that did not read everything
+
+
+def settled(repo: Repo, label: str = "Engie", name: str = "a") -> Account:
+    return connected(repo, repo.list_households()[0].id, place(name, balance=ron(0)), label=label)
+
+
+def completeness(repo: Repo, now: datetime = NOW) -> tuple[Completeness | None, ...]:
+    """Of the overview, the household and its first account."""
+    overview = build_overview(repo, now)
+    (household,) = overview.households
+    return overview.completeness, household.completeness, household.accounts[0].completeness
+
+
+INCOMPLETE = (Completeness.INCOMPLETE,) * 3
+COMPLETE = (Completeness.COMPLETE,) * 3
+
+
+def test_a_partial_check_makes_the_totals_incomplete(repo: Repo) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    assert completeness(repo) == COMPLETE
+
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+
+    assert completeness(repo) == INCOMPLETE
+    assert only(repo).accounts[0].partial
+
+
+@pytest.mark.parametrize("later", [RunOutcome.FAILED, RunOutcome.INTERRUPTED, None])
+def test_only_a_successful_check_ends_it(repo: Repo, later: RunOutcome | None) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+
+    if later is None:
+        repo.start_run(account.id, NOW)  # still running
+    else:
+        run(repo, account, outcome=later)
+
+    assert completeness(repo) == INCOMPLETE
+
+    run(repo, account)
+
+    assert completeness(repo) == COMPLETE
+    assert not only(repo).accounts[0].partial
+
+
+@pytest.mark.parametrize("later", [RunOutcome.FAILED, RunOutcome.INTERRUPTED])
+def test_other_checks_do_not_start_it(repo: Repo, later: RunOutcome) -> None:
+    repo.add_household("Home")
+    run(repo, settled(repo), outcome=later)
+
+    assert completeness(repo) == COMPLETE
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "expected"),
+    [
+        # A clock that was ahead: the order of the runs counts, not their times.
+        ((-timedelta(days=400), RunOutcome.PARTIAL), (timedelta(), RunOutcome.OK), COMPLETE),
+        ((-timedelta(days=400), RunOutcome.OK), (timedelta(), RunOutcome.PARTIAL), INCOMPLETE),
+        # A clock set back between the two.
+        ((timedelta(), RunOutcome.OK), (timedelta(hours=3), RunOutcome.PARTIAL), INCOMPLETE),
+    ],
+)
+def test_the_order_of_the_runs_decides(
+    repo: Repo,
+    first: tuple[timedelta, RunOutcome],
+    then: tuple[timedelta, RunOutcome],
+    expected: tuple[Completeness, ...],
+) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    for ago, outcome in (first, then):
+        run(repo, account, ago, outcome)
+
+    assert completeness(repo) == expected
+
+
+def test_it_stays_incomplete_when_it_also_gets_old(repo: Repo) -> None:
+    repo.add_household("Home")
+    run(repo, settled(repo), outcome=RunOutcome.PARTIAL)
+
+    later = NOW + timedelta(hours=49)
+
+    assert completeness(repo, later) == INCOMPLETE
+    assert only(repo, later).accounts[0].stale
+
+
+@pytest.mark.parametrize("state", [AccountState.ACTION_REQUIRED, AccountState.INVALID_CREDENTIALS])
+def test_a_paused_account_stays_incomplete(repo: Repo, state: AccountState) -> None:
+    repo.add_household("Home")
+    account = settled(repo)
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+    repo.set_state(account.id, state)
+
+    assert completeness(repo) == INCOMPLETE
+
+
+@pytest.mark.parametrize("what", ["balance", "location"])
+def test_a_dismissal_does_not_make_up_for_what_was_not_read(repo: Repo, what: Dismissed) -> None:
+    repo.add_household("Home")
+    account = connected(
+        repo,
+        repo.list_households()[0].id,
+        place("a", balance=ron(0)),
+        place("b", fact("1", ron(10)), balance=ron(10)),
+    )
+    # The next check reads not everything, and leaves out the second address.
+    repo.save_locations(account.id, [place("a", balance=ron(0))], NOW)
+    run(repo, account, outcome=RunOutcome.PARTIAL)
+    second = next(item for item in repo.list_locations() if item.label == "b")
+    repo.set_dismissed(second.id, what)
+
+    assert completeness(repo) == INCOMPLETE
+
+
+def test_another_account_is_not_affected(repo: Repo) -> None:
+    repo.add_household("Home")
+    run(repo, settled(repo), outcome=RunOutcome.PARTIAL)
+    settled(repo, "PPC", "b")
+
+    first, second = only(repo).accounts
+
+    assert (first.completeness, second.completeness) == (
+        Completeness.INCOMPLETE,
+        Completeness.COMPLETE,
+    )

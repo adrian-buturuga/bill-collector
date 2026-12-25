@@ -131,6 +131,8 @@ def _target(image: str, name: str) -> Iterator[Target]:
         )
         settings = (
             "BILL_COLLECTOR_ENABLE_SIMULATED=true",
+            # The attacks fill in the forms: they must never reach a real provider.
+            "BILL_COLLECTOR_PROVIDERS=none",
             f"BILL_COLLECTOR_PUBLIC_URL={_SITE}",
         )
         environment = [part for setting in settings for part in ("--env", setting)]

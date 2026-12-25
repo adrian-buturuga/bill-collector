@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -12,14 +12,32 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from bill_collector.config import Settings
+from bill_collector.connectors.base import ErrorCategory
 from bill_collector.domain.bills import today_in_bucharest
-from bill_collector.overview import AccountView, Overview, build_overview, month_view
+from bill_collector.overview import (
+    AccountView,
+    Dismissal,
+    LocationView,
+    Overview,
+    balance_given_at,
+    build_overview,
+    counted_amounts,
+    dismissal_mark,
+    dismissible,
+    location_view,
+    month_view,
+    other_balance,
+    stop_counting,
+    unsure,
+    without,
+)
 from bill_collector.runner import PAUSED
-from bill_collector.scheduler import can_check_now
 from bill_collector.storage.repo import (
+    Account,
     AccountState,
     Bill,
     CheckRun,
+    Dismissed,
     HouseholdInUseError,
     NotFoundError,
     Repo,
@@ -34,9 +52,11 @@ from bill_collector.web.auth import (
     remember_browser,
 )
 from bill_collector.web.present import (
+    Reason,
     due_text,
     find_account,
     groups,
+    hold_mark,
     is_busy,
     live_page,
     mismatches,
@@ -47,14 +67,13 @@ from bill_collector.web.present import (
     provider_name,
     reasons,
     renderer_of,
+    whole_minute,
 )
 from bill_collector.web.rendering import PASSING
 
 _LONGEST_NAME = 60
 _FIRST_YEAR, _LAST_YEAR = 2000, 2100
 _MONTH = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])")
-# As many as the scheduler looks at, to come to the same answer.
-_RUNS = 32
 
 router = APIRouter(default_response_class=HTMLResponse)
 
@@ -96,10 +115,73 @@ def _provider_names(request: Request) -> dict[str, str]:
     return {a.connector: provider_name(request, a.connector) for a in accounts}
 
 
-def _reasons(request: Request, view: Overview) -> list[str]:
+def _switched_off(request: Request) -> set[str]:
+    """The accounts whose provider is not offered."""
+    registry = request.app.state.services.registry
+    accounts = _repo(request).list_accounts()
+    return {account.id for account in accounts if not registry.offers(account.connector)}
+
+
+def _held(request: Request, accounts: list[AccountView]) -> dict[str, datetime]:
+    """Until when each account whose provider is offered is left alone after a refusal."""
+    scheduler, off = request.app.state.services.scheduler, _switched_off(request)
+    holds = {a.id: scheduler.held_until(a.id) for a in accounts if a.id not in off}
+    return {account_id: hold for account_id, hold in holds.items() if hold}
+
+
+def _limited(request: Request, accounts: list[AccountView]) -> dict[str, str]:
+    """For each account whose last check the login limit stopped, why, while it still holds."""
     t = renderer_of(request).translator(request)
-    services = request.app.state.services
-    return reasons(t, view, services.scheduler.next_check, services.clock)
+    services, off = request.app.state.services, _switched_off(request)
+    found = {}
+    for account in accounts:
+        stopped = account.last_error == ErrorCategory.LOGIN_LIMIT and account.id not in off
+        limit = services.runner.attempts.limit(account.id) if stopped else None
+        if limit is None:
+            continue
+        # The owner can check again only once nothing else stands in the way either.
+        scheduler = services.scheduler
+        others = (scheduler.cooling_until(account.id), scheduler.held_until(account.id))
+        from_then = max([limit.until, *(other for other in others if other)])
+        found[account.id] = t(limit.text, moment=t.moment(whole_minute(from_then)))
+    return found
+
+
+def _waits(request: Request, accounts: list[AccountView]) -> dict[str, list[str]]:
+    """What each account is waiting for, in words."""
+    t = renderer_of(request).translator(request)
+    found: dict[str, list[str]] = {account.id: [] for account in accounts}
+    for account_id, hold in _held(request, accounts).items():
+        found[account_id].append(t("connect.held", moment=t.moment(whole_minute(hold))))
+    for account_id, text in _limited(request, accounts).items():
+        found[account_id].append(text)
+    return found
+
+
+def _problems(request: Request, accounts: list[AccountView]) -> dict[str, str]:
+    """What the health page says about each account."""
+    t, waits = renderer_of(request).translator(request), _waits(request, accounts)
+    found = {}
+    for account in accounts:
+        key, texts = problem_text(account), waits[account.id]
+        if not texts or key not in ("health.none", "health.limit_over"):
+            texts = [t(key), *texts]
+        found[account.id] = " ".join(texts)
+    return found
+
+
+def _reasons(request: Request, view: Overview) -> list[Reason]:
+    t = renderer_of(request).translator(request)
+    services, accounts = request.app.state.services, _once(view)
+    return reasons(
+        t,
+        view,
+        services.scheduler.next_check,
+        services.clock,
+        _switched_off(request),
+        _limited(request, accounts),
+        set(_held(request, accounts)),
+    )
 
 
 # What is shown
@@ -125,6 +207,7 @@ async def overview_page(request: Request, household: str = "") -> Response:
         nothing_text=nothing_text,
         due_text=due_text,
         busy_accounts=busy,
+        switched_off=_switched_off(request),
         last_success=max((a.last_success for a in shown if a.last_success), default=None),
         providers=_provider_names(request),
     )
@@ -190,17 +273,24 @@ async def accounts_page(request: Request) -> Response:
     """Households, accounts and addresses, and the forms that change them."""
     repo, busy = _repo(request), _busy(request)
     view = _overview(request, "")
+    views = {
+        location.id: location for account in _all_accounts(view) for location in account.locations
+    }
     return live_page(
         request,
         "accounts.html",
         bool(busy),
         accounts=_once(view),
+        waits=_waits(request, _once(view)),
         records={account.id: account for account in repo.list_accounts()},
         locations={a.id: repo.list_locations(a.id) for a in repo.list_accounts()},
+        views=views,
+        dismissible=dismissible,
         runs={a.id: _last_run(request, a.id) for a in repo.list_accounts()},
         households=repo.list_households(),
         names={household.id: household.name for household in repo.list_households()},
         busy_accounts=busy,
+        switched_off=_switched_off(request),
         providers=_provider_names(request),
         connectors=request.app.state.services.registry.all(),
         longest_name=_LONGEST_NAME,
@@ -217,18 +307,20 @@ async def health_page(request: Request) -> Response:
         accounts=accounts,
         runs={account.id: _last_run(request, account.id) for account in accounts},
         providers=_provider_names(request),
-        problems={account.id: problem_text(account) for account in accounts},
+        switched_off=_switched_off(request),
+        problems=_problems(request, accounts),
     )
 
 
 # Changes
 
 
-def _back_to(target: str, notice: str) -> Response:
+def _back_to(target: str, notice: str, **about: str) -> Response:
     """To a page of this site, which then says what happened."""
     url = urlsplit(local_path(target))
     query = [(k, v) for k, v in parse_qsl(url.query) if k not in PASSING]
-    return RedirectResponse(f"{url.path}?{urlencode([*query, ('notice', notice)])}", 303)
+    query += [("notice", notice), *about.items()]
+    return RedirectResponse(f"{url.path}?{urlencode(query)}", 303)
 
 
 def _tidy(text: str) -> str:
@@ -281,7 +373,7 @@ async def add_account(
         return _back_to("/accounts", "name_invalid")
     repo = _repo(request)
     try:
-        account = repo.add_account(household, connector, wanted, {})
+        account = repo.add_account(household, connector, wanted)
     except NotFoundError:
         raise HTTPException(404) from None
     # Otherwise the scheduler would try to check it before there is a password.
@@ -325,6 +417,14 @@ async def delete_account(
     return _back_to("/accounts", "account_deleted")
 
 
+def _find_location(request: Request, account_id: str, location_id: str) -> Account:
+    """The account of an address; anything else is an address that does not exist."""
+    account = find_account(request, account_id)
+    if all(location.id != location_id for location in _repo(request).list_locations(account.id)):
+        raise HTTPException(404)
+    return account
+
+
 @router.post("/accounts/{account_id}/locations/{location_id}")
 async def assign_location(
     request: Request,
@@ -333,9 +433,8 @@ async def assign_location(
     household: Annotated[str, Form()] = "",
 ) -> Response:
     """Count an address towards another household, or towards that of its account again."""
-    account, repo = find_account(request, account_id), _repo(request)
-    if all(location.id != location_id for location in repo.list_locations(account.id)):
-        raise HTTPException(404)
+    _find_location(request, account_id, location_id)
+    repo = _repo(request)
     try:
         repo.assign_location(location_id, household or None)
     except NotFoundError:
@@ -343,30 +442,145 @@ async def assign_location(
     return _back_to("/accounts", "location_moved")
 
 
+# Not counting what the provider dropped
+
+
+def _what(text: str) -> Dismissed:
+    if text == "location":
+        return "location"
+    if text == "balance":
+        return "balance"
+    raise HTTPException(404)
+
+
+def _refused() -> Response:
+    return _back_to("/accounts", "dismiss_refused")
+
+
+def _stop_page(
+    request: Request, account: Account, location_id: str, what: Dismissed, *, changed: bool = False
+) -> Response:
+    """Say what would stop counting and ask to confirm it."""
+    records, now = _repo(request).read_records(), request.app.state.services.clock()
+    view: LocationView = location_view(records, location_id, now)
+    if not dismissible(view, what):
+        return _refused()
+    after = location_view(without(records, location_id, what), location_id, now)
+    # A dismissed address leaves all it counts; without its balance it may still count bills.
+    shown = view if what == "location" else after
+    return page(
+        request,
+        "location_stop.html",
+        status=409 if changed else 200,
+        account=account,
+        location=view,
+        what=what,
+        amounts=counted_amounts(shown),
+        unsure=unsure(shown),
+        nothing_left=what == "balance" and shown.nothing_known,
+        other_balance=other_balance(view) if what == "location" else None,
+        balance_given_at=balance_given_at(view),
+        mark=dismissal_mark(view, what),
+        changed=changed,
+    )
+
+
+@router.get("/accounts/{account_id}/locations/{location_id}/stop/{what}")
+async def stop_counting_form(
+    request: Request, account_id: str, location_id: str, what: str
+) -> Response:
+    """Ask before an address or its balance is left out of the totals."""
+    account = _find_location(request, account_id, location_id)
+    return _stop_page(request, account, location_id, _what(what))
+
+
+@router.post("/accounts/{account_id}/locations/{location_id}/stop/{what}")
+async def stop_counting_location(
+    request: Request,
+    account_id: str,
+    location_id: str,
+    what: str,
+    shown: Annotated[str, Form()] = "",
+) -> Response:
+    """Leave an address or its balance out, if the provider really dropped it."""
+    account = _find_location(request, account_id, location_id)
+    wanted, now = _what(what), request.app.state.services.clock()
+    outcome = stop_counting(_repo(request), location_id, wanted, shown, now)
+    if outcome is Dismissal.CHANGED:
+        return _stop_page(request, account, location_id, wanted, changed=True)
+    return _back_to("/accounts", "dismissed") if outcome is Dismissal.DONE else _refused()
+
+
+@router.post("/accounts/{account_id}/locations/{location_id}/count")
+async def count_again(
+    request: Request,
+    account_id: str,
+    location_id: str,
+    target: Annotated[str, Form(alias="next")] = "/accounts",
+) -> Response:
+    """Count an address and its balance again. This can only add a debt, so nothing is asked."""
+    _find_location(request, account_id, location_id)
+    _repo(request).set_dismissed(location_id, None)
+    return _back_to(target, "counted_again")
+
+
+def _start_check(request: Request, account: Account, *, anyway: bool) -> str:
+    """Start a check that goes on without this request, and say what came of it."""
+    services = request.app.state.services
+    if services.scheduler.check_now(account.id, anyway=anyway):
+        return "check_started"
+    if not services.registry.offers(account.connector):
+        return "check_off"
+    if account.state in PAUSED:
+        return "check_paused"
+    if is_busy(request, account.id):
+        return "account_busy"
+    if not anyway and services.scheduler.held_until(account.id):
+        return "check_held"
+    if services.scheduler.stopped_until(account.id):
+        return "check_limited"
+    if services.scheduler.cooling_until(account.id):
+        return "check_too_soon"
+    return "check_not_now"
+
+
+def _checked(request: Request, account: Account, target: str, *, anyway: bool) -> Response:
+    notice = _start_check(request, account, anyway=anyway)
+    about = {"about": account.id} if notice in ("check_held", "check_limited") else {}
+    return _back_to(target, notice, **about)
+
+
 @router.post("/accounts/{account_id}/check")
 async def check_now(
     request: Request, account_id: str, target: Annotated[str, Form(alias="next")] = "/"
 ) -> Response:
-    """Start a check that goes on without this request, or say why not."""
-    account, services = find_account(request, account_id), request.app.state.services
-    if services.scheduler.check_now(account.id):
-        notice = "check_started"
-    elif account.state in PAUSED:
-        notice = "check_paused"
-    elif is_busy(request, account.id):
-        notice = "account_busy"
-    elif not can_check_now(
-        services.repo.list_runs(account.id, _RUNS), services.clock(), account.last_sign_in_at
-    ):
-        notice = "check_too_soon"
-    else:
-        notice = "check_not_now"
-    return _back_to(target, notice)
+    """Start a check, or say why not."""
+    return _checked(request, find_account(request, account_id), target, anyway=False)
+
+
+@router.post("/accounts/{account_id}/check/anyway")
+async def check_anyway(
+    request: Request,
+    account_id: str,
+    hold: Annotated[str, Form()] = "",
+    target: Annotated[str, Form(alias="next")] = "/",
+) -> Response:
+    """Check although the provider refused us, if it is the refusal the page showed."""
+    account = find_account(request, account_id)
+    current = request.app.state.services.scheduler.held_until(account.id)
+    # A later one needs another look: without that it is an ordinary "Check now".
+    shown = current is not None and hold == hold_mark(current)
+    return _checked(request, account, target, anyway=shown)
 
 
 def _shown(bill: Bill) -> str:
-    """What the page showed as still to pay, to notice if it has changed since."""
-    return "" if bill.remaining is None else f"{bill.remaining.minor} {bill.remaining.currency}"
+    """What the page showed as still to pay and as the total, to notice a change since.
+
+    The template writes the same. Without the total, a bill of unknown remaining amount would
+    look unchanged after its total was raised.
+    """
+    amounts = (bill.remaining, bill.total)
+    return " of ".join("" if item is None else f"{item.minor} {item.currency}" for item in amounts)
 
 
 @router.post("/bills/{bill_id}/paid")

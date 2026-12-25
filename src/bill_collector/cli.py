@@ -8,10 +8,12 @@ import argparse
 import io
 import logging
 import os
+import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
+from functools import partial
 from importlib.metadata import version
 from ipaddress import ip_address
 from pathlib import Path
@@ -22,10 +24,12 @@ from alembic.util import CommandError
 from filelock import FileLock, Timeout
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
+from sqlalchemy import URL
 from sqlalchemy.exc import DatabaseError
 
 import asyncio
 
+from bill_collector.attempts import Attempts
 from bill_collector.config import Settings
 from bill_collector.connectors.registry import Registry
 from bill_collector.files import is_short_lived
@@ -38,18 +42,31 @@ from bill_collector.serving import (
     StopSignals,
     serve_together,
 )
-from bill_collector.storage.backup import BackupError, back_up, partial_files
+from bill_collector.storage.backup import (
+    BackupError,
+    RefusedError,
+    UnfinishedError,
+    back_up,
+    partial_files,
+    restore,
+)
+from bill_collector.storage.engine import sqlite_engine
 from bill_collector.storage.repo import (
     VAULT_MARKER,
+    NewerDatabaseError,
     Repo,
+    UpgradeBackupError,
     database_path,
     open_database,
+    partial_upgrade_copies,
     private_folder,
+    require_known_revision,
 )
 from bill_collector.vault import (
     KeychainError,
     Vault,
     VaultError,
+    check_key,
     check_keychain,
     current_user,
     decode_key,
@@ -89,8 +106,28 @@ Copy the database, also while the application runs. The key is not in the copy.
 A backup that is killed half way can leave a hidden, partial file beside the target, named like
 it with a dot in front and .tmp at the end. It holds bill data, so delete it.
 """
+_RESTORE_HELP = """\
+Put a backup, or another copy of the database, in the place of the database. The application
+must be stopped.
+
+The database that is replaced is kept beside it under a new name. Every browser is signed out,
+and the password for the page is the one from the backup. The key is not changed: it must be the
+one that opens the saved passwords in the backup.
+
+--without-passwords is for a backup whose key is gone. The bills come back, and the passwords
+and sessions of the providers are left out.
+"""
 _NEW_KEY = 'A key file is made with "bill-collector create-key --out PATH".'
 _CONTAINER_STEPS = "The comments in compose.yaml give the steps for Docker."
+
+
+_AS_A_LIST = 'as a list: ["one", "two"].'
+# The settings that hold several values.
+_WRITTEN_AS = {
+    "allowed_hosts": _AS_A_LIST,
+    "trusted_proxies": _AS_A_LIST,
+    "providers": "as names with commas between them, or none.",
+}
 
 
 class Problem(Exception):
@@ -137,6 +174,13 @@ def _confirm(args: argparse.Namespace, explanation: str, phrase: str = "yes") ->
 def _database(settings: Settings, *, create: bool = False) -> Iterator[Repo]:
     """The database, up to date and with no other process allowed to change it."""
     _require_database(settings, create)
+    with _locked(settings), _engine(settings) as repo:
+        yield repo
+
+
+@contextmanager
+def _locked(settings: Settings) -> Iterator[None]:
+    """The data folder, made if needed, with no other process allowed to change it."""
     try:
         folder = private_folder(settings.data_dir)
         lock = FileLock(
@@ -149,13 +193,12 @@ def _database(settings: Settings, *, create: bool = False) -> Iterator[Repo]:
         lock.acquire()
     except Timeout:
         raise Problem(
-            "bill-collector is already running with this data folder. Stop it first."
+            f"bill-collector is already running with this data folder. Stop it first. {_UNCHANGED}"
         ) from None
     except (OSError, NotImplementedError) as error:
         raise _unusable_folder(settings, error) from error
     try:
-        with _engine(settings) as repo:
-            yield repo
+        yield
     finally:
         lock.release()
 
@@ -179,14 +222,31 @@ def _unusable_folder(settings: Settings, error: Exception) -> Problem:
     )
 
 
+def _say_where_the_copy_is(copy: Path) -> None:
+    _say(f"The database is being updated. A copy of it as it was is in {copy}")
+
+
 @contextmanager
 def _engine(settings: Settings) -> Iterator[Repo]:
+    # The lock is held, so no start is writing one of these now.
+    for path in partial_upgrade_copies(settings.data_dir):
+        _say(
+            f"Note: {path} was left by an interrupted start and holds bill data and saved "
+            "passwords (encrypted). Please delete it."
+        )
     try:
-        engine = open_database(settings.data_dir)
+        engine = open_database(settings.data_dir, on_copy=_say_where_the_copy_is)
     except CommandError as error:
         raise Problem(
             "The database was made by a newer version of bill-collector. "
             "Install that version again, or a later one."
+        ) from error
+    except UpgradeBackupError as error:
+        raise Problem(
+            f"The database in {settings.data_dir} was not updated, because a copy of it could "
+            f"not be made first. {_UNCHANGED} Free some disk space, check that the folder can be "
+            "written, and start again. If that does not help, the database may be damaged and "
+            "needs a backup."
         ) from error
     except OSError as error:
         raise _unusable_folder(settings, error) from error
@@ -271,8 +331,10 @@ def _serve(args: argparse.Namespace) -> None:
     _warn_if_exposed(settings)
     with StopSignals() as signals, _database(settings, create=True) as repo:
         vault = _open_vault(settings, repo)
-        registry = Registry(enable_simulated=settings.enable_simulated)
-        runner = Runner(repo, vault, registry, now)
+        registry = Registry(
+            enable_simulated=settings.enable_simulated, providers=settings.providers
+        )
+        runner = Runner(repo, vault, registry, now, Attempts(now))
         runner.recover()
         window = (settings.window_start, settings.window_end)
         scheduler = Scheduler(runner, repo, registry, now, window=window)
@@ -418,7 +480,7 @@ def _rotate_in_keychain(args: argparse.Namespace, settings: Settings, repo: Repo
         "replaces the old one.\n"
         "- If you copied the data folder and use the copy with this keychain too, the copy will "
         "be locked out: both use the same keychain entry. This is also true for a database that "
-        "you moved aside to restore a backup.\n"
+        "a restore kept or that you moved aside, unless you restored with --without-passwords.\n"
         "- Older backups need the old key, which will be deleted. Their bills stay readable, "
         "but their saved passwords do not.",
     )
@@ -497,6 +559,7 @@ def _agree_and_prepare(args: argparse.Namespace, settings: Settings) -> bytes | 
     key, change = _key_after_reset(settings)
     _confirm(
         args,
+        f"This is about the data in {settings.data_dir.resolve()}\n"
         "This deletes all saved passwords and sessions for good. "
         "You have to sign in to every provider account again.\n"
         f"{change}\n"
@@ -547,7 +610,8 @@ def _reset_admin(args: argparse.Namespace) -> None:
 def _backup(args: argparse.Namespace) -> None:
     settings = Settings()
     _require_database(settings, create=False)
-    source, target = database_path(settings.data_dir), args.out.absolute()
+    # The real folder: behind the letter of a mapped drive SQLite cannot write.
+    source, target = database_path(settings.data_dir), args.out.parent.resolve() / args.out.name
     if target.name.startswith(source.name) and settings.in_data_dir(target):
         raise Problem("That name belongs to the database itself. Choose another one.")
     try:
@@ -574,7 +638,191 @@ def _backup(args: argparse.Namespace) -> None:
         )
 
 
+# Restore
+
+
+def _changed(path: Path) -> str:
+    """When a database was last written, its log included."""
+    parts = (path, path.with_name(f"{path.name}-wal"))
+    newest = max(part.stat().st_mtime for part in parts if part.is_file())
+    return f"{datetime.fromtimestamp(newest, UTC):%Y-%m-%d %H:%M} UTC"
+
+
+def _what_is_replaced(settings: Settings, source: Path, lost: VaultError | None) -> str:
+    """What the owner is asked to agree to; ``lost`` is why the passwords are left out."""
+    database = database_path(settings.data_dir)
+    start = f"The copy to restore is {source}, last changed {_changed(source.resolve())}."
+    after = "Every browser is signed out, and the password for the page is the one from the copy."
+    if lost is not None:
+        after = (
+            "Your bills come back. The passwords and sessions of the providers are not "
+            "restored: you have to enter them again for every account.\n"
+            f"The key in use does not open them ({lost}). If the right key may still turn up, "
+            f"stop here: with it, nothing needs to be given up.\n{after}"
+        )
+    if not database.is_file():
+        return f"{start}\nThere is no database in {settings.data_dir} yet.\n{after}"
+    return (
+        f"{start}\nIt replaces the database in {settings.data_dir}, last changed "
+        f"{_changed(database)}, which is kept beside it under a new name.\n{after}"
+    )
+
+
+def _other_key(settings: Settings) -> str:
+    """What the owner can do about a copy that the key in use does not open."""
+    if settings.key_file is None:
+        way = (
+            "A key in the system keychain is deleted when it is replaced, and cannot be moved "
+            "to another computer, so look for a newer backup."
+        )
+    else:
+        way = (
+            "Use the key that this data used: for a backup, the one in use when it was made; "
+            "for a database that a restore kept, the one it used before that restore. Set "
+            "BILL_COLLECTOR_KEY_FILE to it (with Docker, name it at the end of compose.yaml) "
+            "and try again."
+        )
+    return (
+        f"{way} If that key is gone for good, add --without-passwords: the bills come back, and "
+        "you enter the provider passwords again. "
+        'See "A backup whose key is gone" in docs/backup.md.'
+    )
+
+
+@contextmanager
+def _repo_of(database: Path) -> Iterator[Repo]:
+    """A copy of a database as it is, not upgraded."""
+    engine = sqlite_engine(URL.create("sqlite", database=str(database)))
+    try:
+        yield Repo(engine)
+    finally:
+        engine.dispose()
+
+
+def _key_problem(settings: Settings, source: Path, copy: Path) -> VaultError | None:
+    """Why the key in use does not open the copy, if it does not."""
+    with _repo_of(copy) as repo:
+        try:
+            check_key(settings, repo)
+        except KeychainError as error:
+            raise Problem(
+                f"Problem with the key: {error}, so {source} was not restored. {_UNCHANGED}\n"
+                "Try again when the system keychain can be used."
+            ) from None
+        except VaultError as error:
+            return error
+    return None
+
+
+def _require_known(source: Path, copy: Path) -> None:
+    try:
+        require_known_revision(copy)
+    except NewerDatabaseError:
+        raise Problem(
+            f"{source} was made by a newer version of bill-collector. Install that version, or "
+            f"a later one, and restore again. {_UNCHANGED}"
+        ) from None
+
+
+def _judge_restore(args: argparse.Namespace, settings: Settings, copy: Path) -> None:
+    """Everything that can refuse, before anything is changed."""
+    try:
+        _require_known(args.file, copy)
+        lost = _key_problem(settings, args.file, copy)
+        if lost is None and args.without_passwords:
+            raise Problem(
+                f"Nothing calls for giving up passwords: the key in use opens {args.file}, or "
+                f"it holds none. Restore it without --without-passwords. {_UNCHANGED}"
+            )
+        if lost is not None and not args.without_passwords:
+            raise Problem(
+                f"Problem with the key: {lost}, so {args.file} was not restored. {_UNCHANGED}\n"
+                f"{_other_key(settings)}"
+            )
+        _confirm(args, _what_is_replaced(settings, args.file, lost))
+        if lost is not None:
+            # As reset-credentials does. The new name of the copy makes the start give it a
+            # keychain entry of its own; the key of the replaced database stays where it is.
+            with _repo_of(copy) as repo:
+                repo.reset_secrets()
+    except (OSError, sqlite3.Error, DatabaseError) as error:
+        raise Problem(
+            f"{args.file} could not be checked ({type(error).__name__}), so it was not "
+            "restored. Check that there is free space in the data folder, and try again. "
+            f"{_UNCHANGED}"
+        ) from error
+
+
+def _say_restored(kept: Path | None, *, without_passwords: bool) -> None:
+    _say("Restored.")
+    if kept is not None and kept.is_dir():
+        _say(f"The database from before was damaged. Its files are kept in {kept}")
+    elif kept is not None:
+        _say(
+            f"The database from before is in {kept}\n"
+            "It holds bill data. To go back to it, restore that file; its saved passwords need "
+            "the key that it used while it was the database here, which need not be the one "
+            "that is set now. Keep that key. Delete the file when you no longer need it."
+        )
+    _say(
+        "Now start the application. Every browser has to sign in again, with the password from "
+        "the backup: a newer one no longer works. Change it under Settings."
+    )
+    if without_passwords:
+        _say("Sign in to each provider account again.")
+
+
+def _unfinished(database: Path, error: UnfinishedError) -> str:
+    """What happened to a restore that failed late, and what to do."""
+    cause = type(error.__cause__).__name__
+    if error.restored:
+        state = "The backup is in place, but that it is safely on disk could not be confirmed."
+    else:
+        state = f"The database in {database.parent} was not replaced."
+    if error.left is not None:
+        state += f"\nA copy of the database from before is in {error.left}"
+    return (
+        f"The restore did not finish ({cause}). {state}\n"
+        "Check that there is free space and that the folder can be written, then run the same "
+        "command again."
+    )
+
+
+def _restore(args: argparse.Namespace) -> None:
+    settings = Settings()
+    with _locked(settings):
+        database = database_path(settings.data_dir)
+        try:
+            kept = restore(args.file, database, judge=partial(_judge_restore, args, settings))
+        except RefusedError as error:
+            text = f"{args.file} was not restored: {error}. {_UNCHANGED}"
+            raise Problem(text) from error.__cause__
+        except UnfinishedError as error:
+            raise Problem(_unfinished(database, error)) from error.__cause__
+        except KeyboardInterrupt:
+            _complain(
+                "Run the same command again: what was there before is still in place, or kept "
+                "in the data folder."
+            )
+            raise
+    _say_restored(kept, without_passwords=args.without_passwords)
+
+
 # The command line
+
+
+def _setting_hints(error: ValidationError | SettingsError) -> str:
+    """How to write the settings that are wrong, where that is not obvious."""
+    if isinstance(error, ValidationError):
+        wrong = {str(found["loc"][0]) for found in error.errors() if found["loc"]}
+    else:
+        # It only names the setting in its text.
+        wrong = {name for name in _WRITTEN_AS if f'"{name}"' in str(error)}
+    return "".join(
+        f" BILL_COLLECTOR_{name.upper()} is written {how}"
+        for name, how in _WRITTEN_AS.items()
+        if name in wrong
+    )
 
 
 class _Parser(argparse.ArgumentParser):
@@ -641,6 +889,15 @@ def _parser() -> argparse.ArgumentParser:
         "backup", _backup, "copy the database, also while the application runs", _BACKUP_HELP
     )
     backup.add_argument("--out", type=Path, required=True, metavar="PATH", help="the new file")
+    restored = asks(
+        command("restore", _restore, "put a backup in the place of the database", _RESTORE_HELP)
+    )
+    restored.add_argument("file", type=Path, metavar="FILE", help="the backup")
+    restored.add_argument(
+        "--without-passwords",
+        action="store_true",
+        help="leave out the provider passwords of a backup whose key is gone",
+    )
     return parser
 
 
@@ -659,8 +916,8 @@ def _run(args: argparse.Namespace) -> int:
         return 130
     except (ValidationError, SettingsError) as error:
         _complain(
-            f"{error}\nSettings are read from BILL_COLLECTOR_* environment variables. "
-            'A list is written as ["one", "two"].'
+            f"{error}\nSettings are read from BILL_COLLECTOR_* environment variables."
+            f"{_setting_hints(error)}"
         )
         return 2
     except VaultError as error:

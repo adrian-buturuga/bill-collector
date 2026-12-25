@@ -1,7 +1,6 @@
 # Engie Romania: discovery result
 
-**Decision: go.** Based on one read-only run against one account on 2026-12-23. The account had
-one location with gas only, 12 listed bills and one unpaid bill.
+**Decision: go.** Based on one read-only run against one account on 2026-12-23.
 
 ## What worked
 
@@ -22,8 +21,8 @@ has expired, about once per daily check. It must not try the refresh on every ch
 | Overdue | `is_overdue`, only in the balance details |
 | Contract account | `contract_account_number` |
 
-There is no status field. A bill is paid when `unpaid` is 0. In this run 11 bills had 0 and one
-had a positive amount, which agrees with the one unpaid bill the owner recalls.
+There is no status field. A bill is paid when `unpaid` is 0; a bill that is still open has a
+positive amount.
 
 ## Balance
 
@@ -32,6 +31,7 @@ the unpaid bills. The balance must not be added to the bills; it serves as a cro
 
 ## Still open
 
-- Whether gas and electricity share a balance: this account has gas only.
+- Electricity was not seen, so it is not known whether it shares a balance with gas.
+- Accounts with several locations were not seen.
 - Why the refresh was refused, for example a changed client ID. This does not block the connector.
 - No partly paid bill or credit was seen. The details also have a `pending` list, empty here.
