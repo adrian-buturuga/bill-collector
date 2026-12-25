@@ -85,6 +85,36 @@ _FIELD_WORDS = _word_set(
 
 ID_KEY = "<id>"
 OTHER_KEY = "<key>"
+
+# The only words that may appear in a class or attribute name taken from a web page, so that no
+# name, number or address can. No names of people or places here.
+PAGE_WORDS = _FIELD_WORDS | _word_set(
+    """
+    2fa abbr achitate active alert align arrow aside auth badge bar block body border bottom box
+    btn button calendar card caret cart cb center cell cfg check checkbox chevron cf chl close
+    collapse col column config confirm consent container content control cookie copy csrf curente
+    dark dashboard details dialog digi disabled display download drop dropdown empty error
+    factura facturi fixed flex float focus foot footer for form g grid group head header heading
+    hidden hide hover hr hs icon image img in incap info inline inner input invisible js label
+    lang large last left lg light link list loader loading locale logo main margin md menu modal
+    mobile more my nav nlbi num of offset on open option or order outer overlay padding panel
+    pay pdf phpsessid popup primary print pull radio recaptcha redirect remember required right
+    row scadenta secondary section select selected send ses sess sessid session show sid signin
+    sitekey size sm small sold sortable sub submit success tab table tabs tbl text th thead the
+    title to toggle tooltip top tr trusted turnstile up user validate value verify visible visid
+    warning wrapper xl xs xsrf
+    """
+)
+
+# Every tag name that may be shown.
+PAGE_TAGS = _word_set(
+    """
+    a abbr address article aside b body br button caption col dd details dialog div dl dt em
+    fieldset figure footer form h1 h2 h3 h4 h5 h6 head header hr i iframe img input label legend
+    li link main meta nav ol option p script section select small span strong style sub summary
+    sup svg table tbody td template tfoot th thead time tr u ul
+    """
+)
 _LIST = "<list>"
 _ITEMS = "<items>"
 _MISSING = "<missing>"
@@ -171,6 +201,22 @@ def safe_key(key: str, private: frozenset[str] = frozenset()) -> str:
     if any(_is_private(part.casefold(), private) for part in parts):
         return OTHER_KEY
     return key
+
+
+def page_name(name: str) -> str:
+    """A class or attribute name of a web page if it is made of known words, else ``<key>``."""
+    if len(name) > _MAX_LABEL or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        return OTHER_KEY
+    numbers = 0
+    for segment in re.split(r"[_-]+", name.strip("_-")):
+        if re.fullmatch(r"[0-9]{1,2}", segment):
+            numbers += 1
+        elif segment.casefold() not in PAGE_WORDS:
+            parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", segment)
+            if "".join(parts) != segment or not all(p.casefold() in PAGE_WORDS for p in parts):
+                return OTHER_KEY
+    # One small number is a size, as in "col-md-6"; more could be a phone number.
+    return name if numbers < 2 else OTHER_KEY
 
 
 def is_status_text(value: Any) -> bool:

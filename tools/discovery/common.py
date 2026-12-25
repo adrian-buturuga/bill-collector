@@ -4,10 +4,11 @@ import asyncio
 import getpass
 import json
 import re
+import signal
 import traceback
 import warnings
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from decimal import Decimal
@@ -20,10 +21,13 @@ import httpx
 from shape import (
     ID_KEY,
     OTHER_KEY,
+    PAGE_TAGS,
+    PAGE_WORDS,
     STATUS_FIELDS,
     TYPE_NAMES,
     is_kept,
     is_status_text,
+    page_name,
     safe_key,
     shape,
     words,
@@ -31,6 +35,7 @@ from shape import (
 
 from bill_collector.connectors.base import ConnectorError
 from bill_collector.connectors.http import restricted_client
+from bill_collector.connectors.pages import Element
 
 MAX_LOCATIONS = 5
 MAX_REQUESTS = 40
@@ -55,6 +60,8 @@ class Outcome(StrEnum):
     NOT_UNDERSTOOD = "answer not understood"
     NETWORK = "network error"
     LIMIT = "request limit reached"
+    CODE_REFUSED = "code refused"
+    NO_CODE = "stopped by you before the code was used"
 
 
 _EXPLANATIONS = {
@@ -74,6 +81,8 @@ _EXPLANATIONS = {
     Outcome.NOT_UNDERSTOOD: "The provider's answer was not in a format the script understands.",
     Outcome.NETWORK: "The provider could not be reached. Check the internet connection.",
     Outcome.LIMIT: f"The limit of {MAX_REQUESTS} requests was reached.",
+    Outcome.CODE_REFUSED: "The provider did not accept the code. It was not tried again.",
+    Outcome.NO_CODE: "Nothing more was asked of the provider.",
 }
 
 
@@ -93,6 +102,16 @@ class UnreadableError(Exception):
 type Reader = Callable[[bytes], tuple[Any, bool]]
 """Turns a body into data, and says whether the data is an error message."""
 
+type OwnPage = Callable[[str], bool]
+"""Whether a body, in lower case, is a page that the provider itself is expected to answer."""
+
+
+@dataclass(frozen=True, slots=True)
+class Redirect:
+    """Where the provider sends the script next."""
+
+    url: str = field(repr=False)
+
 
 @dataclass(frozen=True, slots=True)
 class Provider[F]:
@@ -106,6 +125,15 @@ class Provider[F]:
     collect: "Callable[[Recorder], Awaitable[F]]"
     words: tuple[str, ...] = ()
     status_codes: bool = False
+    # What is asked of the owner, if not an email and a password; ``None`` sends nothing.
+    ask: Callable[[], dict[str, str] | None] | None = None
+    # What the script says about itself, if not that it signs in once and reads.
+    intro: str = ""
+    explanations: Mapping[Outcome, str] = field(default_factory=dict)
+    # Whether the result may hold tag, class and attribute names of web pages.
+    pages: bool = False
+    # What goes on after the result has been written.
+    afterwards: "Callable[[Recorder], Awaitable[None]] | None" = None
 
 
 def dicts(value: Any) -> Iterator[dict[str, Any]]:
@@ -157,15 +185,51 @@ def amount(value: Any) -> Decimal | None:
     return Decimal(text) if re.fullmatch(r"-?\d+(?:\.\d+)?", text, re.ASCII) else None
 
 
+def cookie_name(name: str, private: frozenset[str]) -> str:
+    """The name of a cookie without its numbers, or a placeholder if it could be data."""
+    if digit := re.search(r"\d", name):
+        name = name[: digit.start()].rstrip("_-")
+        if len(name) < 3:
+            return ID_KEY
+    return safe_key(name.replace("-", "_"), private - PAGE_WORDS)
+
+
+def prompt(text: str) -> str:
+    """Ask during a run; Ctrl+C stops at once, also while waiting for the answer."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return input(text).strip()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 # A comment ends at its first "-->" and nothing is tried twice, so a hostile page costs no time.
 _HTML = re.compile(
     r"(?:\s|<\?xml[^>]*>|<!--(?:(?!-->).)*-->)*+<(?:!doctype\s+html|html)\b", re.DOTALL
 )
 
 
+# Imperva and Cloudflare: these stop the run also on a page that is expected.
+_PROTECTION = ("incapsula", "imperva", '"incidentid"', "cf-chl", "cf_chl")
+
+
+def _text(response: httpx.Response) -> str:
+    return response.content.decode("utf-8", errors="replace").removeprefix("\ufeff").casefold()
+
+
+def _expected(body: str, own_page: OwnPage) -> Outcome | None:
+    """What stands against a body where the provider's own page is expected."""
+    if any(mark in body for mark in _PROTECTION):
+        return Outcome.BOT_PROTECTION
+    start = body.lstrip()
+    if not start or start.startswith(("{", "[")) or own_page(body):
+        return None
+    return Outcome.BOT_PROTECTION if "captcha" in body else Outcome.WEB_PAGE
+
+
 def _page(response: httpx.Response, readable: bool) -> Outcome | None:
     """Recognise a page by its content; some services label their data as one."""
-    body = response.content.decode("utf-8", errors="replace").removeprefix("\ufeff").casefold()
+    body = _text(response)
     labelled = "text/html" in response.headers.get("content-type", "").lower()
     is_html = _HTML.match(body) is not None or (labelled and not readable and bool(body.strip()))
     # Imperva can also refuse with a small JSON answer. Data may well mention a captcha.
@@ -175,14 +239,29 @@ def _page(response: httpx.Response, readable: bool) -> Outcome | None:
     return Outcome.WEB_PAGE if is_html else None
 
 
-def _classify(response: httpx.Response, reader: Reader) -> tuple[Outcome, Any]:
+def _redirect(response: httpx.Response) -> tuple[Outcome, Any]:
+    """Only a redirect that drops the body is followed, so nothing entered is sent again."""
+    if any(mark in _text(response) for mark in _PROTECTION):
+        return Outcome.BOT_PROTECTION, None
+    try:
+        url = response.request.url.join(response.headers["location"])
+    except (httpx.InvalidURL, UnicodeError):
+        return Outcome.NOT_UNDERSTOOD, None
+    return Outcome.OK, Redirect(str(url))
+
+
+def _classify(
+    response: httpx.Response, reader: Reader, own_page: OwnPage | None
+) -> tuple[Outcome, Any]:
     status = response.status_code
+    if own_page and status in (301, 302, 303) and response.has_redirect_location:
+        return _redirect(response)
     readable, payload, reported = True, None, False
     try:
         payload, reported = reader(response.content)
     except UnreadableError:
         readable = False
-    page = _page(response, readable)
+    page = _expected(_text(response), own_page) if own_page else _page(response, readable)
     if page is not None:
         return page, None
     outcome = Outcome.OK if readable else Outcome.NOT_UNDERSTOOD
@@ -206,9 +285,9 @@ class Recorder:
     """Makes the requests, one at a time, and remembers what the result must not contain."""
 
     client: httpx.AsyncClient = field(repr=False)
-    email: str = field(repr=False)
-    password: str = field(repr=False)
+    entered: dict[str, str] = field(repr=False)
     pause: Pause
+    cookie_names: set[str] = field(default_factory=set, repr=False)
     secrets: set[str] = field(default_factory=set, repr=False)
     received: set[str] = field(default_factory=set, repr=False)
     numbers: set[str] = field(default_factory=set, repr=False)
@@ -219,8 +298,18 @@ class Recorder:
 
     def __post_init__(self) -> None:
         """Protect the credentials from the start."""
-        self.secrets |= {self.email, self.password}
+        self.secrets.update(self.entered.values())
         self.received.update(words(self.email))
+
+    @property
+    def email(self) -> str:
+        """The email that was entered, if one was asked for."""
+        return self.entered.get("email", "")
+
+    @property
+    def password(self) -> str:
+        """The password that was entered, if one was asked for."""
+        return self.entered.get("password", "")
 
     @property
     def complete(self) -> bool:
@@ -242,9 +331,14 @@ class Recorder:
         reader: Reader,
         login: bool = False,
         may_refuse: bool = False,
+        own_page: OwnPage | None = None,
         **request: Any,
     ) -> Any:
-        """Make one request, never repeated. ``None`` means there is no usable answer."""
+        """Make one request, never repeated. ``None`` means there is no usable answer.
+
+        With ``own_page`` a web page of the provider is an answer, even one that mentions a
+        captcha, and a redirect comes back as :class:`Redirect` for the caller to follow.
+        """
         if len(self.calls) >= MAX_REQUESTS:
             raise StoppedError(Outcome.LIMIT)
         if self.calls:
@@ -258,7 +352,7 @@ class Recorder:
         except (ConnectorError, httpx.HTTPError, httpx.InvalidURL, UnicodeError):
             outcome = Outcome.NOT_UNDERSTOOD
         else:
-            outcome, payload = _classify(response, reader)
+            outcome, payload = _classify(response, reader, own_page)
         self._remember(operation, payload)
         self._note(operation, outcome, response)
         if login and outcome is not Outcome.OK:
@@ -274,7 +368,10 @@ class Recorder:
         print(f"  {operation}: {outcome}")
 
     def _remember(self, operation: str, payload: Any) -> None:
-        if payload is None:
+        if payload is None or isinstance(payload, Redirect):
+            return
+        if isinstance(payload, Element):
+            self._remember_page(payload)
             return
         self.answers.setdefault(operation, []).append(payload)
         for found in dicts(payload):
@@ -289,6 +386,14 @@ class Recorder:
             name = key.casefold()
             if "token" in name and "type" not in name and len(text) >= 8:
                 self.secrets.add(text)
+
+    def _remember_page(self, page: Element) -> None:
+        """Texts and values of a page are data. Its tag and attribute names are not added."""
+        for element in page.iter():
+            for text in (element.text, element.tail, *element.attributes.values()):
+                self.received.update(words(text))
+                if len(text) >= 4 and text.strip().isdigit():
+                    self.numbers.add(text.strip())
 
 
 def _login_outcome(outcome: Outcome, response: httpx.Response | None) -> Outcome:
@@ -357,8 +462,13 @@ def is_private(text: str, provider: Provider[Any], recorder: Recorder) -> bool:
         return False
     allowed = _own_words(provider)
     allowed |= {key for key in recorder.keys if safe_key(key, recorder.private) == key}
+    allowed |= {cookie_name(name, recorder.private) for name in recorder.cookie_names}
+    if provider.pages:
+        allowed |= PAGE_TAGS
     numbers = {str(part) for part in parts if isinstance(part, int)}
     texts = {part for part in parts if isinstance(part, str)} - allowed
+    if provider.pages:
+        texts = {text for text in texts if page_name(text) != text}
     return all(map(is_status_text, texts)) and not numbers & recorder.numbers
 
 
@@ -383,9 +493,12 @@ def shown(path: Path) -> str:
     return path.relative_to(project).as_posix() if path.is_relative_to(project) else path.name
 
 
+_INTRO = "It signs in once with your account and only reads; it never pays or submits anything."
+
+
 def _introduce(provider: Provider[Any], folder: Path) -> None:
     print(f"This script looks at how {provider.name} describes your bills.")
-    print("It signs in once with your account and only reads; it never pays or submits anything.")
+    print(provider.intro or _INTRO)
     print(f"It makes at most {MAX_REQUESTS} requests, one per second, and can take a minute.")
     print("Your email, password and bills are not saved. Only the structure of the answers is:")
     print("field names, types, counts and status words.")
@@ -394,7 +507,7 @@ def _introduce(provider: Provider[Any], folder: Path) -> None:
     print()
 
 
-def _ask() -> tuple[str, str] | None:
+def _ask() -> dict[str, str] | None:
     email = input("Email: ").strip()
     with warnings.catch_warnings():
         # Otherwise getpass falls back to showing the password while it is typed.
@@ -407,22 +520,57 @@ def _ask() -> tuple[str, str] | None:
     if not email or not password:
         print("Both an email and a password are needed. Nothing was sent.")
         return None
-    return email, password
+    return {"email": email, "password": password}
 
 
-async def _collect[F](
-    provider: Provider[F],
-    credentials: tuple[str, str],
+async def _collect[F](provider: Provider[F], recorder: Recorder) -> tuple[Outcome, F | None]:
+    try:
+        facts = await provider.collect(recorder)
+    except StoppedError as stopped:
+        return stopped.outcome, None
+    return recorder.ended, facts
+
+
+def _write(
+    provider: Provider[Any], recorder: Recorder, outcome: Outcome, facts: Any, folder: Path
+) -> bool:
+    """Say how the run ended and write the result, unless the last check fails."""
+    print()
+    if outcome is not Outcome.OK:
+        print(f"Stopped early: {outcome}.")
+        print(provider.explanations.get(outcome, _EXPLANATIONS[outcome]))
+    report = build_report(provider, recorder, outcome, facts)
+    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if not is_private(text, provider, recorder):
+        print("The redaction check failed, so nothing was written. Please report this.")
+        return False
+    path = _save(provider, text, folder)
+    print(f"Written: {shown(path)}")
+    print("Please look through the file before sharing it. It should contain no names,")
+    print("addresses, amounts, dates or numbers from your account.")
+    return True
+
+
+async def _session(
+    provider: Provider[Any],
+    entered: dict[str, str],
     transport: httpx.AsyncBaseTransport | None,
     pause: Pause,
-) -> tuple[Recorder, Outcome, F | None]:
+    folder: Path,
+) -> int:
     async with restricted_client(provider.hosts, transport=transport) as client:
-        recorder = Recorder(client, *credentials, pause)
-        try:
-            facts = await provider.collect(recorder)
-        except StoppedError as stopped:
-            return recorder, stopped.outcome, None
-        return recorder, recorder.ended, facts
+        recorder = Recorder(client, entered, pause)
+        outcome, facts = await _collect(provider, recorder)
+        if not _write(provider, recorder, outcome, facts, folder):
+            return 1
+        if outcome is not Outcome.OK:
+            return 1
+        if provider.afterwards:
+            try:
+                await provider.afterwards(recorder)
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                print("\nStopped waiting. The result file stays.")
+        return 0
 
 
 def _run(
@@ -432,25 +580,11 @@ def _run(
     folder: Path,
 ) -> int:
     _introduce(provider, folder)
-    credentials = _ask()
-    if credentials is None:
+    entered = (provider.ask or _ask)()
+    if entered is None:
         return 1
     print("Asking the provider:")
-    recorder, outcome, facts = asyncio.run(_collect(provider, credentials, transport, pause))
-    print()
-    if outcome is not Outcome.OK:
-        print(f"Stopped early: {outcome}.")
-        print(_EXPLANATIONS[outcome])
-    report = build_report(provider, recorder, outcome, facts)
-    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-    if not is_private(text, provider, recorder):
-        print("The redaction check failed, so nothing was written. Please report this.")
-        return 1
-    path = _save(provider, text, folder)
-    print(f"Written: {shown(path)}")
-    print("Please look through the file before sharing it. It should contain no names,")
-    print("addresses, amounts, dates or numbers from your account.")
-    return 0 if outcome is Outcome.OK else 1
+    return asyncio.run(_session(provider, entered, transport, pause, folder))
 
 
 def _describe(error: BaseException) -> str:

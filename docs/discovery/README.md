@@ -1,7 +1,7 @@
 # Provider discovery
 
 Before writing a connector, we need to know how a provider describes its bills: which field
-holds the amount left to pay, what the status words are, and so on. These two throwaway
+holds the amount left to pay, what the status words are, and so on. These throwaway
 scripts find that out with your own account, without writing down any of your data.
 
 Once the connectors are built, the owner of the accounts tries them for real:
@@ -24,19 +24,77 @@ written then.
 Run each script once. If the login is refused, check your password on the provider's own site
 or app before trying again, because repeated wrong logins can lock an account.
 
+For Digi and Vodafone, run:
+
+```sh
+python -m uv run python tools/discovery/digi.py
+python -m uv run python tools/discovery/vodafone.py
+```
+
+On Windows use PowerShell (Windows Terminal or the normal console), not Git Bash, which
+cannot hide what you type.
+
+### Digi
+
+1. Enter the email and password of My Digi.
+2. If Digi asks for a code, the script lists where it can be sent. Type the number of your
+   choice. Only then is a code requested, once. An empty answer stops the script.
+3. Type the code you received. It is tried once. If it is refused, run the script again later
+   rather than straight away.
+
+If Digi has several addresses and asks which one, the script takes the first. It reads the
+list of bills, the details of your current bills and of up to three paid ones.
+
+### Vodafone
+
+The script never asks for your Vodafone password. It uses the two tokens that your browser
+holds after you sign in.
+
+1. In a desktop browser, sign in at [vodafone.ro](https://www.vodafone.ro) ("Intră în contul
+   tău").
+2. Press F12, open **Console**, paste this command and press Enter. The browser may first
+   ask you to type `allow pasting`.
+
+   ```js
+   copy(JSON.stringify(JSON.parse(JSON.parse(localStorage['persist:root']).auth).baseSSO))
+   ```
+
+3. **Never give the copied text to anybody**: no person, chat, email, web page or assistant.
+   Whoever has it can use your Vodafone account as you. This command and this script are the
+   only places it is meant for. Do not run commands that other people send you in the
+   console.
+4. **Close the vodafone.ro tab without signing out.** Signing out ends the session, and a tab
+   left open renews the same tokens, which spoils the copy.
+5. Run the script, paste the text at the prompt (Ctrl+V, or right click) and press Enter.
+   Nothing appears while you paste.
+6. Then copy something else, so that the tokens do not stay in the clipboard. If Windows
+   keeps a clipboard history (Win+V), delete the entry there.
+
+The script renews the tokens once, so the copied text stops working. The new tokens stay in
+the script's memory and are gone when it ends. For another run, sign in and copy again.
+
+`vodafone.py --how-long` is optional, to learn how often the app must renew the session. It
+does the same, writes the file, and then renews after 1, 2, 4 and 8 hours (15 hours in all),
+stopping at the first refusal. It prints the longest pause that worked. Leave the window open
+and keep the computer awake; Ctrl+C stops it and keeps the file.
+
 ## What a script does
 
-- It signs in once and never repeats a failed request. For Engie it also renews the session
+- It signs in once and never repeats a failed request, a password, a code or a renewal. For
+  Engie it also renews the session
   once, at the end, to see whether that works. One Engie balance is asked for in a second format
   if the first is rejected.
 - It only reads: locations, contracts, balances, bills and payments. It never pays anything or
-  submits a meter reading.
-- It looks at no more than 5 locations and makes no more than 40 requests, one per second.
+  submits a meter reading. Choosing an address at Digi is the only thing it selects.
+- It makes no more than 40 requests, one per second. For PPC and Engie it looks at no more
+  than 5 locations.
 - It talks only to the provider, over an encrypted connection, using the request format of the
-  provider's mobile app.
-- It stops if the provider refuses a request, says there were too many, or answers with a web page
-  or bot protection. It does not try to get around that. What it learned until then is still
-  written.
+  provider's mobile app (PPC, Engie) or website (Digi, Vodafone). It does not pose as a
+  browser.
+- It stops if the provider refuses a request, says there were too many, or answers with bot
+  protection or an unexpected web page. It does not try to get around that. What it learned
+  until then is still written. One exception: if Vodafone refuses the bills of one billing
+  account with "forbidden" (403), that is recorded and the other accounts are still read.
 
 ## What is stored
 
@@ -58,7 +116,15 @@ Field names are kept, because they are what we need. A field name is replaced by
 with any value the provider sent, unless that word is a common one for fields.
 
 Your email, password, session, names, addresses, amounts, dates and account numbers are not
-stored. Before writing, the script checks the finished text again: every word in it must be one
+stored.
+
+Digi answers with web pages, so for it the file has no shapes of them. Instead `facts` holds
+`outlines`: the tag, class and attribute names of the lists of bills, never a text or a value.
+A class or attribute name is kept only if it is made of words from a fixed list, else it
+becomes `<key>`. `cookies` holds the names of the cookies, without numbers and with `_` for
+`-`, and how many days each one lasts.
+
+Before writing, the script checks the finished text again: every word in it must be one
 of the script's own, a safe field name or a status text, and your email, password and session
 may not appear anywhere. If the check fails, it writes nothing and tells you so.
 
@@ -69,7 +135,7 @@ that name appears nowhere else in its answers, it would stay in the file.
 
 Open it in a text editor and read it through. It is short. Check that:
 
-- the words under `status_texts` and `status_values`, and next to fields named like `status`
+- the words under `status_texts`, `status_values` and `status_words`, and next to fields named like `status`
   or `paid`, are only statuses;
 - no field name is a person, a street or a town (the remaining risk described above);
 - there are no amounts, dates, email addresses or long numbers. Small numbers are

@@ -1,0 +1,380 @@
+"""Learn how Vodafone Romania's answers look, without keeping any data from them.
+
+The requests and field names are adapted from RazvanR1/Vodafone (MIT); see
+THIRD_PARTY_NOTICES.md. The script never asks for a password: the owner pastes the tokens of
+a browser session, as docs/discovery/README.md describes.
+"""
+
+import base64
+import json
+import os
+import re
+import sys
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from typing import Any
+
+from common import Outcome, Provider, Recorder, StoppedError, amount, dicts, run, text_of
+from engie import read_json
+from shape import STATUS_FIELDS, shape, words
+
+BASE = "https://authprime.vodafone.ro"
+REFRESH_URL = f"{BASE}/dxl-aws-sso/refresh/shopcbuweb"
+USERINFO_URL = f"{BASE}/dxl-shop-cbu-customer/userinfo"
+ROLES_URL = f"{BASE}/dxl-identity-selector/contact-roles?skipCache=true"
+BILLS_URL = f"{BASE}/dxl-ebill/api/customerBill"
+
+REFRESH = "token renewal"
+USERINFO = "userinfo"
+ROLES = "contact roles"
+BILLS = "bills"
+
+HOURS = (1, 2, 4, 8)
+_MAX_PASTE = 100_000
+_ACCOUNT_CLASSES = ("Ban", "BAN", "Account", "BillingAccount")
+_UNITS = ("RON", "LEI", "EUR")
+_OPEN = frozenset(
+    {"unpaid", "not", "partial", "partially", "overdue", "due"}
+    | {"neachitat", "neachitata", "neplatit", "neplatita"}
+)
+_PAID = frozenset({"paid", "achitat", "achitata", "platit", "platita"})
+
+
+# --- The pasted tokens ---
+
+
+class HiddenInputError(Exception):
+    """This terminal cannot take input without showing it."""
+
+
+@contextmanager
+def keys() -> Iterator[Callable[[], str]]:
+    """Read the keyboard one character at a time, without showing anything.
+
+    Python's ``getpass`` stops at the first line break, and the rest of a longer paste would
+    reach the shell and be shown; on Linux it also cuts a line at 4,095 characters. What has
+    not been read on leaving is thrown away.
+    """
+    if not sys.stdin.isatty():
+        raise HiddenInputError
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            yield msvcrt.getwch
+        finally:
+            time.sleep(0.3)
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+                time.sleep(0.001)
+    else:
+        import termios
+
+        descriptor = sys.stdin.fileno()
+        before = termios.tcgetattr(descriptor)
+        quiet = termios.tcgetattr(descriptor)
+        quiet[3] &= ~(termios.ICANON | termios.ECHO)
+        termios.tcsetattr(descriptor, termios.TCSADRAIN, quiet)
+        try:
+            yield lambda: os.read(descriptor, 1).decode("utf-8", errors="replace")
+        finally:
+            time.sleep(0.3)
+            termios.tcflush(descriptor, termios.TCIFLUSH)
+            termios.tcsetattr(descriptor, termios.TCSADRAIN, before)
+
+
+def _closed(text: str) -> bool:
+    """Whether a line break ends the paste: no JSON object is still open."""
+    text = text.strip()
+    if not text.startswith("{"):
+        return True
+    if not text.endswith("}"):
+        return False
+    bare = re.sub(r'"(?:[^"\\\n]|\\.)*+"', "", text)
+    return bare.count("{") <= bare.count("}")
+
+
+def read_pasted(key: Callable[[], str]) -> str:
+    """What was pasted or typed, up to Enter after the closing bracket."""
+    typed: list[str] = []
+    while len(typed) < _MAX_PASTE:
+        character = key()
+        if character == "\x03":
+            raise KeyboardInterrupt
+        if character in ("\x04", "\x1a"):
+            raise EOFError
+        if character in ("\b", "\x7f"):
+            del typed[-1:]
+        elif character in ("\r", "\n"):
+            if _closed("".join(typed)):
+                break
+            typed.append("\n")
+        else:
+            typed.append(character)
+    return "".join(typed)
+
+
+def parse_tokens(data: Any) -> dict[str, str] | None:
+    """The two tokens, directly or inside ``baseSSO``; ``None`` if they are not both there."""
+    if isinstance(data, dict) and "baseSSO" in data:
+        data = data["baseSSO"]
+    if not isinstance(data, dict):
+        return None
+    names = ("accessToken", "refreshToken")
+    found = {name: data.get(name) for name in names}
+    if not all(isinstance(value, str) and value for value in found.values()):
+        return None
+    return {name: str(found[name]) for name in names}
+
+
+def ask() -> dict[str, str] | None:
+    """Ask for the text copied in the browser; never repeat it."""
+    try:
+        with keys() as key:
+            print("Paste the text from the browser, then press Enter (not shown): ", end="")
+            sys.stdout.flush()
+            text = read_pasted(key)
+    except HiddenInputError:
+        print("This terminal cannot hide what you paste. Use a normal terminal window.")
+        print("Nothing was sent.")
+        return None
+    print()
+    try:
+        tokens = parse_tokens(json.loads(text))
+    except (ValueError, RecursionError):
+        tokens = None
+    if tokens is None:
+        print("That is not the text which the command in docs/discovery/README.md copies.")
+        print("Nothing was sent.")
+    return tokens
+
+
+# --- The run ---
+
+
+@dataclass(slots=True)
+class Facts:
+    """Counts, yes/no answers and known words; ``None`` means not determined."""
+
+    complete: bool = False
+    billing_accounts: int | None = None
+    found_in_userinfo_only: int | None = None
+    found_in_contact_roles_only: int | None = None
+    found_in_both: int | None = None
+    accounts_read: int = 0
+    accounts_refused: int = 0
+    bills_per_account: list[int | None] = field(default_factory=list)
+    units: list[str] = field(default_factory=list)
+    status_words: list[str] = field(default_factory=list)
+    left_to_pay_agrees_with_status: int = 0
+    left_to_pay_contradicts_status: int = 0
+    status_or_left_to_pay_unclear: int = 0
+    open_bills: int = 0
+    access_token_minutes: int | None = None
+    refresh_token_minutes: int | None = None
+
+
+def lifetime_minutes(token: str) -> int | None:
+    """How long the token lasts, if it says so."""
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return int(round((claims["exp"] - claims.get("iat", time.time())) / 60))
+    except (IndexError, KeyError, TypeError, ValueError, ArithmeticError, RecursionError):
+        return None
+
+
+async def _renew(recorder: Recorder) -> None:
+    """Exchange the pair for a new one, which stays in memory only."""
+    answer = await recorder.call(
+        REFRESH,
+        "POST",
+        REFRESH_URL,
+        reader=read_json,
+        login=True,
+        headers={"Accept": "application/json"},
+        json=recorder.entered,
+    )
+    tokens = parse_tokens(answer)
+    if tokens is None:
+        raise StoppedError(Outcome.NOT_UNDERSTOOD)
+    recorder.secrets.update(tokens.values())
+    recorder.entered = tokens
+
+
+async def _get(
+    recorder: Recorder, operation: str, url: str, *, may_refuse: bool = False, **request: Any
+) -> Any:
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {recorder.entered['accessToken']}",
+    }
+    return await recorder.call(
+        operation,
+        "GET",
+        url,
+        reader=read_json,
+        may_refuse=may_refuse,
+        headers=headers,
+        **request,
+    )
+
+
+def _last_outcome(recorder: Recorder) -> Outcome:
+    outcome: Outcome = recorder.calls[-1]["outcome"]
+    return outcome
+
+
+async def _accounts(recorder: Recorder, facts: Facts) -> list[str]:
+    user = await _get(recorder, USERINFO, USERINFO_URL)
+    if _last_outcome(recorder) is not Outcome.OK:
+        raise StoppedError(_last_outcome(recorder))
+    roles = await _get(recorder, ROLES, ROLES_URL)
+    if _last_outcome(recorder) is not Outcome.OK:
+        raise StoppedError(_last_outcome(recorder))
+    own = {text_of(user.get("vfOdsBan"))} - {""} if isinstance(user, dict) else set()
+    named = {
+        text_of(role.get("entityId"))
+        for role in dicts(roles)
+        if role.get("entityClass") in _ACCOUNT_CLASSES
+    } - {""}
+    facts.billing_accounts = len(own | named)
+    facts.found_in_userinfo_only = len(own - named)
+    facts.found_in_contact_roles_only = len(named - own)
+    facts.found_in_both = len(own & named)
+    return sorted(own | named)
+
+
+def _part(bill: dict[str, Any], name: str) -> dict[str, Any]:
+    value = bill.get(name)
+    return value if isinstance(value, dict) else {}
+
+
+def _unit(part: dict[str, Any]) -> str:
+    unit = text_of(part.get("unit"))
+    if not unit:
+        return "missing"
+    return unit if unit in _UNITS else "other"
+
+
+def _says_open(status: str) -> bool | None:
+    found = set(words(status))
+    if found & _OPEN:
+        return True
+    return False if found & _PAID else None
+
+
+def _read_bill(facts: Facts, bill: dict[str, Any]) -> None:
+    units = {_unit(_part(bill, name)) for name in ("amountDue", "leftToPay")}
+    facts.units = sorted({*facts.units, *units})
+    if "paymentStatus" in bill:
+        status = {"paymentStatus": bill["paymentStatus"]}
+        shown = str(shape(status, keep=STATUS_FIELDS)["paymentStatus"])
+        facts.status_words = sorted({*facts.status_words, shown})
+    value = _part(bill, "leftToPay").get("value")
+    left: Decimal | None = amount(value)
+    says = _says_open(text_of(bill.get("paymentStatus")))
+    facts.open_bills += left is not None and left > 0
+    if left is None or says is None:
+        facts.status_or_left_to_pay_unclear += 1
+    elif says == (left > 0):
+        facts.left_to_pay_agrees_with_status += 1
+    else:
+        facts.left_to_pay_contradicts_status += 1
+
+
+async def _read_bills(recorder: Recorder, facts: Facts, account: str) -> None:
+    """Read one account. A 403 is recorded and the others are still read."""
+    answer = await _get(recorder, BILLS, BILLS_URL, may_refuse=True, params={"banId": account})
+    if recorder.calls[-1]["http_status"] == 403 and _last_outcome(recorder) is Outcome.REFUSED:
+        facts.accounts_refused += 1
+        facts.bills_per_account.append(None)
+        return
+    if _last_outcome(recorder) is not Outcome.OK:
+        raise StoppedError(_last_outcome(recorder))
+    if not isinstance(answer, list):
+        raise StoppedError(Outcome.NOT_UNDERSTOOD)
+    bills = [bill for bill in answer if isinstance(bill, dict)]
+    facts.accounts_read += 1
+    facts.bills_per_account.append(len(bills))
+    for bill in bills:
+        _read_bill(facts, bill)
+
+
+async def _read(recorder: Recorder, facts: Facts) -> None:
+    pasted = recorder.entered
+    await _renew(recorder)
+    for name, key in (("access", "accessToken"), ("refresh", "refreshToken")):
+        minutes = lifetime_minutes(recorder.entered[key])
+        setattr(
+            facts,
+            f"{name}_token_minutes",
+            lifetime_minutes(pasted[key]) if minutes is None else minutes,
+        )
+    for account in await _accounts(recorder, facts):
+        await _read_bills(recorder, facts, account)
+
+
+async def collect(recorder: Recorder) -> Facts:
+    """Renew the tokens once and read the bills; keep what was learned."""
+    facts = Facts()
+    try:
+        await _read(recorder, facts)
+    except StoppedError as stopped:
+        recorder.ended = stopped.outcome
+    facts.complete = recorder.complete
+    return facts
+
+
+async def how_long(recorder: Recorder) -> None:
+    """Renew after longer and longer pauses, until the first refusal or failure."""
+    print("\nNow waiting, to see how long the session lasts: renewals after 1, 2, 4 and")
+    print("8 hours, 15 hours in all. Keep the computer awake. Press Ctrl+C to stop.")
+    worked = 0
+    for hours in HOURS:
+        await recorder.pause(hours * 3600)
+        try:
+            await _renew(recorder)
+        except StoppedError as stopped:
+            print(f"The renewal after {hours} hours failed: {stopped.outcome}.")
+            break
+        worked = hours
+        print(f"Still works after {hours} hours.")
+    print(f"Longest pause that worked: {worked} hours." if worked else "No pause worked.")
+
+
+PROVIDER = Provider(
+    id="vodafone",
+    name="Vodafone",
+    hosts=frozenset({"authprime.vodafone.ro"}),
+    operations=(REFRESH, USERINFO, ROLES, BILLS),
+    facts=(Facts,),
+    collect=collect,
+    words=(*_UNITS, "missing", "other"),
+    ask=ask,
+    intro=(
+        "It never asks for your password. It takes the two tokens of your browser session,\n"
+        "renews them once and only reads your bills. See docs/discovery/README.md first."
+    ),
+    explanations={
+        Outcome.LOGIN_REFUSED: (
+            "Vodafone refused the tokens. They work only once: sign in again in the browser,\n"
+            "copy them again, and close the tab without signing out before pasting."
+        )
+    },
+)
+
+
+def with_how_long() -> Provider[Facts]:
+    """The same run, followed by the test of how long the session lasts."""
+    return replace(PROVIDER, afterwards=how_long)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--how-long"]):
+        print("Usage: vodafone.py [--how-long]")
+        sys.exit(2)
+    sys.exit(run(with_how_long() if sys.argv[1:] else PROVIDER))
