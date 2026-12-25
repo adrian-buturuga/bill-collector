@@ -1,11 +1,14 @@
 """Signing in at a provider, step by step, with the owner answering its questions.
 
 A repeated sign-in can lock the owner out and each one may cost a text message, so the provider
-is only contacted when the owner sends a form, and each form counts once. No secret is stored
-before a sign-in has succeeded. What is needed to finish one is kept in memory only.
+is only contacted when the owner sends a form, and each form is taken once. No secret is stored
+before a sign-in has succeeded. What is needed to finish one is kept in memory only, and a secret
+that the connector does not keep only for the request that sends it.
 
-The time of each attempt is on record before it is made. If it sends the stored password, the
-account waits for its owner from then on, until the result is known and leaves no doubt.
+A sign-in counts towards the limit once, with the first request that carries a secret, and once
+more for each further code that is asked for. The time of each request is on record before it
+is made. If it sends the stored password, the account waits for its owner from then on, until
+the result is known and leaves no doubt.
 """
 
 import asyncio
@@ -32,7 +35,7 @@ from bill_collector.scheduler import REFUSALS, Scheduler
 from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
 from bill_collector.vault import Vault
 from bill_collector.attempts import Limit, NotCountedError
-from bill_collector.web.present import CATEGORIES
+from bill_collector.web.present import CATEGORIES, whole_minute
 
 _log = logging.getLogger(__name__)
 
@@ -42,6 +45,8 @@ LIFETIME = timedelta(minutes=10)
 MOST_PENDING = 8
 _MOST_FAILURES = 3
 _CLOCK_SLACK = timedelta(minutes=1)
+# Before another code may be asked for; the last one may still be on its way.
+_BETWEEN_CODES = timedelta(seconds=60)
 
 # The texts for the keys that connectors put into their errors.
 DETAILS = {
@@ -78,12 +83,18 @@ class Pending:
     account_id: str
     # The web session that may answer.
     owner: str = field(repr=False)
+    # Without the secrets, if the connector does not keep them.
     credentials: Credentials = field(repr=False)
     challenge: Challenge = field(repr=False)
     asked: datetime
     # Sent along with the answer and replaced each time, so that each form counts once.
     step: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     failures: int = 0
+    # The choices that have been answered. Answering one again asks for a further code.
+    chosen: frozenset[str] = frozenset()
+    # The choice that led to the latest code, and when; another code starts from there.
+    sender: Challenge | None = field(default=None, repr=False)
+    code_sent: datetime | None = None
     in_use: bool = False
     timed_out: bool = False
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
@@ -100,6 +111,8 @@ class Note:
 
     texts: tuple[str, ...]
     written: datetime
+    # The time that a text names, if one does.
+    moment: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,30 +260,28 @@ class SignIns:
         return True
 
     async def start(
-        self, owner: str, account_id: str, credentials: Credentials, stored: Credentials | None
+        self,
+        owner: str,
+        account_id: str,
+        credentials: Credentials,
+        kept: Credentials,
+        stored: Credentials | None,
     ) -> bool:
         """Sign in once, after :meth:`may_start`, and say whether that finished the sign-in.
 
-        ``stored`` are the credentials on record. If the provider rejects those, or it stays
-        unclear what became of them, the account is paused, because a check would send them again.
+        ``kept`` are those of the ``credentials`` that may be remembered. ``stored`` are the
+        ones on record. If the provider rejects those, or it stays unclear what became of them,
+        the account is paused, because a check would send them again.
         """
-        # Before anything is awaited, so that the same form cannot come through twice.
-        self._attempts[account_id] = self._attempts.get(account_id, 0) + 1
-        try:
-            self._history.add(account_id)
-        except NotCountedError:
-            self._write(owner, account_id, "connect.not_counted")
+        if not self._begin_attempt(owner, account_id):
             return False
-        self._confirmed.pop((owner, account_id), None)
-        self._drop(account_id)
-        self._notes.pop((owner, account_id), None)
 
         async def log_in(connector: Connector, ctx: Context) -> Session | Challenge:
             return await connector.login(ctx, dict(credentials))
 
-        result = await self._contact(account_id, log_in, credentials, stored)
+        result = await self._contact(account_id, log_in, credentials, kept, stored)
         if isinstance(result, Challenge):
-            self._hold(Pending(account_id, owner, credentials, result, self._clock()))
+            self._hold(Pending(account_id, owner, kept, result, self._clock()))
         elif isinstance(result, _Failure):
             if result.category is ErrorCategory.INVALID_CREDENTIALS:
                 self._rejected.add(account_id)
@@ -278,8 +289,64 @@ class SignIns:
             self._write(owner, account_id, *result.texts)
         return isinstance(result, _Done)
 
+    async def first_question(self, account_id: str) -> Challenge | None:
+        """The question that a connector without fields starts with; nothing is sent for it.
+
+        ``None`` if the account is busy or the connector does not come up with one.
+        """
+        if self._is_busy(account_id):
+            return None
+        try:
+            async with (
+                asyncio.timeout(TIME_LIMIT.total_seconds()),
+                self._runner.operation(account_id) as (connector, ctx),
+            ):
+                result = await connector.login(replace(ctx, save_session=_do_not_save), {})
+        except NotFoundError:
+            raise
+        except Exception as error:
+            _log.error("unexpected error before a sign-in", exc_info=error)
+            return None
+        return result if isinstance(result, Challenge) else None
+
+    async def start_with(
+        self, owner: str, account_id: str, question: Challenge, reply: Reply
+    ) -> bool:
+        """Answer the :meth:`first_question`, after :meth:`may_start`; as :meth:`answer`."""
+        if not self._begin_attempt(owner, account_id):
+            return False
+        pending = Pending(account_id, owner, {}, question, self._clock())
+        self._hold(pending)
+        return await self.answer(pending, reply)
+
+    def another_code(self, pending: Pending) -> None:
+        """Ask again where to send the code, after :meth:`may_send`; nothing is sent."""
+        owner, account_id = pending.owner, pending.account_id
+        if pending.challenge.kind != "code" or pending.sender is None or pending.code_sent is None:
+            return
+        # Not only when the choice is made: the code already received would be given up.
+        if self._is_limited(owner, account_id):
+            return
+        now = self._clock()
+        earliest = pending.code_sent + _BETWEEN_CODES
+        if now < earliest:
+            moment = whole_minute(earliest)
+            self._write(owner, account_id, "connect.another_soon", moment=moment)
+            return
+        self._drop(account_id)
+        step = secrets.token_urlsafe(32)
+        self._hold(replace(pending, challenge=pending.sender, asked=now, step=step, timer=None))
+
     async def answer(self, pending: Pending, reply: Reply) -> bool:
         """Send an answer once, after :meth:`may_send`; whether that finished the sign-in."""
+        question = pending.challenge
+        # The first code belongs to the sign-in, which is counted already.
+        again = question.kind == "choice" and question.prompt_key in pending.chosen
+        if again and not self._count(pending.owner, pending.account_id):
+            return False
+        if question.kind == "choice":
+            # Also if it fails: the code may have gone out nevertheless.
+            pending.chosen |= {question.prompt_key}
         pending.step = secrets.token_urlsafe(32)
         pending.in_use = True
         self._notes.pop((pending.owner, pending.account_id), None)
@@ -287,8 +354,9 @@ class SignIns:
         async def send(connector: Connector, ctx: Context) -> Session | Challenge:
             return await connector.answer(ctx, pending.challenge, reply)
 
+        kept = pending.credentials
         try:
-            result = await self._contact(pending.account_id, send, pending.credentials, None)
+            result = await self._contact(pending.account_id, send, kept, kept, None)
         except NotFoundError:
             self.forget_account(pending.account_id)
             raise
@@ -304,25 +372,66 @@ class SignIns:
             self._go_on(pending, result)
         return False
 
+    def _begin_attempt(self, owner: str, account_id: str) -> bool:
+        """Take the form of a new sign-in and count it; false if nothing may be sent.
+
+        Nothing is awaited here, so that the same form cannot come through twice.
+        """
+        self._attempts[account_id] = self._attempts.get(account_id, 0) + 1
+        if not self._count(owner, account_id):
+            return False
+        self._confirmed.pop((owner, account_id), None)
+        self._drop(account_id)
+        self._notes.pop((owner, account_id), None)
+        return True
+
+    def _count(self, owner: str, account_id: str) -> bool:
+        """Write down a request that counts, before it is made; false if it must not be."""
+        if self._is_limited(owner, account_id):
+            return False
+        try:
+            self._history.add(account_id)
+        except NotCountedError:
+            self._write(owner, account_id, "connect.not_counted")
+            return False
+        return True
+
+    def _is_limited(self, owner: str, account_id: str) -> bool:
+        """Whether the limit is reached; then a note says so."""
+        limit = self.limit(account_id)
+        if limit is None:
+            return False
+        moment = whole_minute(limit.until)
+        self._write(owner, account_id, limit.text, "connect.not_sent", moment=moment)
+        return True
+
     def _go_on(self, pending: Pending, result: Challenge | _Failure) -> None:
         """Keep the next question, or the same one after a failure, or give up."""
         if isinstance(result, Challenge):
             # A provider that repeats its question instead of refusing gets no further tries.
             same = result.kind == pending.challenge.kind
-            failures = pending.failures + 1 if same else 0
+            # Another code does not bring new tries.
+            another = result.kind == "code" and pending.sender is not None
+            failures = pending.failures + 1 if same else pending.failures if another else 0
             self._drop(pending.account_id)
             if failures >= _MOST_FAILURES:
                 self._history.fail(pending.account_id)
                 self._write(pending.owner, pending.account_id, "connect.start_again")
                 return
+            now = self._clock()
             following = Pending(
                 pending.account_id,
                 pending.owner,
                 pending.credentials,
                 result,
-                self._clock(),
+                now,
                 failures=failures,
+                chosen=pending.chosen,
+                sender=pending.sender,
+                code_sent=pending.code_sent,
             )
+            if result.kind == "code" and pending.challenge.kind == "choice":
+                following.sender, following.code_sent = pending.challenge, now
             self._hold(following)
             return
         pending.failures += 1
@@ -334,11 +443,17 @@ class SignIns:
         self._write(pending.owner, pending.account_id, *texts)
 
     async def _contact(
-        self, account_id: str, act: _Contact, credentials: Credentials, stored: Credentials | None
+        self,
+        account_id: str,
+        act: _Contact,
+        sent: Credentials,
+        kept: Credentials,
+        stored: Credentials | None,
     ) -> _Result:
         """One step at the provider, with the account locked for no longer than the limit.
 
-        ``stored`` are the credentials on record, if the step sends the password.
+        ``stored`` are the credentials on record, if the step sends the password. ``kept`` are
+        stored if the sign-in is finished.
         """
         # What was decided counts even if closing the client then fails or takes too long.
         decided: list[_Result] = []
@@ -349,16 +464,16 @@ class SignIns:
                 self._runner.operation(account_id) as (connector, ctx),
             ):
                 ctx = replace(ctx, save_session=_do_not_save)
-                state = self._begin(account_id, connector, credentials, stored)
+                state = self._begin(account_id, connector, sent, stored)
                 try:
-                    decided.append(await self._step(account_id, act(connector, ctx), credentials))
+                    decided.append(await self._step(account_id, act(connector, ctx), kept))
                 except (TimeoutError, asyncio.CancelledError):
                     # No answer in time, or a shutdown: that may be tried again.
                     self._give_back(account_id, state)
                     raise
                 if isinstance(decided[0], _Failure) and decided[0].category in REFUSALS:
                     self._note_refusal(account_id, decided[0].category, started)
-                self._settle(account_id, connector, decided[0], state, credentials == stored)
+                self._settle(account_id, connector, decided[0], state, sent == stored)
         except NotFoundError:
             raise
         except TimeoutError:
@@ -491,8 +606,10 @@ class SignIns:
     def _is_busy(self, account_id: str) -> bool:
         return self._runner.lock(account_id).locked()
 
-    def _write(self, owner: str, account_id: str, *texts: str) -> None:
-        self._notes[owner, account_id] = Note(texts, self._clock())
+    def _write(
+        self, owner: str, account_id: str, *texts: str, moment: datetime | None = None
+    ) -> None:
+        self._notes[owner, account_id] = Note(texts, self._clock(), moment)
 
     def _hold(self, pending: Pending) -> None:
         """Keep a question until it is answered or too old, unless nobody can answer it."""

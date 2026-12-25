@@ -3,26 +3,7 @@
 {% from "_parts.html" import csrf, waiting_line with context %}
 {% block title %}{{ t("connect.title") }}{% endblock %}
 {% block content %}
-<div id="live">
-  <h1>{{ t("connect.title") }}: {{ account.label }}</h1>
-  <p class="hint">{{ provider }}</p>
-  <div id="signin">
-  {% if busy %}
-  {{ waiting_line() }}
-  {% else %}
-  {% if note or attempts_left %}
-  <div class="notice" role="alert">
-    {% for text in note %}
-    <p>{{ t(text, maximum=longest_reply) }}</p>
-    {% endfor %}
-    {% if attempts_left %}
-    <p>{{ t.count("connect.attempts_left", attempts_left) }}</p>
-    {% endif %}
-  </div>
-  {% endif %}
-  {% if not available %}
-  <p>{{ t("connect.not_available") }}</p>
-  {% elif challenge %}
+{% macro asked() %}
   <form method="post" action="/accounts/{{ account.id }}/signin/answer">
     {{ csrf() }}
     <input type="hidden" name="step" value="{{ step }}">
@@ -45,12 +26,52 @@
     </div>
     <button>{{ t("connect.send_text") }}</button>
     {% endif %}
+    {% if pending %}
     <p class="hint">{{ t("connect.question_lifetime") }}</p>
+    {% endif %}
   </form>
+  {% if pending %}
+  {% if resend and challenge.kind == "code" %}
+  <form method="post" action="/accounts/{{ account.id }}/signin/another">
+    {{ csrf() }}
+    <input type="hidden" name="step" value="{{ step }}">
+    <button class="quiet">{{ t("connect.another_code") }}</button>
+  </form>
+  {% endif %}
   <form method="post" action="/accounts/{{ account.id }}/signin/restart">
     {{ csrf() }}
     <button class="quiet">{{ t("connect.restart") }}</button>
   </form>
+  {% endif %}
+{% endmacro %}
+<div id="live">
+  <h1>{{ t("connect.title") }}: {{ account.label }}</h1>
+  <p class="hint">{{ provider }}</p>
+  <div id="signin">
+  {% if busy %}
+  {{ waiting_line() }}
+  {% else %}
+  {% if note or attempts_left %}
+  <div class="notice" role="alert">
+    {% for text in note %}
+    <p>{{ t(text, maximum=longest_reply, moment=t.moment(note_moment) if note_moment else "") }}</p>
+    {% endfor %}
+    {% if attempts_left %}
+    <p>{{ t.count("connect.attempts_left", attempts_left) }}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if instructions and available %}
+  <ol class="steps">
+    {% for line in t(instructions).split("\n") %}
+    <li>{% for piece in line.split("`") %}{% if loop.index0 % 2 %}<code>{{ piece }}</code>{% else %}{{ piece }}{% endif %}{% endfor %}</li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if not available %}
+  <p>{{ t("connect.not_available") }}</p>
+  {% elif pending %}
+  {{ asked() }}
   {% else %}
   {% if risky %}
   <p class="notice warn">{{ t("connect.may_lock") }}</p>
@@ -66,7 +87,9 @@
     <p>{{ t("connect.anyway_explained") }}</p>
     <button class="quiet">{{ t("connect.anyway") }}</button>
   </form>
-  {% else %}
+  {% elif challenge %}
+  {{ asked() }}
+  {% elif inputs %}
   <p>{{ t("connect.intro") }}</p>
   <form method="post" action="/accounts/{{ account.id }}/signin">
     {{ csrf() }}
@@ -86,7 +109,7 @@
     {% endfor %}
     <button>{{ t("signin.submit") }}</button>
   </form>
-  <p class="hint">{{ t("connect.stored") }}</p>
+  <p class="hint">{{ t("connect.stored" if keeps_credentials else "connect.not_stored") }}</p>
   {% endif %}
   {% endif %}
   {% endif %}

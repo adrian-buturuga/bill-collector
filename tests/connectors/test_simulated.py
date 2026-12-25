@@ -23,7 +23,12 @@ from bill_collector.connectors.base import (
 )
 from bill_collector.connectors import simulated
 from bill_collector.connectors.registry import Registry
-from bill_collector.connectors.simulated import SimulatedConnector, SimulatedSmsConnector
+from bill_collector.connectors.simulated import (
+    SimulatedCodesConnector,
+    SimulatedConnector,
+    SimulatedPasteConnector,
+    SimulatedSmsConnector,
+)
 from bill_collector.domain.bills import BillStatus, derive_status, today_in_bucharest
 
 
@@ -72,6 +77,84 @@ class TestSimulatedSms(SimulatedContract):
         session = await connector.answer(ctx, code, "123456")
         assert not isinstance(session, Challenge)
         return session
+
+
+class TestSimulatedCodes(SimulatedContract):
+    def connector(self) -> Connector:
+        return SimulatedCodesConnector()
+
+    async def sign_in(
+        self, connector: Connector, ctx: Context, credentials: Credentials
+    ) -> Session:
+        choice = await connector.login(ctx, credentials)
+        assert isinstance(choice, Challenge) and choice.kind == "choice"
+        code = await connector.answer(ctx, choice, choice.options[1][0])
+        assert isinstance(code, Challenge) and code.kind == "code"
+        session = await connector.answer(ctx, code, "123456")
+        assert not isinstance(session, Challenge)
+        return session
+
+
+class TestSimulatedPaste(SimulatedContract):
+    def connector(self) -> Connector:
+        return SimulatedPasteConnector()
+
+    def credentials(self) -> Credentials:
+        return {"pasted": "sim-refresh.normal"}
+
+    def wrong_credentials(self) -> Credentials:
+        return {"pasted": "sim-refresh.wrong_password"}
+
+    async def sign_in(
+        self, connector: Connector, ctx: Context, credentials: Credentials
+    ) -> Session:
+        question = await connector.login(ctx, {})
+        assert isinstance(question, Challenge) and question.kind == "paste"
+        session = await connector.answer(ctx, question, credentials["pasted"])
+        assert not isinstance(session, Challenge)
+        return session
+
+
+def test_the_codes_provider_asks_where_to_send_and_keeps_no_password() -> None:
+    connector = SimulatedCodesConnector()
+    harness = harness_for(connector)
+    choice = harness.run(lambda ctx: connector.login(ctx, credentials()))
+    assert isinstance(choice, Challenge)
+    assert [key for key, _ in choice.options] == ["sms", "email"]
+    assert not connector.manifest.keeps_credentials and connector.manifest.interactive_login
+    assert connector.provider.codes_sent == 0
+    code = harness.run(lambda ctx: connector.answer(ctx, choice, "email"))
+    assert isinstance(code, Challenge) and connector.provider.codes_sent == 1
+    for challenge in (choice, code):
+        assert credentials()["password"] not in str(challenge.state)
+
+
+def test_the_codes_provider_asks_for_the_address_if_there_are_several() -> None:
+    connector = SimulatedCodesConnector()
+    harness = harness_for(connector)
+
+    async def steps(ctx: Context) -> Session | Challenge:
+        choice = await connector.login(ctx, credentials("multi_address"))
+        assert isinstance(choice, Challenge)
+        code = await connector.answer(ctx, choice, "sms")
+        assert isinstance(code, Challenge)
+        address = await connector.answer(ctx, code, "123456")
+        assert isinstance(address, Challenge) and address.kind == "choice"
+        assert address.prompt_key != choice.prompt_key and len(address.options) == 2
+        return await connector.answer(ctx, address, address.options[1][0])
+
+    session = harness.run(steps)
+    assert not isinstance(session, Challenge) and "token" in session
+    assert connector.provider.codes_sent == 1
+
+
+def test_the_paste_provider_asks_at_once_without_a_request() -> None:
+    connector = SimulatedPasteConnector()
+    harness = harness_for(connector)
+    question = harness.run(lambda ctx: connector.login(ctx, {}))
+    assert isinstance(question, Challenge) and question.kind == "paste"
+    assert harness.requests == []
+    assert connector.manifest.fields == () and connector.manifest.instructions_key
 
 
 def harness_for(connector: SimulatedConnector) -> Harness:
@@ -246,7 +329,12 @@ def test_challenge_state_is_not_in_its_repr() -> None:
 
 def test_registry() -> None:
     registry = Registry(enable_simulated=True, providers=())
-    assert [c.manifest.id for c in registry.all()] == ["simulated", "simulated_sms"]
+    assert [c.manifest.id for c in registry.all()] == [
+        "simulated",
+        "simulated_sms",
+        "simulated_codes",
+        "simulated_paste",
+    ]
     assert registry.get("simulated").manifest.hosts == frozenset({"simulated.invalid"})
     assert not registry.get("simulated").manifest.interactive_login
     assert registry.get("simulated_sms").manifest.interactive_login

@@ -1,10 +1,12 @@
 import asyncio
+import dataclasses
 import io
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
+from html import unescape
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -12,10 +14,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from sqlalchemy.exc import OperationalError
-from website import NOW, RIGHT, Browser, Site, csrf_in, open_site, part, words
+from website import KEY, NOW, RIGHT, Browser, Site, csrf_in, open_site, part, words
 
 import bill_collector.connectors
 from bill_collector.connectors.base import (
+    LONGEST_PASTE,
     Challenge,
     ConnectorError,
     Context,
@@ -33,11 +36,13 @@ from bill_collector.domain.bills import LocationFacts
 from bill_collector.domain.money import Money
 from bill_collector.logs import configure_logging
 from bill_collector.scheduler import slot_for
-from bill_collector.storage.repo import AccountState, RunOutcome
-from bill_collector.vault import VaultError
+from bill_collector.storage.backup import back_up
+from bill_collector.storage.repo import AccountState, Repo, RunOutcome, open_database
+from bill_collector.vault import Vault, VaultError
 from bill_collector.web import signin, signin_pages
 from bill_collector.web.present import CATEGORIES
 from bill_collector.web.shield import _BODY_LIMIT
+from bill_collector.web.translations import load_texts
 
 TYPED = "Hunter2-<&>-părolă"
 SAVED = "an-older-password"
@@ -329,12 +334,12 @@ def test_a_pasted_text_is_asked_for_in_a_large_field(
     account = add_account(site)
     provider.on_login = result(Challenge("paste", "connector.simulated.enter_code"))
     page = browser.follow(log_in(browser, account))
-    assert "<textarea" in page.text and "5000 characters" in part(page, "signin")
+    assert "<textarea" in page.text and "16000 characters" in part(page, "signin")
     # The most expensive characters take twelve bytes each on the way here.
-    longest = "\U0001f9fe" * 5000
+    longest = "\U0001f9fe" * 16_000
     page = browser.follow(answer(browser, account, longest + "x"))
     text = part(page, "signin")
-    assert "too long" in text and "5000" in text and "othing was sent" in text
+    assert "too long" in text and "16000" in text and "othing was sent" in text
     assert provider.answers == [] and "attempts left" not in text
     assert answer(browser, account, longest).headers["location"] == "/?notice=signed_in"
     assert provider.answers == [longest]
@@ -345,7 +350,9 @@ def test_the_largest_allowed_forms_fit_into_a_request(site: Site) -> None:
     for connector in site.services.registry.all():
         fields = len(connector.manifest.fields)
         assert fields * signin_pages._LONGEST_VALUE * 12 + rest <= _BODY_LIMIT
-    assert max(signin_pages._LONGEST_REPLY.values()) * 12 + rest <= _BODY_LIMIT
+    replies = dict(signin_pages._LONGEST_REPLY)
+    assert replies.pop("paste") == LONGEST_PASTE
+    assert max(replies.values()) * 12 + rest <= _BODY_LIMIT
 
 
 # The form
@@ -1632,6 +1639,8 @@ def test_every_text_a_connector_names_exists() -> None:
     assert {"rejected", "http_status", "network_error", "not_json"} <= details
     assert details <= signin.DETAILS.keys()
     assert set(ErrorCategory) == CATEGORIES.keys()
+    instructions = set(re.findall(r'instructions_key="([a-z_.]+)"', source))
+    assert instructions and instructions <= load_texts("ro").keys() & load_texts("en").keys()
 
 
 def test_sign_ins_and_checks_share_one_limit(
@@ -1656,3 +1665,494 @@ def test_sign_ins_and_checks_share_one_limit(
     assert site.repo.list_runs(account, 1)[0].category == ErrorCategory.LOGIN_LIMIT
     assert "3 times" in part(browser.get(path_of(account)), "signin")
     assert "field_password" not in browser.get(path_of(account)).text
+
+
+# Codes and pasted tokens
+
+CODES, PASTE = "simulated_codes", "simulated_paste"
+WRONG_CODE = "000000"
+# What the Romanian and English instructions of the pasting provider say to run.
+COMMAND = 'copy("sim-refresh.normal")'
+
+
+def simulated(site: Site, connector: str) -> Any:
+    return site.services.registry.get(connector)
+
+
+def another(browser: Browser, account: str) -> httpx.Response:
+    form = form_of(browser.get(path_of(account)))
+    return browser.post(path_of(account) + "/another", **form)
+
+
+def counted(site: Site, account: str) -> int:
+    return len(site.repo.list_login_attempts(account))
+
+
+def shown(browser: Browser, account: str) -> str:
+    return part(browser.get(path_of(account)), "signin")
+
+
+def to_the_code(site: Site, browser: Browser, **values: str) -> str:
+    """A sign-in of the provider with codes, up to the question for the code."""
+    account = add_account(site, CODES)
+    browser.follow(log_in(browser, account, **values))
+    browser.follow(answer(browser, account, "0"))
+    return account
+
+
+def held_in(question: Any) -> str:
+    """Everything a pending question keeps, also what is left out of its ``repr``."""
+    kept = [getattr(question, item.name) for item in dataclasses.fields(question)]
+    challenges = [question.challenge, question.sender]
+    states = [item.state for item in challenges if item is not None]
+    return f"{kept}{states}"
+
+
+def broken_login(connector: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail with an error whose message holds the password."""
+
+    async def breaks(ctx: Context, credentials: Credentials) -> Session:
+        raise RuntimeError(f"surprise {credentials['password']}")
+
+    monkeypatch.setattr(connector, "login", breaks)
+
+
+def answer_that_never_comes(connector: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def never(ctx: Context, challenge: Challenge, reply: Reply) -> Session:
+        await asyncio.sleep(10)
+        return {}
+
+    monkeypatch.setattr(signin, "TIME_LIMIT", timedelta(milliseconds=50))
+    monkeypatch.setattr(connector, "answer", never)
+
+
+def go_through(
+    site: Site, browser: Browser, account: str, outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sign-in with a password that is not kept, up to ``outcome``."""
+    connector = simulated(site, CODES)
+    if outcome == "fault":
+        broken_login(connector, monkeypatch)
+    scenario = "wrong_password" if outcome == "rejected" else "normal"
+    browser.follow(log_in(browser, account, field_scenario=scenario))
+    if outcome in ("rejected", "fault"):
+        return
+    browser.follow(answer(browser, account, "0"))
+    if outcome == "success":
+        answer(browser, account, "123456")
+        site.settle()
+    elif outcome == "wrong_codes":
+        for _ in range(3):
+            browser.follow(answer(browser, account, WRONG_CODE))
+    elif outcome == "expiry":
+        site.wait(minutes=10)
+    elif outcome == "too_slow":
+        answer_that_never_comes(connector, monkeypatch)
+        browser.follow(answer(browser, account, "123456"))
+
+
+def assert_in_no_database(site: Site, tmp_path: Path, text: str) -> None:
+    """Neither in a file, nor in a backup, nor in anything stored encrypted."""
+    copy = tmp_path / "copy" / "bill-collector.db"
+    copy.parent.mkdir()
+    back_up(tmp_path / "bill-collector.db", copy)
+    for file in tmp_path.rglob("*"):
+        assert file.is_dir() or text.encode() not in file.read_bytes(), file.name
+    engine = open_database(copy.parent)
+    try:
+        for database in (site.repo, Repo(engine)):
+            vault = Vault(database, KEY, lambda: site.now)
+            for record_ in database.list_secrets():
+                assert text not in str(vault.load(record_.account_id, record_.kind))
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "rejected", "wrong_codes", "expiry", "too_slow", "fault", "restart"]
+)
+def test_a_password_that_is_not_kept_is_nowhere(
+    site: Site, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    seen: list[httpx.Response] = []
+    held: list[str] = []
+
+    class Watching(Browser):
+        def send(self, method: str, path: str, **options: Any) -> httpx.Response:
+            seen.append(super().send(method, path, **options))
+            held.extend(held_in(question) for question in pending(site).values())
+            return seen[-1]
+
+    def watching() -> Browser:
+        browser = Watching(site.app, "http://127.0.0.1:8080", "192.0.2.7", site.loop)
+        browser.sign_in()
+        return browser
+
+    log = io.StringIO()
+    root = logging.getLogger()
+    before = (root.handlers, root.level)
+    configure_logging(logging.DEBUG, log)
+    try:
+        browser = watching()
+        account = add_account(site, CODES)
+        go_through(site, browser, account, outcome, monkeypatch)
+        if outcome == "restart":
+            site.app = site.start()
+            browser = watching()
+        for path in (path_of(account), "/", "/accounts", "/health", "/settings"):
+            browser.get(path)
+    finally:
+        root.handlers, root.level = before
+    assert (stored(site, account)[1] is not None) == (outcome == "success")
+    for text in [*held, log.getvalue(), *(response.text for response in seen)]:
+        assert "Hunter2" not in text
+    assert_in_no_database(site, tmp_path, "Hunter2")
+
+
+def test_the_other_details_are_filled_in_next_time(site: Site, browser: Browser) -> None:
+    account = add_account(site, CODES)
+    page = browser.get(path_of(account))
+    assert "is not saved" in part(page, "signin")
+    assert "A password is never shown again" not in part(page, "signin")
+    browser.follow(log_in(browser, account, field_scenario="normal"))
+    browser.follow(answer(browser, account, "0"))
+    answer(browser, account, "123456")
+    site.settle()
+    assert stored(site, account)[0] == {"username": "owner", "scenario": "normal"}
+    assert stored(site, account)[2] is AccountState.OK
+    page = browser.get(path_of(account))
+    assert 'value="owner"' in page.text and "Saved." not in page.text
+    assert re.search(r'name="field_password"[^>]*\srequired', page.text)
+    # So it is asked for again.
+    refused = log_in(browser, account, password="")
+    assert refused.status_code == 422 and 'id="field_password-error"' in refused.text
+    assert simulated(site, CODES).provider.logins == 1
+
+
+def test_a_code_is_sent_once_for_each_click(
+    site: Site, browser: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector = simulated(site, CODES)
+    account = add_account(site, CODES)
+    page = browser.follow(log_in(browser, account))
+    # Looking, however often, sends nothing, also where there is only one place to send to.
+    browser.get(path_of(account))
+    assert connector.provider.codes_sent == 0 and "Send the code" not in shown(browser, account)
+    form = form_of(page, reply="1")
+    held, reached = asyncio.Event(), asyncio.Event()
+    original = connector.answer
+
+    async def slowly(ctx: Context, challenge: Challenge, reply: Reply) -> Any:
+        reached.set()
+        await held.wait()
+        return await original(ctx, challenge, reply)
+
+    monkeypatch.setattr(connector, "answer", slowly)
+    path = path_of(account) + "/answer"
+
+    async def both() -> None:
+        first = asyncio.create_task(browser.client.post(path, data=form))
+        await reached.wait()
+        await asyncio.wait_for(browser.client.post(path, data=form), 5)
+        held.set()
+        await first
+
+    site.run(both())
+    # A reload, the back button and a second tab send the same form again.
+    browser.post(path, **form)
+    browser.get(path_of(account))
+    assert connector.provider.codes_sent == 1
+    assert "Code you received" in shown(browser, account)
+
+
+def test_a_wrong_code_can_be_corrected_twice_without_a_new_one(
+    site: Site, browser: Browser
+) -> None:
+    account = to_the_code(site, browser)
+    for left in ("2 attempts left", "1 attempt left"):
+        page = browser.follow(answer(browser, account, WRONG_CODE))
+        assert left in part(page, "signin")
+    assert answer(browser, account, "123456").headers["location"] == "/?notice=signed_in"
+    assert simulated(site, CODES).provider.codes_sent == 1
+    assert counted(site, account) == 1
+
+
+def test_another_code_takes_a_click_a_minute_and_counts(site: Site, browser: Browser) -> None:
+    provider = simulated(site, CODES).provider
+    account = to_the_code(site, browser)
+    assert "Send me another code" in shown(browser, account)
+    site.wait(seconds=59)
+    early = browser.follow(another(browser, account))
+    assert "another one from 23 Dec 2026, 10:01" in part(early, "signin")
+    assert 'autocomplete="one-time-code"' in early.text
+    site.wait(seconds=1)
+    again = browser.follow(another(browser, account))
+    # The question where to send it, and nothing is sent yet.
+    assert "Where should the code be sent?" in part(again, "signin")
+    assert provider.codes_sent == 1 and counted(site, account) == 1
+    page = browser.follow(answer(browser, account, "0"))
+    assert provider.codes_sent == 2 and counted(site, account) == 2
+    assert 'autocomplete="one-time-code"' in page.text
+    assert answer(browser, account, "123456").headers["location"] == "/?notice=signed_in"
+    assert counted(site, account) == 2
+
+
+def test_the_old_forms_send_no_other_code(site: Site, browser: Browser) -> None:
+    provider = simulated(site, CODES).provider
+    account = to_the_code(site, browser)
+    site.wait(minutes=1)
+    form = form_of(browser.get(path_of(account)))
+    browser.post(path_of(account) + "/another", **form)
+    browser.post(path_of(account) + "/another", **form)
+    assert provider.codes_sent == 1
+    choice = form_of(browser.get(path_of(account)), reply="0")
+    for _ in range(2):
+        browser.post(path_of(account) + "/answer", **choice)
+    assert provider.codes_sent == 2 and counted(site, account) == 2
+
+
+def test_wrong_codes_are_counted_across_a_new_one(site: Site, browser: Browser) -> None:
+    account = to_the_code(site, browser)
+    for _ in range(2):
+        browser.follow(answer(browser, account, WRONG_CODE))
+    site.wait(minutes=1)
+    browser.follow(another(browser, account))
+    page = browser.follow(answer(browser, account, "0"))
+    assert "1 attempt left" in part(page, "signin")
+    page = browser.follow(answer(browser, account, WRONG_CODE))
+    assert "Start again" in part(page, "signin") and pending(site) == {}
+
+
+def test_no_other_code_is_offered_without_a_question_where_to_send_it(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CODE)
+    page = browser.follow(log_in(browser, account))
+    assert "another code" not in page.text
+    site.wait(minutes=5)
+    browser.follow(another(browser, account))
+    assert 'autocomplete="one-time-code"' in browser.get(path_of(account)).text
+    assert provider.answers == [] and len(provider.logins) == 1
+
+
+def test_the_limit_stops_another_code_and_keeps_the_question(site: Site, browser: Browser) -> None:
+    account = to_the_code(site, browser)
+    for _ in range(2):
+        site.services.runner.attempts.add(account)
+    site.wait(minutes=1)
+    page = browser.follow(another(browser, account))
+    text = part(page, "signin")
+    assert "3 times" in text and "othing was sent" in text and "10:15" in text
+    # The code that was received can still be used.
+    assert answer(browser, account, "123456").headers["location"] == "/?notice=signed_in"
+    assert simulated(site, CODES).provider.codes_sent == 1
+
+
+@pytest.mark.parametrize("why", ["limit", "not_counted"])
+def test_another_code_that_cannot_be_counted_is_not_sent(
+    site: Site, browser: Browser, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    account = to_the_code(site, browser)
+    site.wait(minutes=1)
+    browser.follow(another(browser, account))
+    if why == "limit":
+        for _ in range(2):
+            site.services.runner.attempts.add(account)
+    else:
+
+        def refuse(*args: object, **kwargs: object) -> None:
+            raise OperationalError("INSERT", {}, Exception("disk full"))
+
+        monkeypatch.setattr(site.repo, "add_login_attempt", refuse)
+    page = browser.follow(answer(browser, account, "0"))
+    expected = "3 times" if why == "limit" else "could not be recorded"
+    assert expected in part(page, "signin")
+    assert "Where should the code be sent?" in part(page, "signin")
+    assert simulated(site, CODES).provider.codes_sent == 1
+
+
+def test_a_send_that_is_tried_again_counts_again(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    account = add_account(site)
+    provider.on_login = result(CHOICE)
+    provider.on_answer = result(error(ErrorCategory.PROVIDER_UNAVAILABLE, "http_status"))
+    browser.follow(log_in(browser, account))
+    browser.follow(answer(browser, account, "0"))
+    # The first may or may not have gone out.
+    assert counted(site, account) == 1
+    provider.on_answer = result(CODE)
+    page = browser.follow(answer(browser, account, "0"))
+    assert counted(site, account) == 2 and len(provider.answers) == 2
+    # The send that failed used up none of the tries for the code.
+    assert "attempts left" not in part(page, "signin")
+
+
+def test_the_question_for_the_address_is_no_new_code(site: Site, browser: Browser) -> None:
+    account = to_the_code(site, browser, field_scenario="multi_address")
+    page = browser.follow(answer(browser, account, "123456"))
+    assert "Which address" in part(page, "signin") and "another code" not in page.text
+    assert answer(browser, account, "1").headers["location"] == "/?notice=signed_in"
+    assert counted(site, account) == 1 and simulated(site, CODES).provider.codes_sent == 1
+
+
+def test_a_provider_without_fields_shows_its_question_at_once(site: Site, browser: Browser) -> None:
+    account = add_account(site, PASTE, state=AccountState.OK)
+    page = browser.get(path_of(account))
+    [field] = re.findall(r"<textarea[^>]*>", page.text)
+    assert 'autocomplete="off"' in field and 'spellcheck="false"' in field
+    assert "maxlength" not in field
+    assert "<input" not in page.text.replace('<input type="hidden"', "")
+    assert "Start again" not in part(page, "signin")
+    assert simulated(site, PASTE).provider.pasted == []
+    assert pending(site) == {} and counted(site, account) == 0
+    [state] = site.repo.list_accounts()
+    assert state.state is AccountState.OK and state.last_sign_in_at is None
+
+
+@pytest.mark.parametrize("language", ["en", "ro"])
+def test_the_instructions_show_the_command_to_copy(
+    site: Site, browser: Browser, language: str
+) -> None:
+    account = add_account(site, PASTE)
+    page = browser.get(path_of(account), params={"lang": language})
+    [steps] = re.findall(r'(?s)<ol class="steps">(.*?)</ol>', page.text)
+    assert steps.count("<li>") == 4
+    [command] = re.findall(r"<code>(.*?)</code>", steps, re.DOTALL)
+    assert unescape(command) == COMMAND
+    assert page.text.index('class="steps"') < page.text.index("<textarea")
+    assert "<script>" not in page.text
+
+
+def test_what_the_command_copies_signs_in(site: Site, browser: Browser) -> None:
+    account = add_account(site, PASTE)
+    done = answer(browser, account, "sim-refresh.normal")
+    assert done.headers["location"] == "/?notice=signed_in"
+    site.settle()
+    credentials, session, state = stored(site, account)
+    assert credentials == {} and session["token"].startswith("sim.normal.")
+    assert state is AccountState.OK and counted(site, account) == 1
+
+
+def test_a_long_pasted_text_arrives_whole(site: Site, browser: Browser) -> None:
+    provider = simulated(site, PASTE).provider
+    account = add_account(site, PASTE)
+    # Every character takes twelve bytes on the way here.
+    longest = "\U0001f9fe" * 16_000
+    page = browser.follow(answer(browser, account, longest))
+    assert provider.pasted == [longest]
+    assert "did not accept" in part(page, "signin") and "\U0001f9fe" not in page.text
+    page = browser.follow(answer(browser, account, longest + "x"))
+    text = part(page, "signin")
+    assert "too long" in text and "16000" in text and "othing was sent" in text
+    assert "\U0001f9fe" not in page.text and len(provider.pasted) == 1
+    # A browser sends a line break as two characters.
+    lines = "sim-refresh.normal\r\n" + "x" * (16_000 - 19)
+    assert answer(browser, account, lines).headers["location"] == "/?notice=signed_in"
+    assert provider.pasted[-1] == lines.replace("\r\n", "\n")
+
+
+def test_a_pasted_text_is_never_shown_again_or_kept(site: Site, browser: Browser) -> None:
+    log = io.StringIO()
+    root = logging.getLogger()
+    before = (root.handlers, root.level)
+    configure_logging(logging.DEBUG, log)
+    try:
+        account = add_account(site, PASTE)
+        for pasted in ("sim-refresh.down Hunter2", "sim-refresh.wrong_password Hunter2"):
+            page = browser.follow(answer(browser, account, pasted))
+            assert "Hunter2" not in page.text and "Hunter2" not in held_in(pending(site)[account])
+    finally:
+        root.handlers, root.level = before
+    assert "Hunter2" not in log.getvalue() and site.repo.list_secrets() == []
+    # One sign-in, however often the text has to be pasted again.
+    assert counted(site, account) == 1
+
+
+def test_starting_again_makes_the_next_text_count(site: Site, browser: Browser) -> None:
+    account = add_account(site, PASTE)
+    for _ in range(3):
+        browser.follow(answer(browser, account, "nothing"))
+    assert pending(site) == {} and counted(site, account) == 1
+    browser.follow(answer(browser, account, "nothing"))
+    assert counted(site, account) == 2
+
+
+def test_a_text_pasted_twice_at_once_is_sent_once(
+    site: Site, browser: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector = simulated(site, PASTE)
+    account = add_account(site, PASTE)
+    path = path_of(account) + "/answer"
+    form = form_of(browser.get(path_of(account)), reply="sim-refresh.normal")
+    held, reached = asyncio.Event(), asyncio.Event()
+    original = connector.answer
+
+    async def slowly(ctx: Context, challenge: Challenge, reply: Reply) -> Any:
+        reached.set()
+        await held.wait()
+        return await original(ctx, challenge, reply)
+
+    monkeypatch.setattr(connector, "answer", slowly)
+
+    async def both() -> httpx.Response:
+        first = asyncio.create_task(browser.client.post(path, data=form))
+        await reached.wait()
+        await asyncio.wait_for(browser.client.post(path, data=form), 5)
+        held.set()
+        return await first
+
+    assert site.run(both()).headers["location"] == "/?notice=signed_in"
+    browser.post(path, **form)
+    assert len(connector.provider.pasted) == 1 and counted(site, account) == 1
+
+
+def test_a_text_is_not_asked_for_beyond_the_limit(site: Site, browser: Browser) -> None:
+    account = add_account(site, PASTE)
+    form = form_of(browser.get(path_of(account)), reply="sim-refresh.normal")
+    for _ in range(3):
+        site.services.runner.attempts.add(account)
+    page = browser.get(path_of(account))
+    assert "3 times" in part(page, "signin") and "<textarea" not in page.text
+    page = browser.follow(browser.post(path_of(account) + "/answer", **form))
+    assert "othing was sent" in part(page, "signin")
+    assert simulated(site, PASTE).provider.pasted == []
+
+
+def test_a_text_after_a_refusal_must_be_confirmed(site: Site, browser: Browser) -> None:
+    account = add_account(site, PASTE)
+    form = form_of(browser.get(path_of(account)), reply="sim-refresh.normal")
+    record(site, account, ErrorCategory.BLOCKED)
+    page = browser.get(path_of(account))
+    assert "Try anyway" in page.text and "<textarea" not in page.text
+    browser.post(path_of(account) + "/answer", **form)
+    assert simulated(site, PASTE).provider.pasted == []
+    browser.follow(try_anyway(browser, account))
+    assert "refused our requests" in shown(browser, account)
+    done = answer(browser, account, "sim-refresh.normal")
+    assert done.headers["location"].startswith("/?notice=signed_in")
+
+
+def test_a_first_question_that_fails_is_explained(
+    site: Site, browser: Browser, provider: Scripted
+) -> None:
+    provider.manifest = replace(provider.manifest, fields=())
+    provider.on_login = result(RuntimeError("surprise"))
+    page = browser.get(path_of(add_account(site)))
+    assert page.status_code == 200 and "unexpected" in part(page, "signin")
+
+
+def test_only_the_pasted_text_may_be_larger_than_other_forms(site: Site, browser: Browser) -> None:
+    account = add_account(site, PASTE)
+    headers = {"content-type": "application/x-www-form-urlencoded"}
+
+    def post(path: str, size: int) -> int:
+        body = b"x" * size
+        return browser.send("POST", path, content=body, headers=headers).status_code
+
+    largest = LONGEST_PASTE * 12 + 1024
+    answers = path_of(account) + "/answer"
+    assert post(answers, largest) != 413 and post(answers, largest + 1) == 413
+    for path in (path_of(account), path_of(account) + "/another", "/households"):
+        assert post(path, _BODY_LIMIT + 1) == 413

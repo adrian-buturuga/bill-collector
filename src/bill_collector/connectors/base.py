@@ -20,6 +20,9 @@ type Credentials = dict[str, str]
 type Reply = str
 Session = dict[str, Any]
 
+# The most characters an answer to a ``paste`` challenge may have.
+LONGEST_PASTE = 16_000
+
 _DETAIL_KEY = re.compile(r"[a-z][a-z0-9_.]{0,63}")
 
 
@@ -40,6 +43,16 @@ class Manifest:
 
     ``unique_bill_ids`` says that the provider never gives two bills of an account the same ID,
     so that a bill named at another address is the same one, moved.
+
+    A sign-in of a connector without ``fields`` starts with a question, and its ``login`` must
+    make no request: it runs whenever the sign-in page is opened.
+
+    Without ``keeps_credentials``, the secret fields are forgotten after the request that sends
+    them and never stored; the connector keeps them out of :attr:`Challenge.state` and needs
+    ``interactive_login``, because a check has nothing to sign in with.
+
+    ``instructions_key`` names a text with one step a line, shown above the form; what stands
+    between backticks is shown as a command to copy. Braces are written twice.
     """
 
     id: str
@@ -49,6 +62,8 @@ class Manifest:
     interactive_login: bool = False
     keep_alive: timedelta | None = None
     unique_bill_ids: bool = False
+    keeps_credentials: bool = True
+    instructions_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

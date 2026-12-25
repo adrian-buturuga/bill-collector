@@ -68,13 +68,16 @@ def _must(happened: object, what: str) -> None:
         raise SystemExit(f"this change did not work: {what}")
 
 
+_SIMULATED = ("simulated", "simulated_sms", "simulated_codes", "simulated_paste")
+
+
 def not_simulated(page: str) -> list[str]:
     """The providers that the page offers for a new account and that are not invented."""
     found = re.search(r'<select id="connector" name="connector">(.*?)</select>', page, re.DOTALL)
     if found is None:
         raise SystemExit("/accounts offers no provider")
     offered = re.findall(r'<option value="([^"]*)"', found[1])
-    return [name for name in offered if name not in ("simulated", "simulated_sms")]
+    return [name for name in offered if name not in _SIMULATED]
 
 
 def _households(client: httpx.Client) -> list[str]:

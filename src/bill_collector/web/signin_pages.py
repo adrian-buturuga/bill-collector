@@ -9,7 +9,14 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from bill_collector.connectors.base import Challenge, Connector, Credentials, Field, Reply
+from bill_collector.connectors.base import (
+    LONGEST_PASTE,
+    Challenge,
+    Connector,
+    Credentials,
+    Field,
+    Reply,
+)
 from bill_collector.storage.repo import Account, NotFoundError
 from bill_collector.vault import VaultError
 from bill_collector.web.auth import Admin
@@ -23,8 +30,9 @@ from bill_collector.web.present import (
 from bill_collector.web.signin import SignIns
 
 _LONGEST_VALUE = 1024
-# A character can take twelve bytes in a form, and the whole of it has to fit into 64 KiB.
-_LONGEST_REPLY = {"choice": 3, "code": 64, "paste": 5000}
+# A character can take twelve bytes in a form, and the whole of it has to fit into a request;
+# the pasted text has a larger limit of its own, in :mod:`.shield`.
+_LONGEST_REPLY = {"choice": 3, "code": 64, "paste": LONGEST_PASTE}
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,10 +142,15 @@ def _stored(request: Request, account: Account) -> Credentials | None:
 def _usable(request: Request, account: Account, connector: Connector) -> Credentials:
     """The stored values that the form may show or keep using."""
     stored = _stored(request, account) or {}
-    if not _signins(request).needs_new_secrets(account):
+    keeps = connector.manifest.keeps_credentials
+    if keeps and not _signins(request).needs_new_secrets(account):
         return stored
+    return _without_secrets(connector, stored)
+
+
+def _without_secrets(connector: Connector, values: Credentials) -> Credentials:
     secret = {item.name for item in connector.manifest.fields if item.secret}
-    return {name: value for name, value in stored.items() if name not in secret}
+    return {name: value for name, value in values.items() if name not in secret}
 
 
 async def _form(request: Request) -> dict[str, str]:
@@ -151,26 +164,39 @@ def _page(
     account: Account,
     connector: Connector | None,
     entries: _Entries | None = None,
+    first: Challenge | None = None,
 ) -> Response:
+    """``first`` is the question of a connector without fields, if nothing is pending."""
     signins, owner = _signins(request), session.token_hash
     pending = signins.pending(owner, account.id)
     note = signins.note(owner, account.id)
     hold = request.app.state.services.scheduler.held_until(account.id)
     limit = signins.limit(account.id)
+    manifest = connector.manifest if connector else None
+    texts = note.texts if note else ()
+    busy = is_busy(request, account.id)
+    if manifest and not manifest.fields and not (pending or first or busy):
+        texts = (*texts, "connect.unexpected")
     if entries is None and connector is not None:
         entries = _Entries(connector.manifest.fields, _usable(request, account, connector))
+    question = pending.challenge if pending else first
     return live_page(
         request,
         "account_signin.html",
-        is_busy(request, account.id),
+        busy,
         status=422 if entries and entries.errors else 200,
         account=account,
         provider=provider_name(request, account.connector),
         available=connector is not None,
-        challenge=pending.challenge if pending else None,
+        challenge=pending.challenge if pending else first,
+        pending=pending is not None,
+        resend=pending is not None and pending.sender is not None,
+        instructions=manifest.instructions_key if manifest else None,
+        keeps_credentials=manifest.keeps_credentials if manifest else True,
         attempts_left=pending.attempts_left if pending and pending.failures else None,
         step=pending.step if pending else signins.first_step(owner, account.id),
-        note=note.texts if note else (),
+        note=texts,
+        note_moment=note.moment if note else None,
         inputs=entries.inputs() if entries else [],
         limit=limit,
         limit_ends=whole_minute(limit.until) if limit else None,
@@ -178,7 +204,7 @@ def _page(
         confirmed=hold is not None and signins.is_confirmed(owner, account.id, hold),
         risky=signins.is_risky(account.id),
         longest_value=_LONGEST_VALUE,
-        longest_reply=_LONGEST_REPLY[pending.challenge.kind] if pending else 0,
+        longest_reply=_LONGEST_REPLY[question.kind] if question else 0,
     )
 
 
@@ -197,7 +223,12 @@ def _signed_in(request: Request, account_id: str) -> Response:
 async def sign_in_page(request: Request, account_id: str, session: Admin) -> Response:
     """The credentials form, or the question the provider asked."""
     account = find_account(request, account_id)
-    return _page(request, session, account, _connector(request, account))
+    connector, signins = _connector(request, account), _signins(request)
+    first = None
+    without_fields = connector is not None and not connector.manifest.fields
+    if without_fields and signins.pending(session.token_hash, account.id) is None:
+        first = await signins.first_question(account.id)
+    return _page(request, session, account, connector, first=first)
 
 
 @router.post("/accounts/{account_id}/signin")
@@ -207,17 +238,21 @@ async def start(request: Request, account_id: str, session: Admin) -> Response:
     account = find_account(request, account_id)
     connector, signins = _connector(request, account), _signins(request)
     owner = session.token_hash
-    if connector is None or not signins.may_start(owner, account.id, form.get("step", "")):
+    # Without fields, a sign-in starts with the answer to a question.
+    if connector is None or not connector.manifest.fields:
+        return _back(account.id)
+    if not signins.may_start(owner, account.id, form.get("step", "")):
         return _back(account.id)
     fields = connector.manifest.fields
     typed = {item.name: form.get(f"field_{item.name}", "") for item in fields}
     entries = _Entries(fields, _usable(request, account, connector), typed)
     if entries.errors:
         return _page(request, session, account, connector, entries)
+    typed_in = entries.credentials
+    keeps = connector.manifest.keeps_credentials
+    kept = typed_in if keeps else _without_secrets(connector, typed_in)
     try:
-        done = await signins.start(
-            owner, account.id, entries.credentials, _stored(request, account)
-        )
+        done = await signins.start(owner, account.id, typed_in, kept, _stored(request, account))
     except NotFoundError:
         signins.forget_account(account.id)
         raise HTTPException(404) from None
@@ -238,25 +273,52 @@ async def answer(request: Request, account_id: str, session: Admin) -> Response:
     form = await _form(request)
     account = find_account(request, account_id)
     signins, owner = _signins(request), session.token_hash
-    if _connector(request, account) is None:
+    connector = _connector(request, account)
+    if connector is None:
         return _back(account.id)
-    may_send = signins.may_send(owner, account.id, form.get("step", ""))
-    pending = signins.pending(owner, account.id)
-    if not may_send or pending is None:
-        return _back(account.id)
-    text = form.get("reply", "").strip()
-    if len(text) > _LONGEST_REPLY[pending.challenge.kind]:
+    step = form.get("step", "")
+    pending, first = signins.pending(owner, account.id), None
+    if pending is None and not connector.manifest.fields:
+        first = await signins.first_question(account.id)
+        if not signins.may_start(owner, account.id, step) or first is None:
+            return _back(account.id)
+        question = first
+    else:
+        may_send = signins.may_send(owner, account.id, step)
+        pending = signins.pending(owner, account.id)
+        if not may_send or pending is None:
+            return _back(account.id)
+        question = pending.challenge
+    # A browser sends each line break of a text as two characters.
+    text = form.get("reply", "").replace("\r\n", "\n").strip()
+    if len(text) > _LONGEST_REPLY[question.kind]:
         signins.refuse_answer(owner, account.id, "connect.answer_long")
         return _back(account.id)
-    reply = _reply(pending.challenge, text)
+    reply = _reply(question, text)
     if reply is None:
         signins.refuse_answer(owner, account.id, "connect.answer_invalid")
         return _back(account.id)
     try:
-        done = await signins.answer(pending, reply)
+        if pending is None:
+            done = await signins.start_with(owner, account.id, question, reply)
+        else:
+            done = await signins.answer(pending, reply)
     except NotFoundError:
         raise HTTPException(404) from None
     return _signed_in(request, account.id) if done else _back(account.id)
+
+
+@router.post("/accounts/{account_id}/signin/another")
+async def another_code(request: Request, account_id: str, session: Admin) -> Response:
+    """Go back to the question where to send the code."""
+    form = await _form(request)
+    account = find_account(request, account_id)
+    signins, owner = _signins(request), session.token_hash
+    if signins.may_send(owner, account.id, form.get("step", "")):
+        pending = signins.pending(owner, account.id)
+        if pending is not None:
+            signins.another_code(pending)
+    return _back(account.id)
 
 
 @router.post("/accounts/{account_id}/signin/restart")
