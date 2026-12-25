@@ -967,15 +967,24 @@ class Repo:
         return [LoginAttempt(**row) for row in self._rows(query)]
 
     def see_login_attempts_ahead(self, now: datetime) -> None:
-        """Note ``now`` on those later than it that have no note, or a later one."""
+        """Note ``now`` on those later than it that have no note, or a later one.
+
+        Those no longer later than ``now`` lose their note.
+        """
         seen = login_attempt.c.seen_ahead_at
         statement = (
             update(login_attempt)
             .where(login_attempt.c.at > now, or_(seen.is_(None), seen > now))
             .values(seen_ahead_at=now)
         )
+        caught_up = (
+            update(login_attempt)
+            .where(login_attempt.c.at <= now, seen.is_not(None))
+            .values(seen_ahead_at=None)
+        )
         with self._writer.begin() as connection:
             connection.execute(statement)
+            connection.execute(caught_up)
 
     def fail_last_login_attempt(self, account_id: str) -> None:
         """Mark the last one made for an account as failed, if there is one."""

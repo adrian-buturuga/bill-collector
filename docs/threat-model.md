@@ -160,7 +160,9 @@ Repeated wrong passwords or too many requests could lock the owner out at the pr
 - **What remains:** the limits of the providers are not known. The same login added as two
   accounts, or used in another program, is counted apart. A clock that is set ahead ends the wait
   early, and if it was up to a day ahead when a password was sent, the wait can last up to 48
-  hours. A provider may block the account for automated access at all.
+  hours. A sign-in made with a clock more than a day ahead can cause a second wait when real time
+  reaches it, and a sign-in made then forgets that account's earlier ones. A provider may block
+  the account for automated access at all.
 
 ## Not defended against
 

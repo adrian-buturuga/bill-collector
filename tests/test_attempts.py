@@ -145,6 +145,16 @@ def test_a_clock_that_was_hours_ahead_frees_never_early_and_at_the_latest_a_day_
     assert until(world, NOW + ahead + DAY) is None
 
 
+def test_a_note_about_a_wrong_clock_goes_once_the_time_is_no_longer_ahead(world: World) -> None:
+    made(world, NOW + timedelta(hours=5), 3)
+    assert until(world, NOW) is not None
+    until(world, NOW + timedelta(hours=5))
+    assert world.query("SELECT DISTINCT seen_ahead_at FROM login_attempt") == [(None,)]
+    # Set back once more, they count from now and not from the first time it happened.
+    again = NOW + timedelta(hours=1)
+    assert until(world, again) == again + timedelta(minutes=15)
+
+
 def test_attempts_are_limited_in_the_order_of_their_times(world: World) -> None:
     ahead = NOW + timedelta(hours=10)
     made(world, ahead, 2)

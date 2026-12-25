@@ -6,7 +6,9 @@ successful ones count as well. Kept in the database, so that a restart forgets n
 A clock may be wrong for a while, so the time of an attempt is never changed. While it is
 later than the clock, the attempt counts from when it was first seen like that, and afterwards
 from its own time again. So if the clock was up to a day ahead when a password was sent, the
-wait can last up to 48 hours.
+wait can last up to 48 hours. A sign-in made with a clock more than a day ahead can cause a
+second wait when real time reaches it, and a sign-in made then forgets that account's earlier
+ones.
 """
 
 import logging
@@ -98,10 +100,17 @@ class Attempts:
         """Those of the last day, each at the time it counts from, the earliest first."""
         now = self._clock()
         made = self._repo.list_login_attempts(account_id)
-        if any(a.at > now and (a.seen_ahead_at is None or a.seen_ahead_at > now) for a in made):
+        if any(_note_is_wrong(a, now) for a in made):
             self._note(lambda: self._repo.see_login_attempts_ahead(now))
         counted = [replace(a, at=_counts_from(a, now)) for a in made]
         return sorted((a for a in counted if now - a.at < _DAY), key=lambda a: a.at)
+
+
+def _note_is_wrong(attempt: LoginAttempt, now: datetime) -> bool:
+    """Whether ``seen_ahead_at`` has to be written or cleared."""
+    if attempt.at <= now:
+        return attempt.seen_ahead_at is not None
+    return attempt.seen_ahead_at is None or attempt.seen_ahead_at > now
 
 
 def _counts_from(attempt: LoginAttempt, now: datetime) -> datetime:
