@@ -34,6 +34,7 @@ ROLES = "contact roles"
 BILLS = "bills"
 
 HOURS = (1, 2, 4, 8)
+_MAX_REFUSALS = 3
 _HEADERS = {
     "User-Agent": "DiscoveryScript/1.0",
     "Origin": "https://www.vodafone.ro",
@@ -328,6 +329,13 @@ def _read_bill(facts: Facts, bill: dict[str, Any]) -> None:
         facts.left_to_pay_contradicts_status += 1
 
 
+def _stop_if_refused_often(recorder: Recorder) -> None:
+    """One part may be refused; at the third refusal of the run it stops asking."""
+    refusals = sum(call["outcome"] is Outcome.REFUSED for call in recorder.calls)
+    if refusals >= _MAX_REFUSALS:
+        raise StoppedError(Outcome.REFUSED)
+
+
 async def _read_bills(recorder: Recorder, facts: Facts, account: str, found_in: str) -> None:
     """Read one account. What concerns only it is recorded, and the others are still read."""
     answer, outcome = await _get(recorder, BILLS, BILLS_URL, params={"banId": account})
@@ -337,6 +345,7 @@ async def _read_bills(recorder: Recorder, facts: Facts, account: str, found_in: 
     if outcome is not Outcome.OK:
         facts.accounts_refused += outcome is Outcome.REFUSED
         facts.accounts.append(Account(found_in, outcome, None))
+        _stop_if_refused_often(recorder)
         return
     bills = [bill for bill in answer or [] if isinstance(bill, dict)]
     facts.accounts_read += 1

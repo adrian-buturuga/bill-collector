@@ -102,7 +102,8 @@ and keep the computer awake; Ctrl+C stops it and keeps the file.
   not understood, with an outline of that page.
 - Some failures do not end the run: a missing address page or bill details at Digi, and at
   Vodafone one billing account that is refused (403), not found or not understood, or one of
-  the two lists of accounts. They are recorded and the rest is still read.
+  the two lists of accounts. They are recorded and the rest is still read. At the third
+  refusal the script stops.
 
 ## What is stored
 
@@ -129,8 +130,8 @@ stored.
 Digi answers with web pages, so for it the file has no shapes of them. Instead `facts` holds
 `outlines`: the tag, class and attribute names of the lists of bills, never a text or a value.
 A class or attribute name is kept only if it is made of words from a fixed list, else it
-becomes `<key>`. `cookies` holds the names of the cookies, without numbers and with `_` for
-`-`, and how many days each one lasts.
+becomes `<key>`. `cookies` holds how many days each cookie lasts and, of its name, only the
+words from that list, joined with `_`; a name without any becomes `<key>`.
 
 For Digi and Vodafone, a part that fails the check below is left out, the file says which in
 `left_out`, and nothing is written only if the rest fails too.

@@ -1948,7 +1948,11 @@ def test_vodafone_how_long_interrupted_keeps_the_file(
         ("trusted_2fa_1234567", "trusted"),
         ("XSRF-TOKEN", "XSRF_TOKEN"),
         ("incap_ses_1234_567", "incap_ses"),
-        ("1234567", "<id>"),
+        ("1234567", "<key>"),
+        ("ak_bmsc", "<key>"),
+        ("ionescu_session", "session"),
+        ("PHPSESSID", "PHPSESSID"),
+        ("Stefanescu-Ioana", "<key>"),
         ("Ionescu_123", "<key>"),
         ("x" * 50, "<key>"),
         ("user_a1b2c3", "user"),
@@ -1957,7 +1961,7 @@ def test_vodafone_how_long_interrupted_keeps_the_file(
     ],
 )
 def test_cookie_names(name: str, shown: str) -> None:
-    assert common.cookie_name(name, frozenset({"ionescu", "digi"})) == shown
+    assert common.cookie_name(name) == shown
 
 
 @pytest.mark.parametrize(
@@ -2466,3 +2470,164 @@ def test_digi_an_expected_page_with_a_hidden_sign_in_box_goes_on(
 
     result = start(digi.PROVIDER, handler)
     assert result.code == 0, result.terminal
+
+
+# --- A captcha notice is not a request to solve one ---
+
+NOTICE = "<footer>Site protejat de reCAPTCHA</footer>"
+BADGE = (
+    '<script src="https://www.google.com/recaptcha/api.js"></script>'
+    '<div class="grecaptcha-badge" data-style="bottomright"></div>'
+    '<div class="g-recaptcha" data-sitekey="6Lc" data-size="invisible"></div>'
+    '<input type="hidden" name="recaptcha_token" value="">'
+    '<button class="g-recaptcha" data-sitekey="6Lc" data-callback="go">Trimite</button>'
+)
+OWN_LINK = '<header><a href="/my-account">Contul meu</a></header>'
+
+
+@pytest.mark.parametrize("extra", [NOTICE, BADGE, BADGE + NOTICE], ids=["notice", "badge", "both"])
+@pytest.mark.parametrize("where", ["home", "address", "missing"])
+def test_digi_a_captcha_notice_on_its_own_pages_goes_on(
+    start: Start, monkeypatch: pytest.MonkeyPatch, where: str, extra: str
+) -> None:
+    typed(monkeypatch)
+    status = 404 if where == "missing" else 200
+    plain = page(OWN_LINK + "<p>Ioana</p>" + extra, status=status)
+    if where == "home":
+        server = Digi(login=redirect("/"))
+        server.answers["GET /"] = plain
+    else:
+        server = Digi(**{"GET /auth/address-select": plain})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == "POST /my-account/invoices/details", result.terminal
+    assert result.report["result"] == Outcome.OK
+    assert result.report["facts"]["captcha_asked"] is False
+    assert_private(result)
+
+
+def test_digi_an_invisible_captcha_alone_is_no_request(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{"GET /auth/address-select": page(BADGE)})
+    assert start(digi.PROVIDER, server).code == 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [NOTICE, "<h1>Please solve the captcha</h1><a href='https://evil.example/my-account'>x</a>"],
+)
+def test_digi_the_word_on_a_page_without_a_sign_of_the_site_stops(
+    start: Start, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{"GET /auth/address-select": page(body)})
+    result = start(digi.PROVIDER, server)
+    assert result.report["result"] == Outcome.BOT_PROTECTION
+
+
+ACTIONS = [
+    "POST /auth/login",
+    "POST /api-post-2fa-send-code",
+    "POST /api-post-2fa-validate-code",
+    "POST /store/address-confirm-existing",
+]
+
+
+@pytest.mark.parametrize("step", ACTIONS)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": "captcha_required"},
+        {"captcha": True},
+        {"success": False, "message": "Rezolva reCAPTCHA"},
+        {"data": [{"showCaptcha": 1}], "success": True},
+        {"errors": ["Captcha invalid"]},
+        "captcha",
+    ],
+)
+def test_digi_a_reply_that_asks_for_a_captcha(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str, reply: Any
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{step: httpx.Response(200, json=reply)})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == step
+    assert result.report["result"] == Outcome.BOT_PROTECTION
+    assert result.report["facts"]["captcha_asked"] is True
+    assert_private(result)
+
+
+@pytest.mark.parametrize("step", ACTIONS[1:])
+def test_digi_a_reply_that_says_no_captcha_goes_on(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    typed(monkeypatch)
+    reply = {"captcha": False, "recaptcha": "false", "success": True}
+    server = Digi(**{step: httpx.Response(200, json=reply)})
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+
+
+@pytest.mark.parametrize("body", ["false", "0", '"false"', '"0"'])
+@pytest.mark.parametrize(
+    ("step", "outcome"),
+    [
+        (ACTIONS[1], Outcome.PROVIDER_ERROR),
+        (ACTIONS[2], Outcome.CODE_REFUSED),
+        (ACTIONS[3], Outcome.PROVIDER_ERROR),
+    ],
+)
+def test_digi_a_bare_false_is_a_refusal(
+    start: Start, monkeypatch: pytest.MonkeyPatch, step: str, outcome: Outcome, body: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(**{step: httpx.Response(200, content=body.encode())})
+    result = start(digi.PROVIDER, server)
+    assert server.seen[-1] == step
+    assert result.report["result"] == outcome
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        "<h2>Factura DGI700800 din data de 15-12-2026</h2>",
+        "<div><span>Total</span><span>1.147,78 LEI</span></div>",
+    ],
+    ids=["title", "total"],
+)
+@pytest.mark.parametrize("mark", ["", MARK], ids=["plain", "marked"])
+def test_digi_details_with_only_a_title_or_a_total(
+    start: Start, monkeypatch: pytest.MonkeyPatch, details: str, mark: str
+) -> None:
+    typed(monkeypatch)
+    server = Digi(details=httpx.Response(200, html=details + mark))
+    result = start(digi.PROVIDER, server)
+    assert result.code == 0, result.terminal
+    assert result.report["facts"]["details_current"]["checked"] == 1
+    assert_private(result)
+
+
+@pytest.mark.parametrize(
+    ("refused", "stops_at"),
+    [
+        (["userinfo", "customerBill1", "customerBill2"], "customerBill2"),
+        (["customerBill1", "customerBill2", "customerBill3"], "customerBill3"),
+    ],
+)
+def test_vodafone_stops_at_the_third_refusal(
+    start: Start, monkeypatch: pytest.MonkeyPatch, refused: list[str], stops_at: str
+) -> None:
+    paste(monkeypatch, TOKENS + "\r")
+    accounts = ["300400501", "300400502", "300400503", "300400504"]
+    names = {f"customerBill{n}": f"customerBill{ban}" for n, ban in enumerate(accounts, 1)}
+    roles = [{"entityClass": "Ban", "entityId": ban} for ban in accounts]
+    no = httpx.Response(403, json={})
+    server = Vodafone(**{names.get(name, name): no for name in refused})
+    server.answers["contact-roles"] = httpx.Response(200, json=roles)
+    server.bills = {ban: [] for ban in (BAN_1, *accounts)}
+    result = start(vodafone.PROVIDER, server)
+    assert server.seen[-1] == names[stops_at]
+    assert result.report["result"] == Outcome.REFUSED
+    outcomes = [account["outcome"] for account in result.report["facts"]["accounts"]]
+    assert outcomes[-1] == "refused"

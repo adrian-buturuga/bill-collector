@@ -22,7 +22,6 @@ from shape import (
     ID_KEY,
     OTHER_KEY,
     PAGE_TAGS,
-    PAGE_WORDS,
     STATUS_FIELDS,
     TYPE_NAMES,
     is_kept,
@@ -190,14 +189,14 @@ def amount(value: Any) -> Decimal | None:
     return Decimal(text) if re.fullmatch(r"-?\d+(?:\.\d+)?", text, re.ASCII) else None
 
 
-def cookie_name(name: str, private: frozenset[str]) -> str:
-    """The name of a cookie without the parts that have digits, or a placeholder."""
-    if re.search(r"\d", name):
-        parts = re.split(r"[_-]+", name)
-        name = "_".join(part for part in parts if part and not re.search(r"\d", part))
-        if len(name) < 3:
-            return ID_KEY
-    return safe_key(name.replace("-", "_"), private - PAGE_WORDS)
+def cookie_name(name: str) -> str:
+    """The parts of a cookie name that are words of the page vocabulary, or ``<key>``."""
+    known = [
+        part
+        for part in re.split(r"[_-]+", name)
+        if part and not re.search(r"\d", part) and page_name(part) == part
+    ]
+    return "_".join(known) or OTHER_KEY
 
 
 def prompt(text: str) -> str:
@@ -223,8 +222,21 @@ def _text(response: httpx.Response) -> str:
     return response.content.decode("utf-8", errors="replace").removeprefix("\ufeff").casefold()
 
 
+def _invisible(element: Element) -> bool:
+    """What invisible reCAPTCHA puts into ordinary pages: nothing there is to be solved."""
+    attributes = element.attributes
+    return (
+        element.tag in ("script", "button")
+        or attributes.get("type") == "hidden"
+        or attributes.get("data-size") == "invisible"
+        or "data-badge" in attributes
+        or "grecaptcha-badge" in attributes.get("class", "").split()
+        or "size=invisible" in attributes.get("src", "")
+    )
+
+
 def asks_captcha(page: Element) -> bool:
-    """A captcha the visitor has to solve, not only the script of one."""
+    """A captcha the visitor has to solve, not only the script or the badge of one."""
     widgets = ("g-recaptcha", "h-captcha", "cf-turnstile")
     return any(
         "data-sitekey" in element.attributes
@@ -232,8 +244,26 @@ def asks_captcha(page: Element) -> bool:
         or (element.tag == "iframe" and "captcha" in element.attributes.get("src", ""))
         or any(widget in element.attributes.get("class", "").split() for widget in widgets)
         for element in page.find_all()
-        if element.tag != "script"
+        if not _invisible(element)
     )
+
+
+def reply_asks_captcha(reply: Any) -> bool:
+    """Whether a JSON reply asks for one: a key that says so, or a text that names it."""
+    waiting = [reply]
+    while waiting:
+        value = waiting.pop()
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                named = "captcha" in str(key).casefold()
+                if named and inner and str(inner).casefold() not in ("false", "0"):
+                    return True
+                waiting.append(inner)
+        elif isinstance(value, list):
+            waiting.extend(value)
+        elif isinstance(value, str) and "captcha" in value.casefold():
+            return True
+    return False
 
 
 def _speaks_of_captcha(page: Element) -> bool:
@@ -246,18 +276,22 @@ def _speaks_of_captcha(page: Element) -> bool:
 
 
 def _stands_against(
-    response: httpx.Response, payload: Any, recognised: Recognised
+    response: httpx.Response, payload: Any, recognised: Recognised, own_site: Recognised | None
 ) -> Outcome | None:
     """Why an answer of a provider with web pages cannot be accepted, if it cannot.
 
     A page with the content that the step expects is the provider's own, whatever else it
-    carries. Any other body must have neither a captcha nor a mark of bot protection.
+    carries. Any other body must have neither a captcha nor a mark of bot protection. On a
+    page that shows it belongs to the provider's site, the word "captcha" alone is a notice.
     """
     if isinstance(payload, Element):
         if recognised(payload):
             return None
-        if asks_captcha(payload) or _speaks_of_captcha(payload):
+        own = own_site is not None and own_site(payload)
+        if asks_captcha(payload) or (not own and _speaks_of_captcha(payload)):
             return Outcome.BOT_PROTECTION
+    elif reply_asks_captcha(payload):
+        return Outcome.BOT_PROTECTION
     marked = any(mark in _text(response) for mark in _PROTECTION)
     return Outcome.BOT_PROTECTION if marked else None
 
@@ -286,7 +320,10 @@ def _redirect(response: httpx.Response) -> tuple[Outcome, Any]:
 
 
 def _classify(
-    response: httpx.Response, reader: Reader, recognised: Recognised | None
+    response: httpx.Response,
+    reader: Reader,
+    recognised: Recognised | None,
+    own_site: Recognised | None,
 ) -> tuple[Outcome, Any]:
     status = response.status_code
     if recognised and status in (301, 302, 303) and response.has_redirect_location:
@@ -297,12 +334,12 @@ def _classify(
     except UnreadableError:
         readable = False
     if recognised:
-        page = _stands_against(response, payload, recognised)
+        page = _stands_against(response, payload, recognised, own_site)
     else:
         page = _page(response, readable)
     if page is not None:
-        # The page is kept, to say whether it asked for a captcha.
-        return page, payload if isinstance(payload, Element) else None
+        # What a provider with web pages sent is kept, to say whether it asked for a captcha.
+        return page, payload if recognised else None
     outcome = Outcome.OK if readable else Outcome.NOT_UNDERSTOOD
     if status == 429:
         outcome = Outcome.TOO_MANY
@@ -388,13 +425,16 @@ class Recorder:
         may_refuse: bool = False,
         tolerant: bool = False,
         recognised: Recognised | None = None,
+        own_site: Recognised | None = None,
         **request: Any,
     ) -> Any:
         """Make one request, never repeated. ``None`` means there is no usable answer.
 
         ``recognised`` is for a provider with web pages: a redirect then comes back as
         :class:`Redirect` for the caller to follow, and a page is an answer if it has what the
-        step expects or carries neither a captcha nor a mark of bot protection. With
+        step expects or carries neither a captcha nor a mark of bot protection; ``own_site``
+        says whether a page shows it belongs to the provider, which makes the word "captcha"
+        a mere notice. With
         ``tolerant`` a web page with a status such as 404 is an error and does not stop.
         """
         if len(self.calls) >= MAX_REQUESTS:
@@ -410,7 +450,7 @@ class Recorder:
         except (ConnectorError, httpx.HTTPError, httpx.InvalidURL, UnicodeError):
             outcome = Outcome.NOT_UNDERSTOOD
         else:
-            outcome, payload = _classify(response, reader, recognised)
+            outcome, payload = _classify(response, reader, recognised, own_site)
             outcome = self._seen(response, outcome, payload, tolerant)
         self._remember(operation, payload)
         self._note(operation, outcome, response)
@@ -427,8 +467,9 @@ class Recorder:
         """Note what a page showed, and let a missing one not stop a ``tolerant`` request."""
         status = response.status_code
         missing = 400 <= status < 500 and status not in (401, 403, 429)
-        if isinstance(payload, Element) and outcome is Outcome.BOT_PROTECTION:
-            self.challenged |= asks_captcha(payload)
+        if outcome is Outcome.BOT_PROTECTION:
+            page = isinstance(payload, Element)
+            self.challenged |= asks_captcha(payload) if page else reply_asks_captcha(payload)
         elif isinstance(payload, Element):
             self.marked |= any(mark in _text(response) for mark in _PROTECTION)
         return (
@@ -548,7 +589,7 @@ def is_private(text: str, provider: Provider[Any], recorder: Recorder) -> bool:
         return False
     allowed = _own_words(provider)
     allowed |= {key for key in recorder.keys if safe_key(key, recorder.private) == key}
-    allowed |= {cookie_name(name, recorder.private) for name in recorder.cookie_names}
+    allowed |= {cookie_name(name) for name in recorder.cookie_names}
     if provider.pages:
         allowed |= PAGE_TAGS
     numbers = {str(part) for part in parts if isinstance(part, int)}

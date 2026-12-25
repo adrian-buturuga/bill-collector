@@ -158,8 +158,10 @@ def read_reply(body: bytes) -> tuple[Any, bool]:
             return parse(text), False
         except PageError:
             raise UnreadableError from None
-    success = data.get("success", True) if isinstance(data, dict) else True
-    return data, not success or str(success).casefold() in ("false", "0")
+    if isinstance(data, dict):
+        success = data.get("success", True)
+        return data, not success or str(success).casefold() in ("false", "0")
+    return data, str(data).casefold() in ("false", "0", "0.0")
 
 
 def _step(path: str) -> str:
@@ -216,6 +218,22 @@ def _bill_details(page: Element) -> bool:
     )
 
 
+def _own_site(page: Element) -> bool:
+    """Whether the page links to the signed-in part of Digi's site."""
+    signed_in = ("/my-account", "/auth/logout")
+    return any(
+        link.attributes.get("href", "").removeprefix(BASE).startswith(signed_in)
+        for link in page.find_all("a")
+    )
+
+
+def _detail_text(page: Element) -> bool:
+    """The title of a bill's details, or a total with its value."""
+    texts = [" ".join(text.split()) for text in page.texts()]
+    total = _labelled(texts, "total")
+    return bool(_TITLE.search(" ".join(texts))) or any(c.isdigit() for c in total)
+
+
 # What each step expects, also when the session or the code was not accepted.
 _EXPECTED: dict[str, tuple[Callable[[Element], bool], ...]] = {
     LOGIN: (_login_form, _code_form, _address_choice, _bill_list),
@@ -224,7 +242,7 @@ _EXPECTED: dict[str, tuple[Callable[[Element], bool], ...]] = {
     ADDRESSES: (_login_form, _address_choice),
     CONFIRM: (_login_form, _address_choice),
     INVOICES: (_login_form, _bill_list),
-    DETAILS: (_login_form, _bill_details),
+    DETAILS: (_login_form, _bill_details, _detail_text),
 }
 
 
@@ -257,6 +275,7 @@ async def _visit(
             reader=read_reply,
             login=login,
             recognised=_recognised(operation),
+            own_site=_own_site,
             headers=headers | request.get("headers", {}),
             **{key: value for key, value in request.items() if key != "headers"},
         )
@@ -493,12 +512,12 @@ async def _read_details(
             headers={"X-Requested-With": "XMLHttpRequest"},
         )
         page = _page(found)
-        if _signed_out(page, paths, _bill_details):
+        if _signed_out(page, paths, _bill_details, _detail_text):
             raise StoppedError(Outcome.REFUSED)
         if recorder.calls[-1]["outcome"] is not Outcome.OK:
             facts.details_failed += 1
             continue
-        if not _bill_details(page):
+        if not (_bill_details(page) or _detail_text(page)):
             _unrecognised(facts, page)
         texts = _compare(match, row, page)
         _record_details(facts, page, texts)
@@ -673,7 +692,7 @@ def _record_cookies(recorder: Recorder, facts: Facts) -> None:
         recorder.cookie_names.add(cookie.name)
     for cookie in cookies:
         days = None if cookie.expires is None else round((cookie.expires - time.time()) / 86400)
-        facts.cookies.append(CookieFact(cookie_name(cookie.name, recorder.private), days))
+        facts.cookies.append(CookieFact(cookie_name(cookie.name), days))
 
 
 async def collect(recorder: Recorder) -> Facts:
