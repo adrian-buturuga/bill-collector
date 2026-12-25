@@ -140,11 +140,11 @@ def parse_tokens(data: Any) -> dict[str, str] | None:
     return {name: str(found[name]) for name in names}
 
 
-def ask() -> dict[str, str] | None:
+def ask(what: str = "the text from the browser") -> dict[str, str] | None:
     """Ask for the text copied in the browser; never repeat it."""
     try:
         with keys() as key:
-            print("Paste the text from the browser, then press Enter (not shown): ", end="")
+            print(f"Paste {what}, then press Enter (not shown): ", end="")
             sys.stdout.flush()
             text = read_pasted(key)
     except HiddenInputError:
@@ -422,8 +422,17 @@ def with_how_long() -> Provider[Facts]:
     return replace(PROVIDER, afterwards=how_long)
 
 
+def main(args: list[str]) -> int:
+    """Run what the options ask for."""
+    if args in ([], ["--how-long"]):
+        return run(with_how_long() if args else PROVIDER)
+    if sorted(args) in (["--two"], ["--how-long", "--two"]):
+        import vodafone_two  # it builds on this module
+
+        return vodafone_two.main(how_long="--how-long" in args)
+    print("Usage: vodafone.py [--two] [--how-long]")
+    return 2
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--how-long"]):
-        print("Usage: vodafone.py [--how-long]")
-        sys.exit(2)
-    sys.exit(run(with_how_long() if sys.argv[1:] else PROVIDER))
+    sys.exit(main(sys.argv[1:]))

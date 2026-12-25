@@ -138,6 +138,8 @@ class Provider[F]:
     partial: bool = False
     # What goes on after the result has been written.
     afterwards: "Callable[[Recorder], Awaitable[None]] | None" = None
+    # Whether the result is written once more, to a new file, when that has ended.
+    rewrite: bool = False
 
 
 def dicts(value: Any) -> Iterator[dict[str, Any]]:
@@ -771,16 +773,24 @@ async def _session(
             return 1
         if outcome is not Outcome.OK:
             return 1
-        if provider.afterwards:
-            try:
-                await provider.afterwards(recorder)
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                print("\nStopped waiting. The result file stays.")
-            except Exception as error:  # a traceback could show account data
-                problem = _describe(error)
-                print(f"\nUnexpected problem while waiting ({problem}). The result file stays.")
-                return 1
-        return 0
+        if not provider.afterwards:
+            return 0
+        code = await _go_on(provider.afterwards, recorder)
+        if provider.rewrite and not _write(provider, recorder, outcome, facts, folder):
+            return 1
+        return code
+
+
+async def _go_on(afterwards: Callable[[Recorder], Awaitable[None]], recorder: Recorder) -> int:
+    """What follows the first result file; however it ends, that file stays."""
+    try:
+        await afterwards(recorder)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        print("\nStopped waiting. The result file stays.")
+    except Exception as error:  # a traceback could show account data
+        print(f"\nUnexpected problem while waiting ({_describe(error)}). The result file stays.")
+        return 1
+    return 0
 
 
 def _run(

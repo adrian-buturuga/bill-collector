@@ -78,6 +78,32 @@ does the same, writes the file, and then renews after 1, 2, 4 and 8 hours (15 ho
 stopping at the first refusal. It prints the longest pause that worked. Leave the window open
 and keep the computer awake; Ctrl+C stops it and keeps the file.
 
+#### Two services
+
+`vodafone.py --two` checks whether two services (for example phone and TV) can be read side by
+side. Vodafone answers for the service that was selected on the website when the tokens were
+made, so you copy them twice.
+
+1. Start the script in PowerShell:
+   `python -m uv run python tools/discovery/vodafone.py --two`
+2. In the browser, sign in as above and select service 1.
+3. Copy with the console command of step 2 above, and paste into the script at
+   "service 1 selected". Press Enter.
+4. Without signing out, select service 2 on the website, wait for its page to load, and run the
+   same command again. Paste at "service 2 selected" and press Enter.
+5. Close the vodafone.ro tab without signing out, then copy something else (step 6 above).
+6. Press Enter in the script to start.
+
+It renews each pair twice and reads bills, but never selects a service itself. It ends with one
+sentence: whether both services can be read side by side, or which pair stopped working and
+when. The file is `discovery-output/vodafone-two-<date>.json` and holds only counts, yes/no
+answers and fixed words.
+
+`vodafone.py --two --how-long` then renews both pairs after 1, 2, 4 and 8 hours (15 hours in
+all), leaving out a pair that is refused, and asks each once more which billing account it
+answers for. It writes a second file (ending in `-2`) when the waiting ends, also if you stop
+it with Ctrl+C. That second file is the one to share.
+
 ## What a script does
 
 - It signs in once and never repeats a failed request, a password, a code or a renewal. For
