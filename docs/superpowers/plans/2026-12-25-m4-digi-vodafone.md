@@ -189,7 +189,8 @@ Starts when `docs/discovery/digi.md` says go.
 - [ ] **Step 1: Failing tests, connected twice.** If a check of a connector with `unique_locations` returns a location that another account of the same connector already has, nothing of it is stored, the account gets `ACTION_REQUIRED`, and the text names the other account. So nothing is counted twice, also after signing in again with the wrong service. Deleting the other account frees the location.
 - [ ] **Step 2: Failing tests, missing.** If `other_accounts` names one that no account of this connector has as a location, in any household, the dashboard and Health say so with its last 4 digits: a service of this login is not connected, so its bills are not included. Two accounts that name the same missing one give one sentence. It disappears once that service is connected and checked. `None` keeps what was told before.
 - [ ] **Step 3: It is a notice, not an error**: totals stay as they are, no account changes its state, and the household filter shows it only where the account that told it is shown.
-- [ ] **Step 4: Implement. Gate, commit** `feat: say when a service is missing or connected twice`
+- [ ] **Step 4: Failing tests, why a check stopped.** The detail key of the last failed check or refused renewal is kept (in `meta`, no migration) and Health and the account's sign-in page show its text from `DETAILS` beside the category: "another service was selected", "this service is already connected as ...", and for a refused renewal the likely reasons. Only fixed keys are stored, never provider text. A later success removes it.
+- [ ] **Step 5: Implement. Gate, commit** `feat: say when a service is missing or connected twice`
 
 ### Task 8: Through the whole application, and documentation
 
