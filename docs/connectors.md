@@ -193,9 +193,10 @@ an account takes at most 3 sign-ins in 15 minutes and 8 in 24 hours.
   as unknown too; what was known about it is still counted. A bill that you pay in that time may
   still show as due. You need to do nothing: wait.
 - **Vodafone may list a new bill for some time without an amount.** It shows as **Unknown**,
-  and so may older bills. If the balance already has the new bill in it, the balance is what is
-  counted as owed, with a note that the amount of some bills is unknown. If it may not, only what
-  was known before is counted and the totals say **Data incomplete**. You need to do nothing.
+  and so may older bills. A balance that no earlier bills add up to usually includes the new bill,
+  and is then counted as owed. It may not: after a part payment or a credit, or when bills were
+  paid out of order, the new bill can be missing from it. So the totals say **Data incomplete**
+  until Vodafone gives the amount. You need to do nothing.
 - If Vodafone lists no bill at all, nothing says what is owed, and the account stays
   **Data incomplete**.
 

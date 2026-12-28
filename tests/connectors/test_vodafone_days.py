@@ -75,12 +75,12 @@ def unsaid(world: World, number: str, *, ago: int) -> Row:
     return world.issued(number, 0, ago=ago) | nothing
 
 
-def assert_unknown(world: World, completeness: Completeness) -> None:
-    """The overview notes unknown amounts. A balance that stands in for them is complete."""
+def assert_unknown(world: World) -> None:
+    """The overview notes unknown amounts and, also beside a balance, that data is missing."""
     overview = world.overview()
     (household,) = overview.households
     assert overview.unknown_bills
-    assert overview.completeness is household.completeness is completeness
+    assert overview.completeness is household.completeness is Completeness.INCOMPLETE
     assert due_text(overview.total, overview.completeness) == "data.unknown"
 
 
@@ -97,7 +97,7 @@ def test_a_balance_with_a_new_bill_in_it_is_owed_at_once(world: World, before: b
     new = unsaid(world, "2", ago=0)
     for days in (1, 4):
         world.shows([old, new], 65, days=days)
-        assert_unknown(world, Completeness.COMPLETE)
+        assert_unknown(world)
         assert world.owed() == {"RON": 6500}
 
 
@@ -108,12 +108,13 @@ def test_a_balance_that_may_be_older_than_the_new_bill(world: World, before: boo
         world.shows([old], 40)
     new = unsaid(world, "2", ago=0)
     world.shows([old, new], 40)
-    assert_unknown(world, Completeness.INCOMPLETE)
+    assert_unknown(world)
     # Only what was said before is counted.
     assert world.owed() == ({"RON": 4000} if before else {})
+    # A bill stays new for as long as it has no amount.
     world.shows([old, new], 40, days=4)
-    assert_unknown(world, Completeness.COMPLETE)
-    assert world.owed() == {"RON": 4000}
+    assert_unknown(world)
+    assert world.owed() == ({"RON": 4000} if before else {})
 
 
 def test_the_amount_filled_in_later_leaves_nothing_unknown(world: World) -> None:
@@ -133,7 +134,7 @@ def test_an_older_bill_that_was_paid_is_shown_with_a_warning(world: World) -> No
     new = unsaid(world, "2", ago=0)
     for days in (1, 4):
         world.shows([old, new], 25, days=days)
-        assert_unknown(world, Completeness.INCOMPLETE)
+        assert_unknown(world)
         # What was last said of the old bill is more than the balance, and stays.
         assert world.owed() == {"RON": 4000}
     world.shows([old, filled(new, 25, 25)], 25)
