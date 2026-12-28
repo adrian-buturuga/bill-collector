@@ -13,3 +13,18 @@ commits = ["f2ec939ae68c017df3d3a6e1818d0444546515cf"]
 paths = ['''^tests/test_config\.py$''']
 regexTarget = "secret"
 regexes = ['''^AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=$''']
+
+# Two false alarms. They are not secrets: the digits 0 to f, up and down, as the words with which
+# an invented page of Digi names a phone and a mailbox. Allowed only for this rule, these values,
+# in this file, in the one commit that added them.
+[[allowlists]]
+description = "counting digits as invented keys of an invented page in a test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+commits = ["b1d41c62412cf2fe9b1fc726e395a6f162366865"]
+paths = ['''^tests/connectors/test_digi\.py$''']
+regexTarget = "secret"
+regexes = [
+    '''^0123456789abcdef0123456789abcdef$''',
+    '''^fedcba9876543210fedcba9876543210$''',
+]
