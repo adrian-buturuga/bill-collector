@@ -2,16 +2,19 @@
 
 import json
 import logging
+import time
 import traceback
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import httpx
 import pytest
 from contract import NOW, ConnectorContract, Harness
 
+from bill_collector.connectors import vodafone
 from bill_collector.connectors.base import (
     Challenge,
     Connector,
@@ -587,6 +590,33 @@ def test_either_of_two_bills_of_one_day_may_be_the_missing_one(order: int) -> No
     same = [bill("2", "2026-03-14", 30), bill("3", "2026-03-14", 20)][::order]
     found = remaining(read(holding([bill("1", OLD, 30), *same], 50)))
     assert found == {"1": None, "2": None, "3": None}
+
+
+def new_bills(count: int) -> list[Row]:
+    """An old bill, and ``count`` issued in the last three days or dated after today."""
+    days = ("2026-03-12", "2026-03-15", "2026-03-20")
+    return [bill("old", OLD, 40), *(bill(str(n), days[n % 3], 10) for n in range(count))]
+
+
+def test_ten_new_bills_are_read() -> None:
+    assert len(remaining(read(holding(new_bills(10), 100)))) == 11
+
+
+@pytest.mark.parametrize("balance", [0, 100, 1000])
+def test_more_new_bills_are_not_believed(balance: float) -> None:
+    error = failure(lambda: read(holding(new_bills(11), balance)))
+    assert (error.category, error.detail_key) == (ErrorCategory.FORMAT_CHANGED, "bad_response")
+
+
+def test_very_many_new_bills_are_refused_quickly() -> None:
+    site = Site()
+    site.bills, site.balance = new_bills(20_000), 100
+    # More than a reply may be long, so it is handed over as read.
+    answer = json.loads(json.dumps(site.listed()), parse_float=Decimal)
+    start = time.perf_counter()
+    error = failure(lambda: vodafone._location(ACCOUNT, vodafone._bills(answer), date(2026, 3, 15)))
+    assert time.perf_counter() - start < 1
+    assert error.category is ErrorCategory.FORMAT_CHANGED
 
 
 @pytest.mark.parametrize("written", ["100.000", "1E+2"])

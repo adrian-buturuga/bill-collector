@@ -58,6 +58,9 @@ _UNIT = "lei"
 _CURRENCY = "RON"
 # A bill this many days old or younger may not be in the balance yet.
 _LAG_DAYS = 3
+# A service gets about a bill a month. Each new one is one more way to split the balance, so
+# far more of them than that are not believed.
+_MOST_NEW = 10
 _FIRST_YEAR = 2000  # an earlier issue date is a placeholder
 # What can stand in a header as it is.
 _TOKEN = re.compile(r"[!-~]+")
@@ -326,6 +329,8 @@ def _remaining(bills: list[_Bill], balance: int, today: date) -> tuple[dict[str,
     comes out the same is known.
     """
     recent = {bill.key for bill in bills if (today - bill.issued).days <= _LAG_DAYS}
+    if len(recent) > _MOST_NEW:
+        raise format_changed("bad_response")
     if balance <= 0:
         return {bill.key: None if bill.key in recent else 0 for bill in bills}, bool(recent)
     totals = {bill.key: bill.total.minor for bill in bills}
