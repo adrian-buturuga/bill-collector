@@ -22,6 +22,8 @@ def _configure_connection(
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA journal_mode=WAL")
+    # What is deleted or replaced is overwritten, so that no old secret stays in free pages.
+    cursor.execute("PRAGMA secure_delete=ON")
     cursor.close()
 
 
@@ -31,7 +33,9 @@ def _begin(connection: Connection) -> None:
 
 
 def sqlite_engine(url: str | URL) -> Engine:
-    """An engine with foreign keys, WAL, real transactions and no values in errors."""
+    """An engine with foreign keys, WAL, overwriting deletes, real transactions and no values
+    in errors.
+    """
     engine = create_engine(url, hide_parameters=True)
     event.listen(engine, "connect", _configure_connection)
     event.listen(engine, "begin", _begin)

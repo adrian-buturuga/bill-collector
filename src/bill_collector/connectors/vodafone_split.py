@@ -7,7 +7,7 @@ is said.
 
 from dataclasses import dataclass
 from datetime import date
-from itertools import groupby
+from itertools import combinations, groupby
 
 from bill_collector.connectors.common import format_changed
 
@@ -67,17 +67,22 @@ def _split(bills: list[Owing], balance: int, totals: dict[str, int | None]) -> t
 def _missing(bills: list[Owing], new: set[str]) -> set[frozenset[str]]:
     """Which bills the balance may not include yet: the newest one, the newest two and so on.
 
-    Of the bills of one day either may be the newer, so both orders are taken.
+    Of the bills of one day any may be the newer, so every choice among them is taken. With no
+    more than ``_MOST_NEW`` bills, that is about a thousand choices at the very most.
     """
     found: set[frozenset[str]] = set()
-    for listed in (bills, bills[::-1]):
-        newest_first = sorted(
-            (bill for bill in listed if bill.key in new),
-            key=lambda bill: bill.issued,
-            reverse=True,
-        )
-        keys = [bill.key for bill in newest_first]
-        found |= {frozenset(keys[:count]) for count in range(1, len(keys) + 1)}
+    newer: set[str] = set()
+    newest_first = sorted(
+        (bill for bill in bills if bill.key in new), key=lambda bill: bill.issued, reverse=True
+    )
+    for _, group in groupby(newest_first, key=lambda bill: bill.issued):
+        day = [bill.key for bill in group]
+        found |= {
+            frozenset(newer.union(chosen))
+            for count in range(1, len(day) + 1)
+            for chosen in combinations(day, count)
+        }
+        newer.update(day)
     return found
 
 
@@ -114,7 +119,7 @@ def remaining(bills: list[Owing], balance: int, today: date) -> tuple[Left, bool
 
     # The usual case: the balance is the newest bills, and could not be any without them. A
     # bill without an amount cannot show in the first half, so it needs only the second.
-    if not explaining and (exact or unsaid):
+    if not explaining and exact:
         return whole, False
     # A bill without an amount stays unknown whatever a split without it says.
     differ = {key for key in totals.keys() - unsaid for other in others if other[key] != whole[key]}

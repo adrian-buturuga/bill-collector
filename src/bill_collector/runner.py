@@ -29,6 +29,8 @@ from enum import StrEnum, auto
 from functools import partial
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from bill_collector.attempts import Attempts, NotCountedError
 from bill_collector.connectors.base import (
     Challenge,
@@ -233,12 +235,20 @@ def _unexpected(error: Exception) -> _Result:
     return _failed(ErrorCategory.FORMAT_CHANGED)
 
 
+def _database_failed(error: Exception) -> _Result:
+    # A locked or full database says nothing about what the provider answered.
+    _log.error("the database failed during a check", exc_info=error)
+    return _SAVE_FAILED
+
+
 def _unclear_login(error: Exception) -> _Result:
     """Keep the category, but do not send the password again without the owner."""
     if isinstance(error, VaultError):
         result = _VAULT_FAILED
     elif isinstance(error, _UnsavedError):
         result = _SAVE_FAILED
+    elif isinstance(error, SQLAlchemyError):
+        result = _database_failed(error)
     elif isinstance(error, ConnectorError):
         result = _failed(category_of(error), error.detail_key)
     else:
@@ -657,8 +667,8 @@ class Runner:
             return _unclear_login(unclear.error)
         except VaultError:
             return _VAULT_FAILED
-        except _UnsavedError:
-            return _SAVE_FAILED
+        except (_UnsavedError, SQLAlchemyError) as error:
+            return _database_failed(error) if isinstance(error, SQLAlchemyError) else _SAVE_FAILED
         except NotCountedError:
             return _NOT_COUNTED
         except TimeoutError:

@@ -1162,7 +1162,7 @@ def test_a_keep_alive_reports_no_login_limit_either(world: World) -> None:
     ("error", "category"),
     [
         (VaultError("no key"), None),
-        (OperationalError("insert", {}, Exception("disk full")), ErrorCategory.FORMAT_CHANGED),
+        (OperationalError("insert", {}, Exception("disk full")), None),
     ],
 )
 def test_a_session_that_cannot_be_saved_after_a_login_waits_for_the_owner(
@@ -1192,6 +1192,36 @@ def test_cancelling_after_the_session_is_saved_does_not_pause(world: World) -> N
         world.check(account_id)
     assert world.state(account_id) is AccountState.FAILING
     assert world.session(account_id) == {"token": "from-login"}
+
+
+# A fault of our own database is not the provider's
+
+
+def locked(*args: object, **kwargs: object) -> None:
+    raise OperationalError("insert", {}, Exception("database is locked"))
+
+
+@pytest.mark.parametrize("step", ["read the session", "save during the fetch", "store the bills"])
+def test_a_database_fault_during_a_check_is_not_a_changed_answer(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, step: str
+) -> None:
+    account_id = world.account(session=STORED)
+
+    async def saving(ctx: Context, session: Session) -> Snapshot:
+        ctx.save_session({"token": "renewed"})
+        return answer()
+
+    world.scripted.fetches = [saving if step == "save during the fetch" else returns(answer())]
+    target, name = {
+        "read the session": (world.vault, "load"),
+        "save during the fetch": (world.repo, "put_secret"),
+        "store the bills": (world.repo, "save_locations"),
+    }[step]
+    monkeypatch.setattr(target, name, locked)
+    with caplog.at_level(logging.INFO):
+        assert world.check(account_id) is RunOutcome.FAILED
+    assert_failed(world, account_id, None, AccountState.FAILING)
+    assert "check_save_error" in events(caplog)
 
 
 # What one answer may hold

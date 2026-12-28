@@ -1357,3 +1357,19 @@ def test_notes_about_services_and_stops_go_with_their_account_and_a_sign_in(
     repo.delete_account(account.id)
     for name in ("stopped", "others", "service"):
         assert repo.get_meta(f"{name}:{account.id}") is None
+
+
+def test_a_deleted_secret_does_not_stay_in_the_files(tmp_path: Path) -> None:
+    folder = tmp_path / "data"
+    sealed = bytes(range(256)) * 40  # more than one page
+    engine = open_database(folder)
+    repo = Repo(engine)
+    home = repo.add_household("Home")
+    account = repo.add_account(home.id, "simulated", "Main")
+    repo.put_secret(account.id, "session", sealed, NOW)
+    engine.dispose()
+    assert any(sealed[:64] in path.read_bytes() for path in folder.iterdir())
+    engine = open_database(folder)
+    Repo(engine).delete_account(account.id)
+    engine.dispose()
+    assert not any(sealed[:64] in path.read_bytes() for path in folder.iterdir())

@@ -97,6 +97,8 @@ def histories(draw: st.DrawFn) -> tuple[list[Truth], int, int, list[int]]:
 @example(([Truth(30, 4), Truth(4, 2, said=False, counted=False)], 1, 0, [0, 1]))
 # An amount left out of the balance while a newer bill is in it.
 @example(([Truth(30, 1, said=False, counted=False), Truth(4, 1)], 0, 0, [0, 1]))
+# Three bills of one day, of which the two that are not in the balance yet are listed apart.
+@example(([Truth(3, 1), Truth(1, 2), Truth(0, 3), Truth(0, 1), Truth(0, 1)], 1, 2, [0, 1, 3, 2, 4]))
 def test_what_is_really_owed_is_never_shown_as_paid_or_as_less_without_a_warning(
     history: tuple[list[Truth], int, int, list[int]],
 ) -> None:
@@ -122,3 +124,11 @@ def test_what_is_really_owed_is_never_shown_as_paid_or_as_less_without_a_warning
     shown = sum(sum(group.values()) for group in (amounts.due_now, amounts.upcoming))
     if shown < sum(truths[n].amount for n in owing):
         assert amounts.incomplete or breakdown.balance_unexplained
+
+
+def test_an_old_bill_without_an_amount_does_not_end_the_caution_for_a_new_one() -> None:
+    # A bill of 40 has 5 paid, a new one of 50 is not in the balance yet, and an old one never
+    # got an amount. The balance of 35 is less than the middle bill, which must not show as paid.
+    rows = {"old": (60, None), "middle": (30, 40), "new": (1, 50)}
+    bills = [billed(key, ago, total, 35) for key, (ago, total) in rows.items()]
+    assert left_of(bills) == {"old": None, "middle": None, "new": None}
