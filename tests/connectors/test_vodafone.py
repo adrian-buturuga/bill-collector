@@ -301,7 +301,27 @@ def test_a_refused_copy_names_the_likely_reasons(status: int) -> None:
 def test_a_sign_in_without_a_billing_account(answer: Any) -> None:
     site, harness = start()
     site.answers[USERINFO] = httpx.Response(200, json=answer)
-    assert failure(lambda: log_in(harness)).category is ErrorCategory.FORMAT_CHANGED
+    error = failure(lambda: log_in(harness))
+    assert (error.category, error.detail_key) == (ErrorCategory.FORMAT_CHANGED, "copy_used")
+
+
+@pytest.mark.parametrize(
+    "answer, category",
+    [
+        (httpx.Response(500), ErrorCategory.PROVIDER_UNAVAILABLE),
+        (httpx.Response(429), ErrorCategory.RATE_LIMITED),
+        (httpx.Response(200, html="<html>captcha</html>"), ErrorCategory.BLOCKED),
+        (httpx.Response(401, json={}), ErrorCategory.INVALID_CREDENTIALS),
+    ],
+)
+def test_a_failure_after_the_renewal_says_that_the_copy_is_used_up(
+    answer: httpx.Response, category: ErrorCategory
+) -> None:
+    site, harness = start()
+    site.answers[USERINFO] = answer
+    error = failure(lambda: log_in(harness))
+    assert (error.category, error.detail_key) == (category, "copy_used")
+    assert "used up" in load_texts("en")[DETAILS["copy_used"]]
 
 
 # --- renewing ---
@@ -437,7 +457,9 @@ def test_a_credit_may_be_left_to_pay_as_nothing(left: float) -> None:
 )
 def test_a_new_bill_is_not_taken_as_paid(issued: str, expected: int | None) -> None:
     rows = [bill("1", "2026-01-05", 40), bill("2", issued, 30)]
-    assert remaining(read(holding(rows, 0))) == {"1": 0, "2": expected}
+    snapshot = read(holding(rows, 0))
+    assert remaining(snapshot) == {"1": 0, "2": expected}
+    assert (snapshot.locations[0].balance is None) is (expected is None)
 
 
 def test_a_credit_note_neither_takes_nor_adds() -> None:
@@ -480,6 +502,69 @@ def test_how_a_date_may_be_written(written: str, day: date) -> None:
 def test_amounts_as_text() -> None:
     rows = [bill("1", "2026-01-05", 0, amountDue=money("40.50"), leftToPay=money("12.30"))]
     assert remaining(read(holding(rows, "12.30"))) == {"1": 1230}
+
+
+OLD, RECENT = "2026-02-05", "2026-03-14"
+AGED = "2026-03-11"  # four days before
+
+
+def two(first: float, second: float, issued: str = RECENT) -> list[Row]:
+    return [bill("1", OLD, first), bill("2", issued, second)]
+
+
+THREE = [bill("1", "2026-01-05", 20), bill("2", OLD, 30), bill("3", RECENT, 30)]
+
+
+@pytest.mark.parametrize(
+    "rows, balance, expected",
+    [
+        (two(50, 60), 50, {"1": None, "2": None}),
+        (two(50, 60), 60, {"1": 0, "2": 6000}),
+        (two(50, 60), 110, {"1": 5000, "2": 6000}),
+        (two(50, 60), 30, {"1": None, "2": None}),
+        (two(50, 60), 200, {"1": 5000, "2": None}),
+        (two(50, 50), 50, {"1": None, "2": None}),
+        (two(50, 50), 100, {"1": 5000, "2": 5000}),
+        (THREE, 30, {"1": 0, "2": None, "3": None}),
+        (THREE, 60, {"1": 0, "2": 3000, "3": 3000}),
+    ],
+)
+def test_a_balance_may_not_yet_include_a_new_bill(
+    rows: list[Row], balance: float, expected: dict[str, int | None]
+) -> None:
+    snapshot = read(holding(rows, balance))
+    assert remaining(snapshot) == expected
+    # One that may be older than a bill of unknown amount must not stand in for it.
+    reported = None if None in expected.values() else Money(round(balance * 100), "RON")
+    assert snapshot.locations[0].balance == reported
+    assert snapshot.complete
+
+
+@pytest.mark.parametrize(
+    "rows, balance, expected",
+    [
+        (two(50, 60, AGED), 50, {"1": 0, "2": 5000}),
+        (two(50, 60, AGED), 30, {"1": 0, "2": 3000}),
+        (two(50, 60, AGED), 200, {"1": 5000, "2": 6000}),
+        (two(50, 50, AGED), 50, {"1": 0, "2": 5000}),
+    ],
+)
+def test_from_the_fourth_day_the_balance_includes_the_bill(
+    rows: list[Row], balance: float, expected: dict[str, int]
+) -> None:
+    snapshot = read(holding(rows, balance))
+    assert remaining(snapshot) == expected
+    assert snapshot.locations[0].balance == Money(round(balance * 100), "RON")
+
+
+@pytest.mark.parametrize("written", ["100.000", "1E+2"])
+def test_whole_bani_however_written(written: str) -> None:
+    def change(site: Site) -> None:
+        site.bills, site.balance = [bill("1", OLD, 100)], 100
+        content = json.dumps(site.listed()).replace("100", written).encode()
+        site.answers[BILLS] = httpx.Response(200, content=content)
+
+    assert remaining(read(change)) == {"1": 10_000}
 
 
 def with_balances(*entries: Any) -> Row:
@@ -592,6 +677,8 @@ def test_the_other_billing_accounts() -> None:
         httpx.Response(200, json=[role(ACCOUNT), {"entityClass": "BAN"}]),
         httpx.Response(200, json=[role(ACCOUNT), role("")]),
         httpx.Response(200, json=[role(ACCOUNT), role(True)]),
+        httpx.Response(500),
+        httpx.Response(503, html="<html><body>Maintenance</body></html>"),
     ],
 )
 def test_other_accounts_that_are_not_told_cost_no_bills(answer: httpx.Response) -> None:
@@ -600,14 +687,28 @@ def test_other_accounts_that_are_not_told_cost_no_bills(answer: httpx.Response) 
     assert snapshot.complete and len(snapshot.locations[0].bills) == 3
 
 
+def test_a_network_failure_at_the_other_accounts_costs_no_bills() -> None:
+    site, harness = start()
+    session = log_in(harness)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("contact-roles"):
+            raise httpx.ConnectError("invented")
+        return site.handle(request)
+
+    harness.handler = handle
+    snapshot = fetch(harness, session)
+    assert snapshot.other_accounts is None and len(snapshot.locations[0].bills) == 3
+
+
 @pytest.mark.parametrize(
     "answer, category",
     [
-        (httpx.Response(500), ErrorCategory.PROVIDER_UNAVAILABLE),
         (httpx.Response(429), ErrorCategory.RATE_LIMITED),
+        (httpx.Response(200, html="<html>captcha</html>"), ErrorCategory.BLOCKED),
     ],
 )
-def test_an_outage_at_the_other_accounts_is_an_outage(
+def test_a_refusal_at_the_other_accounts_is_an_error(
     answer: httpx.Response, category: ErrorCategory
 ) -> None:
     error = failure(lambda: read(lambda site: site.answers.update({ROLES: answer})))

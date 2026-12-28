@@ -59,6 +59,7 @@ DETAILS = {
     "broken_encoding": "detail.unreadable",
     "captcha": "detail.captcha",
     "conflicting_entries": "detail.unreadable",
+    "copy_used": "detail.copy_used",
     "host_not_allowed": "detail.host_not_allowed",
     "http_status": "detail.http_status",
     "missing_fields": "detail.missing_fields",

@@ -34,7 +34,7 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
-from bill_collector.connectors.common import believable, check_refusal, format_changed
+from bill_collector.connectors.common import bani, believable, check_refusal, format_changed
 from bill_collector.connectors.http import is_html, parse_json, send
 from bill_collector.domain.bills import BillFacts, LocationFacts, today_in_bucharest
 from bill_collector.domain.money import Money
@@ -141,15 +141,18 @@ async def _check_selected(ctx: Context, access: str, account: str) -> None:
 async def _other_accounts(ctx: Context, access: str, account: str) -> tuple[str, ...] | None:
     """The other billing accounts of the login; ``None`` if that cannot be told.
 
-    The bills do not depend on it, so a refusal or an unfamiliar answer is not an error. An
-    outage or bot protection still is.
+    The bills do not depend on it, so a refusal, an unfamiliar answer or an outage there is not
+    an error. Too many requests and bot protection still are.
     """
     try:
         roles = await _read(ctx, access, _ROLES)
     except SessionExpired:
         return None
     except ConnectorError as error:
-        if error.category is not ErrorCategory.FORMAT_CHANGED:
+        if error.category not in (
+            ErrorCategory.FORMAT_CHANGED,
+            ErrorCategory.PROVIDER_UNAVAILABLE,
+        ):
             raise
         return None
     if not isinstance(roles, list):
@@ -177,7 +180,9 @@ def _money(part: Any) -> Money:
     if not isinstance(part, dict) or part.get("unit") != _UNIT:
         raise format_changed()
     value = part.get("value")
-    if type(value) is int or isinstance(value, Decimal):
+    if isinstance(value, Decimal):
+        return believable(bani(value, _CURRENCY))
+    if type(value) is int:
         value = str(value)
     if not isinstance(value, str):
         raise format_changed()
@@ -266,32 +271,61 @@ def _bills(answer: Any) -> list[_Bill]:
 # --- putting together ---
 
 
-def _remaining(bills: list[_Bill], balance: int, today: date) -> dict[str, int | None]:
-    """What is left of each bill, in bani; ``None`` if that cannot be told."""
-    if balance <= 0:
-        return {bill.key: None if (today - bill.issued).days <= _LAG_DAYS else 0 for bill in bills}
+def _split(
+    bills: list[_Bill], balance: int, totals: dict[str, int]
+) -> tuple[dict[str, int | None], bool]:
+    """A positive balance counted from the newest bill back, each bill taken as its total.
+
+    Also whether that is exact: the balance runs out at the end of a bill, with nothing over.
+    """
     found: dict[str, int | None] = {}
+    exact = True
     newest_first = sorted(bills, key=lambda bill: bill.issued, reverse=True)
     for _, group in groupby(newest_first, key=lambda bill: bill.issued):
         same_day = list(group)
-        owed = [bill.total.minor for bill in same_day if bill.total.minor > 0]
+        owed = [totals[bill.key] for bill in same_day if totals[bill.key] > 0]
         # Which of several bills of one day is the newest is not known.
         unsure = len(owed) > 1 and 0 < balance < sum(owed)
         for bill in same_day:
-            if unsure and bill.total.minor > 0:
+            total = totals[bill.key]
+            if unsure and total > 0:
                 found[bill.key] = None
                 continue
             # A credit note is already part of the balance, so it takes and adds nothing.
-            found[bill.key] = min(bill.total.minor, balance)
-            balance -= max(found[bill.key] or 0, 0)
+            part = min(total, balance)
+            found[bill.key] = part
+            exact = exact and part in (total, 0)
+            balance -= max(part, 0)
         if unsure:
-            balance = 0
-    return found
+            balance, exact = 0, False
+    return found, exact and balance == 0
+
+
+def _remaining(bills: list[_Bill], balance: int, today: date) -> tuple[dict[str, int | None], bool]:
+    """What is left of each bill, in bani; ``None`` if that cannot be told.
+
+    Also whether the balance may be older than a bill of unknown amount. A bill of the last
+    days may or may not be in the balance, so it is counted both ways, and only what comes out
+    the same is known.
+    """
+    recent = {bill.key for bill in bills if (today - bill.issued).days <= _LAG_DAYS}
+    if balance <= 0:
+        return {bill.key: None if bill.key in recent else 0 for bill in bills}, bool(recent)
+    totals = {bill.key: bill.total.minor for bill in bills}
+    whole, whole_exact = _split(bills, balance, totals)
+    if not recent:
+        return whole, False
+    older, older_exact = _split(bills, balance, totals | dict.fromkeys(recent, 0))
+    # The usual case: the balance is the new bill, and could not be the older ones alone.
+    if whole_exact and not older_exact:
+        return whole, False
+    differ = {key for key in whole if whole[key] != older[key]}
+    return {key: None if key in differ else left for key, left in whole.items()}, bool(differ)
 
 
 def _location(account: str, bills: list[_Bill], today: date) -> LocationFacts:
     balance = bills[0].balance
-    remaining = _remaining(bills, balance.minor, today)
+    remaining, lagging = _remaining(bills, balance.minor, today)
     return LocationFacts(
         provider_location_id=account,
         label=f"…{account[-4:]}",
@@ -306,7 +340,8 @@ def _location(account: str, bills: list[_Bill], today: date) -> LocationFacts:
             )
             for bill in bills
         ),
-        balance=balance,
+        # One that may be older than a bill must not stand in for what is left of it.
+        balance=None if lagging else balance,
     )
 
 
@@ -355,7 +390,14 @@ class VodafoneConnector:
             raise format_changed("unexpected_challenge")
         refused = ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "tokens_refused")
         session = await _renew(ctx, _pasted(reply), refused)
-        return {**session, "account": await _selected(ctx, session["access"])}
+        try:
+            account = await _selected(ctx, session["access"])
+        except SessionExpired:
+            raise ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "copy_used") from None
+        except ConnectorError as error:
+            # The renewal spent the copy, and nothing is stored before the sign-in is done.
+            raise ConnectorError(error.category, "copy_used") from None
+        return {**session, "account": account}
 
     async def refresh(self, ctx: Context, session: Session) -> Session:
         """Exchange both tokens."""

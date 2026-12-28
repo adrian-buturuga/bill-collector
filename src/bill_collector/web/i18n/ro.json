@@ -141,6 +141,7 @@
   "delete.wrong_label": "Acesta nu este numele contului, așa că nu s-a șters nimic.",
   "detail.bot_page": "A afișat o pagină care verifică dacă sunteți robot.",
   "detail.captcha": "Furnizorul cere un captcha, pe care Bill Collector nu îl rezolvă, așa că acum nu se poate autentifica.",
+  "detail.copy_used": "Textul copiat a fost deja folosit, așa că este nevoie de o copie nouă. Copiați din nou înainte de a mai încerca.",
   "detail.host_not_allowed": "A încercat să trimită către alt site.",
   "detail.http_status": "A răspuns cu o eroare.",
   "detail.missing_fields": "Din răspuns lipsea ceva.",

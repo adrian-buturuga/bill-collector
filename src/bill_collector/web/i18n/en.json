@@ -141,6 +141,7 @@
   "delete.wrong_label": "This is not the label of the account, so nothing was deleted.",
   "detail.bot_page": "It showed a page that checks for robots.",
   "detail.captcha": "The provider asks for a captcha, which Bill Collector does not solve, so it cannot sign in at the moment.",
+  "detail.copy_used": "The copied text is now used up, so a new copy is needed. Copy it again before you try once more.",
   "detail.host_not_allowed": "It wanted to lead to another site.",
   "detail.http_status": "It answered with an error.",
   "detail.missing_fields": "Something was missing from its answer.",
