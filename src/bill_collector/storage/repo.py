@@ -4,6 +4,7 @@ Calls are synchronous and short. Writes take SQLite's write lock up front, so wh
 method reads inside its transaction cannot change before it writes.
 """
 
+import json
 import logging
 import os
 import re
@@ -109,6 +110,20 @@ class NotFoundError(LookupError):
 
 class DuplicateIdError(ValueError):
     """A snapshot names the same location, or the same bill of one location, twice."""
+
+
+class LocationRefusedError(Exception):
+    """A report names a location that the account may not have; nothing of it was stored.
+
+    ``changed`` says that the account has another one already, and ``holder`` names another
+    account of the connector that has the one reported.
+    """
+
+    def __init__(self, *, changed: bool, holder: str | None) -> None:
+        """Say which of the two, or both."""
+        super().__init__()
+        self.changed = changed
+        self.holder = holder
 
 
 class HouseholdInUseError(ValueError):
@@ -264,6 +279,18 @@ class WebSession:
 
 
 @dataclass(frozen=True, slots=True)
+class Stopped:
+    """Why the latest check or renewal of an account stopped.
+
+    Fixed keys and the ID of another account only, never anything a provider wrote.
+    """
+
+    category: str
+    detail: str
+    holder: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Records:
     """What the outputs are built from, all read at one moment.
 
@@ -289,6 +316,9 @@ class Records:
     full_reports: dict[str, datetime]
     # The same if a later run that is open or was interrupted did not count against it.
     held_reports: dict[str, datetime]
+    # By account: why it stopped, and the other billing accounts its login was last said to have.
+    stopped: dict[str, Stopped] = field(repr=False)
+    other_accounts: dict[str, tuple[str, ...]] = field(repr=False)
 
 
 def _new_id() -> str:
@@ -435,6 +465,8 @@ def _read_records(connection: Connection) -> Records:
         ),
         full_reports=_full_reports(connection, succeeded),
         held_reports=_full_reports(connection, succeeded, unfinished_count=False),
+        stopped=_notes(connection, _stopped_key, _stopped),
+        other_accounts=_notes(connection, _others_key, _numbers),
     )
 
 
@@ -663,6 +695,87 @@ def _renewal_key(account_id: str) -> str:
     return f"renewal:{account_id}"
 
 
+def _stopped_key(account_id: str) -> str:
+    return f"stopped:{account_id}"
+
+
+def _others_key(account_id: str) -> str:
+    return f"others:{account_id}"
+
+
+def _decoded(value: bytes) -> Any:
+    """What a note holds, or ``None`` if it cannot be read."""
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _stopped(value: bytes) -> Stopped | None:
+    note = _decoded(value)
+    if not isinstance(note, dict):
+        return None
+    category, detail, holder = note.get("category"), note.get("detail"), note.get("holder")
+    if not isinstance(category, str) or not isinstance(detail, str):
+        return None
+    return Stopped(category, detail, holder if isinstance(holder, str) else None)
+
+
+def _numbers(value: bytes) -> tuple[str, ...] | None:
+    note = _decoded(value)
+    if not isinstance(note, list) or not all(isinstance(item, str) for item in note):
+        return None
+    return tuple(note)
+
+
+def _notes[T](
+    connection: Connection, key: Callable[[str], str], read: Callable[[bytes], T | None]
+) -> dict[str, T]:
+    """The readable notes of one kind, by account."""
+    prefix = key("")
+    query = select(meta_table).where(meta_table.c.key.startswith(prefix))
+    found = {
+        row["key"].removeprefix(prefix): read(row["value"])
+        for row in connection.execute(query).mappings()
+    }
+    return {account_id: note for account_id, note in found.items() if note is not None}
+
+
+def _note_stop(connection: Connection, account_id: str, stopped: Stopped | None) -> None:
+    """Keep why an account stopped, or forget it."""
+    key = _stopped_key(account_id)
+    if stopped is None:
+        connection.execute(delete(meta_table).where(meta_table.c.key == key))
+        return
+    note = {"category": stopped.category, "detail": stopped.detail, "holder": stopped.holder}
+    _upsert_meta(connection, key, json.dumps(note).encode())
+
+
+def _require_own_locations(
+    connection: Connection, account_id: str, items: Sequence[LocationFacts]
+) -> None:
+    """Raise :class:`LocationRefusedError` if a connector with unique locations may not store."""
+    query = select(location.c.provider_location_id).where(location.c.account_id == account_id)
+    mine = set(connection.execute(query).scalars())
+    named = [item.provider_location_id for item in items]
+    connector = select(account.c.connector).where(account.c.id == account_id).scalar_subquery()
+    others = (
+        select(location.c.account_id)
+        .join(account, account.c.id == location.c.account_id)
+        .where(
+            account.c.connector == connector,
+            account.c.id != account_id,
+            location.c.provider_location_id.in_(named),
+        )
+        .order_by(account.c.id)
+        .limit(1)
+    )
+    holder = connection.execute(others).scalar_one_or_none()
+    changed = bool(mine) and not mine.issuperset(named)
+    if changed or holder is not None:
+        raise LocationRefusedError(changed=changed, holder=holder)
+
+
 def _upsert_secret(connection: Connection, record: SecretRecord) -> None:
     _require(connection, account, record.account_id)
     changed = {"sealed": record.sealed, "updated_at": record.updated_at}
@@ -783,15 +896,18 @@ class Repo:
         """Delete an account with its secrets, locations, bills and runs."""
         with self._writer.begin() as connection:
             connection.execute(delete(account).where(account.c.id == account_id))
-            connection.execute(
-                delete(meta_table).where(meta_table.c.key == _renewal_key(account_id))
-            )
+            keys = [key(account_id) for key in (_renewal_key, _stopped_key, _others_key)]
+            connection.execute(delete(meta_table).where(meta_table.c.key.in_(keys)))
 
-    def set_state(self, account_id: str, state: AccountState) -> None:
-        """Change the state of an account."""
+    def set_state(
+        self, account_id: str, state: AccountState, *, stopped: Stopped | None = None
+    ) -> None:
+        """Change the state of an account, and keep why it stopped, if that is given."""
         statement = update(account).where(account.c.id == account_id).values(state=state)
         with self._writer.begin() as connection:
             _change_one(connection, statement, "account")
+            if stopped is not None:
+                _note_stop(connection, account_id, stopped)
 
     def begin_sign_in(
         self, account_id: str, now: datetime, *, state: AccountState | None = None
@@ -825,12 +941,19 @@ class Repo:
         now: datetime,
         *,
         unique_bill_ids: bool = False,
+        unique_locations: bool = False,
+        other_accounts: Sequence[str] | None = None,
     ) -> None:
         """Store what a provider reported, all or nothing.
 
         Locations and bills that are not reported keep their last state, and so do the
         balance, amounts and dates that a report leaves out. With ``unique_bill_ids`` a bill
         named at a location and no longer at the one where it is stored moves there.
+
+        With ``unique_locations`` nothing is stored, and :class:`LocationRefusedError` raised,
+        if another account of the connector has a location that is named, or if this account
+        has locations and another one is named. ``other_accounts`` then are remembered, unless
+        they are ``None``: the provider did not tell.
         """
         require_aware(now)
         _require_unique((item.provider_location_id for item in items), "location")
@@ -838,6 +961,11 @@ class Repo:
             _require_unique((facts.provider_bill_id for facts in item.bills), "bill")
         with self._writer.begin() as connection:
             _require(connection, account, account_id)
+            if unique_locations:
+                _require_own_locations(connection, account_id, items)
+                if other_accounts is not None:
+                    value = json.dumps(list(other_accounts)).encode()
+                    _upsert_meta(connection, _others_key(account_id), value)
             placed = [(_upsert_location(connection, account_id, item, now), item) for item in items]
             if unique_bill_ids:
                 _move_bills(connection, account_id, placed)
@@ -909,8 +1037,13 @@ class Repo:
         now: datetime,
         *,
         state: AccountState | None = None,
+        stopped: Stopped | None = None,
     ) -> None:
-        """Close an open run and, in the same transaction, set the state of its account."""
+        """Close an open run and, in the same transaction, set the state of its account.
+
+        ``stopped`` replaces why the account stopped, ``None`` included; an interrupted run
+        says nothing about that.
+        """
         require_aware(now)
         if outcome is RunOutcome.RUNNING:
             raise ValueError("a finished run cannot be running")
@@ -919,15 +1052,17 @@ class Repo:
             .where(check_run.c.id == run_id, check_run.c.finished_at.is_(None))
             .values(finished_at=now, outcome=outcome, category=category, bills=bills)
         )
+        owner = select(check_run.c.account_id).where(check_run.c.id == run_id)
         with self._writer.begin() as connection:
             _change_one(connection, statement, "open run")
             if state is not None:
-                owner = select(check_run.c.account_id).where(check_run.c.id == run_id)
                 connection.execute(
                     update(account)
                     .where(account.c.id == owner.scalar_subquery())
                     .values(state=state)
                 )
+            if outcome is not RunOutcome.INTERRUPTED:
+                _note_stop(connection, connection.execute(owner).scalar_one(), stopped)
 
     def interrupt_open_runs(self, now: datetime) -> int:
         """Close runs left open by a stopped process and return how many there were."""
@@ -1060,11 +1195,15 @@ class Repo:
     def save_sign_in(
         self, account_id: str, sealed: Mapping[SecretKind, bytes], now: datetime
     ) -> None:
-        """Store the secrets of a sign-in and set the account to ``new``, all or nothing."""
+        """Store the secrets of a sign-in and set the account to ``new``, all or nothing.
+
+        Why the account stopped before is forgotten.
+        """
         require_aware(now)
         statement = update(account).where(account.c.id == account_id).values(state=AccountState.NEW)
         with self._writer.begin() as connection:
             _change_one(connection, statement, "account")
+            _note_stop(connection, account_id, None)
             for kind, value in sealed.items():
                 _upsert_secret(connection, SecretRecord(account_id, kind, value, now))
 

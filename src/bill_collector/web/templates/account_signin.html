@@ -61,6 +61,9 @@
   {% if busy %}
   {{ waiting_line() }}
   {% else %}
+  {% if stopped %}
+  <p class="notice warn" id="stopped">{{ stopped }}</p>
+  {% endif %}
   {% if note or attempts_left %}
   <div class="notice" role="alert">
     {% for text in note %}

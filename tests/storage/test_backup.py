@@ -22,7 +22,14 @@ from bill_collector.storage.backup import (
     restore,
 )
 from bill_collector.storage.engine import sqlite_engine
-from bill_collector.storage.repo import Repo, WebSession, database_path, open_database
+from bill_collector.storage.repo import (
+    Repo,
+    RunOutcome,
+    Stopped,
+    WebSession,
+    database_path,
+    open_database,
+)
 from bill_collector.storage.schema import migration_config
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
@@ -866,3 +873,25 @@ def test_a_session_that_outlives_the_deletion_stops_the_restore(
     with pytest.raises(RefusedError, match="signed in"):
         restore(backup_file, source)
     assert data_files(source.parent) == before
+
+
+def test_a_restore_brings_back_the_notes_about_services(tmp_path: Path) -> None:
+    engine = open_database(tmp_path / "data")
+    repo = Repo(engine)
+    home = repo.add_household("Home")
+    account = repo.add_account(home.id, "vodafone", "Phone").id
+    repo.save_locations(account, [], NOW, unique_locations=True, other_accounts=("700222222",))
+    run = repo.start_run(account, NOW)
+    why = Stopped("action_required", "service_taken", "another")
+    repo.finish_run(run, RunOutcome.FAILED, why.category, 0, NOW, stopped=why)
+    engine.dispose()
+    back_up(database_path(tmp_path / "data"), tmp_path / "copy.db")
+
+    (tmp_path / "restored").mkdir()
+    restore(tmp_path / "copy.db", database_path(tmp_path / "restored"))
+
+    engine = open_database(tmp_path / "restored")
+    records = Repo(engine).read_records()
+    engine.dispose()
+    assert records.stopped == {account: why}
+    assert records.other_accounts == {account: ("700222222",)}

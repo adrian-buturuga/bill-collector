@@ -34,6 +34,7 @@ from bill_collector.storage.repo import (
     NotFoundError,
     Repo,
     RunOutcome,
+    Stopped,
     WebSession,
     open_database,
 )
@@ -1331,3 +1332,26 @@ def test_the_latest_renewal_is_kept_until_the_account_is_deleted(
     assert repo.load_renewal(account.id) is None
     with pytest.raises(NotFoundError):
         repo.save_renewal(account.id, b"too late")
+
+
+def test_notes_about_services_and_stops_go_with_their_account_and_a_sign_in(
+    repo: Repo, account: Account
+) -> None:
+    def notes() -> tuple[bool, bool]:
+        records = repo.read_records()
+        return account.id in records.stopped, account.id in records.other_accounts
+
+    def fail() -> None:
+        run = repo.start_run(account.id, NOW)
+        why = Stopped("action_required", "other_service")
+        repo.finish_run(run, RunOutcome.FAILED, why.category, 0, NOW, stopped=why)
+
+    repo.save_locations(account.id, [at(bill())], NOW, unique_locations=True, other_accounts=("2",))
+    fail()
+    assert notes() == (True, True)
+    repo.save_sign_in(account.id, {"session": b"sealed"}, NOW)
+    assert notes() == (False, True)
+    fail()
+    repo.delete_account(account.id)
+    for name in ("stopped", "others"):
+        assert repo.get_meta(f"{name}:{account.id}") is None

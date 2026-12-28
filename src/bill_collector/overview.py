@@ -190,6 +190,17 @@ class HouseholdOverview:
 
 
 @dataclass(frozen=True, slots=True)
+class MissingService:
+    """A service of a login that no account has, so its bills are not included.
+
+    ``number`` is the last 4 digits of its billing account.
+    """
+
+    connector: str
+    number: str
+
+
+@dataclass(frozen=True, slots=True)
 class Overview:
     """The totals over the households shown; an account in two of them is counted once."""
 
@@ -200,6 +211,8 @@ class Overview:
     accounts_not_ok: int
     unknown_bills: int
     households: tuple[HouseholdOverview, ...]
+    # As told by the accounts shown; it changes no total and no state.
+    missing: tuple[MissingService, ...]
 
 
 def build_overview(repo: Repo, now: datetime, household_slug: str | None = None) -> Overview:
@@ -224,7 +237,24 @@ def build_overview(repo: Repo, now: datetime, household_slug: str | None = None)
         accounts_not_ok=sum(view.state is not AccountState.OK for view in accounts.values()),
         unknown_bills=total.unknown_bills,
         households=households,
+        missing=_missing(records, accounts.values()),
     )
+
+
+def _missing(records: Records, shown: Iterable[AccountView]) -> tuple[MissingService, ...]:
+    """What the logins of these accounts have and no account of any household does."""
+    connector = {account.id: account.connector for account in records.accounts}
+    connected = {
+        (connector[location.account_id], location.provider_location_id)
+        for location in records.locations
+    }
+    named = {
+        (view.connector, number)
+        for view in shown
+        for number in records.other_accounts.get(view.id, ())
+    }
+    found = (MissingService(name, number[-4:]) for name, number in sorted(named - connected))
+    return tuple(dict.fromkeys(found))
 
 
 def month_view(

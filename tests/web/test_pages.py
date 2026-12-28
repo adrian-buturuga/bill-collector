@@ -13,7 +13,18 @@ from website import LOCAL, NOW, RIGHT, Browser, Site, csrf_in, open_site, part, 
 
 from prepare import not_simulated
 
-from bill_collector.connectors.base import ErrorCategory
+from bill_collector.connectors.base import (
+    Challenge,
+    ConnectorError,
+    Context,
+    Credentials,
+    ErrorCategory,
+    Manifest,
+    Reply,
+    Session,
+    SessionExpired,
+    Snapshot,
+)
 from bill_collector.connectors.simulated import SimulatedConnector
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
@@ -1874,3 +1885,171 @@ def test_health_tells_of_a_kept_session_and_only_of_such(
     assert words(page).count(label) == 1 and words(page).count(warning) == 1
     assert "10:00" in row(page, label)
     assert "424242" not in page.text and "sim." not in page.text
+
+
+# Services that are missing or connected twice, and why a check stopped
+
+PHONE, TV = "700111111", "700222222"
+
+
+class Twin:
+    """A provider with one sign-in for each billing account of a login."""
+
+    manifest = Manifest(
+        id="twin",
+        name="Twin",
+        hosts=frozenset({"twin.invalid"}),
+        fields=(),
+        interactive_login=True,
+        keep_alive=timedelta(minutes=30),
+        unique_locations=True,
+    )
+
+    async def login(self, ctx: Context, credentials: Credentials) -> Challenge:
+        return Challenge("paste", "connector.vodafone.paste_tokens")
+
+    async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session:
+        raise AssertionError("not used")
+
+    async def refresh(self, ctx: Context, session: Session) -> Session:
+        if session.get("refused"):
+            raise SessionExpired
+        return session
+
+    async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        if session.get("down"):
+            raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
+        number, others = session["number"], tuple(session["others"])
+        location = LocationFacts(number, f"…{number[-4:]}", (THIS_MONTH,))
+        return Snapshot((location,), complete=True, other_accounts=others)
+
+
+class Twins(Home):
+    def __init__(self, site: Site) -> None:
+        super().__init__(site)
+        site.services.registry._connectors["twin"] = Twin()
+
+    def connect(self, household: str, label: str) -> str:
+        return self.account(
+            household, label, checked=None, state=AccountState.NEW, connector="twin"
+        )
+
+    def signed_in(self, account: str, number: str, *others: str) -> RunOutcome:
+        """A sign-in for one service, and its first check."""
+        self.site.services.vault.store_sign_in(
+            account, {}, {"number": number, "others": list(others)}
+        )
+        outcome: RunOutcome = self.site.run(self.site.services.runner.check(account))
+        return outcome
+
+
+@pytest.fixture
+def twins(site: Site) -> Twins:
+    return Twins(site)
+
+
+def stop_texts(browser: Browser, account: str, language: str = "en") -> tuple[str, str]:
+    """What the health page and the sign-in page say about an account."""
+    cards = browser.get(f"/health?lang={language}").text.split('<section class="card">')[1:]
+    # The one with the account's link, or else the only one.
+    linked = [card for card in cards if f"/accounts/{account}/signin" in card]
+    (card,) = linked or cards
+    found = re.search(rf"(?s)<dt>{PROBLEM[language]}</dt>\s*<dd>(.*?)</dd>", card)
+    assert found is not None
+    health = words(found[1])
+    page = browser.get(f"/accounts/{account}/signin?lang={language}")
+    return health, part(page, "stopped") if 'id="stopped"' in page.text else ""
+
+
+PROBLEM = {"en": "Problem", "ro": "Problemă"}
+
+
+def test_a_service_connected_twice_names_the_other_account(twins: Twins, browser: Browser) -> None:
+    home = twins.household()
+    first, second = twins.connect(home, HOSTILE), twins.connect(home, "Second")
+    assert twins.signed_in(first, PHONE) is RunOutcome.OK
+    totals = part(browser.get("/"), "totals")
+    assert twins.signed_in(second, PHONE) is RunOutcome.FAILED
+    wanted = f"This service is already connected as {clean(HOSTILE)}, so nothing was stored."
+    for text in stop_texts(browser, second):
+        assert "The provider needs you to sign in." in text and wanted in text
+    for path in ("/health", f"/accounts/{second}/signin"):
+        page = browser.get(path).text
+        assert "<script>alert" not in page and "&lt;script&gt;" in page, path
+        assert PHONE not in page, path
+    assert "Acest serviciu este deja conectat ca" in stop_texts(browser, second, "ro")[0]
+    after = part(browser.get("/?lang=en"), "totals")
+    assert re.findall(r"[\d.,]+ RON", after) == re.findall(r"[\d.,]+ RON", totals)
+    # The other account is gone: the text is still right.
+    twins.repo.delete_account(first)
+    for text in stop_texts(browser, second):
+        assert "has been deleted since" in text and "alert" not in text
+
+
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_another_service_than_the_first_is_named(
+    twins: Twins, browser: Browser, elsewhere: bool
+) -> None:
+    home = twins.household()
+    phone = twins.connect(home, "Phone")
+    twins.signed_in(phone, PHONE)
+    if elsewhere:
+        twins.signed_in(twins.connect(home, "Television"), TV)
+    assert twins.signed_in(phone, TV) is RunOutcome.FAILED
+    wanted = "This account is for the service ending in 1111, but another one was selected"
+    end = "already connected as Television." if elsewhere else "add another account for the new"
+    for text in stop_texts(browser, phone):
+        assert wanted in text and end in text
+    assert "serviciul care se termină în 1111" in stop_texts(browser, phone, "ro")[1]
+    assert "1,234.56 RON" in words(browser.get("/?lang=en"))
+    assert twins.signed_in(phone, PHONE) is RunOutcome.OK
+    assert 'id="stopped"' not in browser.get(f"/accounts/{phone}/signin").text
+    assert "another one was selected" not in words(browser.get("/health"))
+
+
+def test_a_service_that_is_not_connected_is_said_once(twins: Twins, browser: Browser) -> None:
+    home, parents = twins.household(), twins.household("Parents")
+    twins.signed_in(twins.connect(home, "Phone"), PHONE, TV)
+    twins.signed_in(twins.connect(parents, "Fixed"), "700444444", TV)
+    twins.signed_in(twins.connect(twins.household("Empty"), "Other"), "700555555")
+    sentence = "A Twin service ending in 2222 is not connected, so its bills are not included."
+    romanian = "Un serviciu Twin care se termină în 2222 nu este conectat"
+    for path in ("/", "/?household=home", "/health"):
+        page = browser.get(path)
+        assert words(page).count(sentence) == 1, path
+        assert TV not in page.text
+        assert romanian in words(browser.get(path + ("&" if "?" in path else "?") + "lang=ro"))
+        browser.get("/?lang=en")
+    assert sentence not in words(browser.get("/?household=empty"))
+    assert {a.state for a in twins.repo.list_accounts()} == {AccountState.OK}
+    assert "complete" in part(browser.get("/"), "totals").lower()
+    twins.signed_in(twins.connect(home, "Television"), TV, PHONE)
+    for path in ("/", "/health"):
+        assert "is not connected" not in words(browser.get(path))
+
+
+def test_a_refused_renewal_says_the_likely_reasons(
+    site: Site, twins: Twins, browser: Browser
+) -> None:
+    phone = twins.connect(twins.household(), "Phone")
+    twins.signed_in(phone, PHONE)
+    site.services.vault.store(phone, "session", {"refused": True})
+    site.run(site.services.runner.keep_alive(phone))
+    for text in stop_texts(browser, phone):
+        assert "a browser that was still signed in" in text and "asleep" in text
+    assert "un browser rămas conectat" in stop_texts(browser, phone, "ro")[0]
+
+
+def test_other_providers_say_why_beside_the_category(
+    site: Site, twins: Twins, browser: Browser
+) -> None:
+    account = twins.connect(twins.household(), "Phone")
+    site.services.vault.store(account, "session", {"down": True})
+    site.run(site.services.runner.check(account))
+    wanted = "The provider is not available at the moment. It could not be reached."
+    assert stop_texts(browser, account) == (wanted, wanted)
+    twins.repo.set_meta(f"stopped:{account}", b"{damaged")
+    assert stop_texts(browser, account) == (
+        "The provider is not available at the moment.",
+        "",
+    )

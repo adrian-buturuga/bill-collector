@@ -42,7 +42,9 @@ class Manifest:
     """What a connector is, which hosts it may reach and what it needs.
 
     ``unique_bill_ids`` says that the provider never gives two bills of an account the same ID,
-    so that a bill named at another address is the same one, moved.
+    so that a bill named at another address is the same one, moved. ``unique_locations`` says that
+    a location ID means the same thing in every account of the connector: no two accounts may
+    then have one location, and an account keeps the one of its first stored check.
 
     A sign-in of a connector without ``fields`` starts with a question, and its ``login`` must
     make no request: it runs whenever the sign-in page is opened, with a client that refuses
@@ -65,6 +67,7 @@ class Manifest:
     unique_bill_ids: bool = False
     keeps_credentials: bool = True
     instructions_key: str | None = None
+    unique_locations: bool = False
 
     def __post_init__(self) -> None:
         """Refuse a connector that checks could not sign in by themselves, but would."""

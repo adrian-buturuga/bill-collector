@@ -74,7 +74,8 @@ class Site:
         ]
         self.balance: Any = 60.25
         self.roles: Any = [role(ACCOUNT), role(int(OTHER)), role("1", "Customer")]
-        self.selected: list[Any] = []  # what each next userinfo names, then ACCOUNT
+        self.selected: list[Any] = []  # what each next userinfo names, then ``account``
+        self.account = ACCOUNT
         self.answers: dict[str, httpx.Response] = {}
         self.calls: list[str] = []
         self.issued = 0
@@ -117,11 +118,11 @@ class Site:
         if request.headers["authorization"] != f"Bearer {self.access}":
             return httpx.Response(401, json={"message": "invented"})
         if call == USERINFO:
-            selected = self.selected.pop(0) if self.selected else ACCOUNT
+            selected = self.selected.pop(0) if self.selected else self.account
             return httpx.Response(200, json={"vfOdsBan": selected, "name": "Invented"})
         if call == ROLES:
             return httpx.Response(200, json=self.roles)
-        assert call == BILLS and request.url.params["banId"] == ACCOUNT
+        assert call == BILLS and request.url.params["banId"] == self.account
         return httpx.Response(200, json=self.listed())
 
 
@@ -195,6 +196,7 @@ def test_manifest_and_registry() -> None:
     assert manifest.hosts == {"authprime.vodafone.ro"}
     assert manifest.fields == () and manifest.interactive_login
     assert manifest.keep_alive == timedelta(minutes=30) and manifest.unique_bill_ids
+    assert manifest.unique_locations
     assert REAL["vodafone"] is VodafoneConnector
     assert Registry(enable_simulated=False, providers=["vodafone"]).offers("vodafone")
 

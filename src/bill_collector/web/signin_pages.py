@@ -25,9 +25,11 @@ from bill_collector.web.present import (
     is_busy,
     live_page,
     provider_name,
+    renderer_of,
     whole_minute,
 )
 from bill_collector.web.signin import Pending, SignIns
+from bill_collector.web.stopped import why_stopped
 
 _LONGEST_VALUE = 1024
 # A character can take twelve bytes in a form, and the whole of it has to fit into a request;
@@ -187,6 +189,8 @@ def _page(
     if entries is None and connector is not None:
         entries = _Entries(connector.manifest.fields, _usable(request, account, connector))
     question = pending.challenge if pending else first
+    t = renderer_of(request).translator(request)
+    records = request.app.state.services.repo.read_records()
     return live_page(
         request,
         "account_signin.html",
@@ -194,6 +198,7 @@ def _page(
         status=422 if entries and entries.errors else 200,
         account=account,
         provider=provider_name(request, account.connector),
+        stopped=why_stopped(t, records, account.id),
         available=connector is not None,
         challenge=pending.challenge if pending else first,
         pending=pending is not None,

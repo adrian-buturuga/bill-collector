@@ -1275,3 +1275,53 @@ def test_another_account_is_not_affected(repo: Repo) -> None:
         Completeness.INCOMPLETE,
         Completeness.COMPLETE,
     )
+
+
+# Services of a login that no account has
+
+
+def reading(
+    repo: Repo, household_id: str, number: str, *others: str, connector: str = "vodafone"
+) -> Account:
+    account = repo.add_account(household_id, connector, number)
+    repo.save_locations(
+        account.id,
+        [place(number, balance=ron(0))],
+        NOW,
+        unique_locations=True,
+        other_accounts=others,
+    )
+    run(repo, account)
+    repo.set_state(account.id, AccountState.OK)
+    return account
+
+
+def missing(repo: Repo, slug: str | None = None) -> list[tuple[str, str]]:
+    found = build_overview(repo, NOW, slug).missing
+    return [(item.connector, item.number) for item in found]
+
+
+def test_a_service_no_account_has_is_missing_once(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    empty = repo.add_household("Empty")
+    reading(repo, home.id, "700111111", "700333333")
+    reading(repo, parents.id, "700222222", "700333333", "700111111")
+    assert missing(repo) == [("vodafone", "3333")]
+    assert missing(repo, home.slug) == missing(repo, parents.slug) == [("vodafone", "3333")]
+    assert missing(repo, empty.slug) == []
+    # Connected in any household, it is missing no more.
+    reading(repo, empty.id, "700333333")
+    assert missing(repo) == []
+
+
+def test_a_missing_service_shows_where_the_account_that_told_it_is(repo: Repo) -> None:
+    home, parents = repo.add_household("Home"), repo.add_household("Parents")
+    told = reading(repo, home.id, "700111111", "700333333")
+    reading(repo, parents.id, "700222222")
+    assert missing(repo, parents.slug) == []
+    # A number of another provider is not this one.
+    reading(repo, parents.id, "700333333", connector="simulated")
+    assert missing(repo, home.slug) == [("vodafone", "3333")]
+    before = build_overview(repo, NOW)
+    repo.delete_account(told.id)
+    assert missing(repo) == [] and before.completeness is Completeness.COMPLETE

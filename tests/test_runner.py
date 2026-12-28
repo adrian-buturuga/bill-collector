@@ -1707,3 +1707,173 @@ def test_a_cancelled_renewal_does_not_try_to_save_again(
 
     asyncio.run(run())
     assert disk.refused == 1
+
+
+# Services that are connected twice, and why a check stopped
+
+PHONE, TV = "700111111", "700222222"
+
+
+def service(number: str, *others: str, told: bool = True) -> Snapshot:
+    """A sign-in that reads one billing account and names the others of the login."""
+    amount = Money(1000, "RON")
+    facts = BillFacts(f"bill-{number}", None, None, None, amount, amount)
+    location = LocationFacts(number, f"…{number[-4:]}", (facts,))
+    return Snapshot((location,), complete=True, other_accounts=others if told else None)
+
+
+def one_per_service(world: World, **changes: Any) -> None:
+    world.scripted.manifest = replace(world.scripted.manifest, unique_locations=True, **changes)
+
+
+def reads(world: World, account_id: str, snapshot: Snapshot) -> RunOutcome:
+    world.scripted.fetches = [returns(snapshot)]
+    world.repo.set_state(account_id, AccountState.NEW)
+    return world.check(account_id)
+
+
+def numbers(world: World, account_id: str) -> list[str]:
+    return [item.provider_location_id for item in world.repo.list_locations(account_id)]
+
+
+def stopped(world: World, account_id: str) -> tuple[str, str, str | None] | None:
+    note = world.repo.read_records().stopped.get(account_id)
+    return None if note is None else (note.category, note.detail, note.holder)
+
+
+def told(world: World, account_id: str) -> tuple[str, ...] | None:
+    return world.repo.read_records().other_accounts.get(account_id)
+
+
+def test_a_service_connected_twice_is_not_stored_again(world: World) -> None:
+    one_per_service(world)
+    first, second = world.account(session=STORED), world.account(session=STORED)
+    assert reads(world, first, service(PHONE, TV)) is RunOutcome.OK
+    assert reads(world, second, service(PHONE, TV)) is RunOutcome.FAILED
+    assert world.state(second) is AccountState.ACTION_REQUIRED
+    assert world.repo.list_runs(second, 1)[0].category == ErrorCategory.ACTION_REQUIRED
+    assert numbers(world, second) == [] and world.repo.list_bills(second) == []
+    assert told(world, second) is None
+    assert stopped(world, second) == ("action_required", "service_taken", first)
+    assert numbers(world, first) == [PHONE] and world.state(first) is AccountState.OK
+    # Deleting the other account frees the service.
+    world.repo.delete_account(first)
+    assert reads(world, second, service(PHONE, TV)) is RunOutcome.OK
+    assert numbers(world, second) == [PHONE] and stopped(world, second) is None
+
+
+@pytest.mark.parametrize("connected_elsewhere", [False, True])
+def test_an_account_keeps_the_service_of_its_first_check(
+    world: World, connected_elsewhere: bool
+) -> None:
+    one_per_service(world)
+    phone = world.account(session=STORED)
+    assert reads(world, phone, service(PHONE, TV)) is RunOutcome.OK
+    holder = None
+    if connected_elsewhere:
+        holder = world.account(session=STORED)
+        assert reads(world, holder, service(TV, PHONE)) is RunOutcome.OK
+    before = (world.repo.list_locations(phone), world.repo.list_bills(phone), told(world, phone))
+    assert reads(world, phone, service(TV)) is RunOutcome.FAILED
+    assert world.state(phone) is AccountState.ACTION_REQUIRED
+    after = (world.repo.list_locations(phone), world.repo.list_bills(phone), told(world, phone))
+    assert after == before
+    assert stopped(world, phone) == ("action_required", "service_changed", holder)
+    assert reads(world, phone, service(PHONE, TV)) is RunOutcome.OK
+    assert stopped(world, phone) is None
+
+
+def test_two_accounts_checked_at_once_do_not_both_store_a_service(world: World) -> None:
+    one_per_service(world)
+    first, second = world.account(session=STORED), world.account(session=STORED)
+    both = asyncio.Event()
+    waiting: list[Context] = []
+
+    async def together(ctx: Context, session: Session) -> Snapshot:
+        waiting.append(ctx)
+        if len(waiting) == 2:
+            both.set()
+        await both.wait()
+        return service(PHONE)
+
+    world.scripted.fetches = [together]
+    runner = world.runner()
+
+    async def check_both() -> list[RunOutcome]:
+        return list(await asyncio.gather(runner.check(first), runner.check(second)))
+
+    assert sorted(asyncio.run(check_both())) == [RunOutcome.FAILED, RunOutcome.OK]
+    assert numbers(world, first) + numbers(world, second) == [PHONE]
+
+
+def test_only_connectors_with_unique_locations_are_compared(world: World) -> None:
+    first, second = world.account(session=STORED), world.account(session=STORED)
+    for account_id in (first, second):
+        assert reads(world, account_id, service(PHONE, TV)) is RunOutcome.OK
+    assert reads(world, first, service(TV)) is RunOutcome.OK
+    assert numbers(world, second) == [PHONE] and told(world, second) is None
+
+
+def test_the_other_services_that_were_last_told_are_kept(world: World) -> None:
+    one_per_service(world)
+    account = world.account(session=STORED)
+    reads(world, account, service(PHONE, TV))
+    assert told(world, account) == (TV,)
+    reads(world, account, service(PHONE, told=False))
+    assert told(world, account) == (TV,)
+    reads(world, account, service(PHONE))
+    assert told(world, account) == ()
+
+
+def test_why_a_check_failed_is_kept_until_one_succeeds(world: World) -> None:
+    account = world.account(session=STORED)
+    world.scripted.fetches = [raises(down())]
+    world.check(account)
+    assert stopped(world, account) == ("provider_unavailable", "network_error", None)
+    # An interrupted check says nothing new.
+    run = world.repo.start_run(account, NOW)
+    world.repo.finish_run(run, RunOutcome.INTERRUPTED, None, 0, NOW)
+    assert stopped(world, account) is not None
+    for snapshot in (HOME, replace(HOME, complete=False)):
+        world.scripted.fetches = [raises(down())]
+        world.check(account)
+        world.scripted.fetches = [returns(snapshot)]
+        world.check(account)
+        assert stopped(world, account) is None
+
+
+@pytest.mark.parametrize(
+    ("kept", "detail"), [(timedelta(minutes=30), "renewal_refused"), (None, "sign_in_needed")]
+)
+def test_a_renewal_refused_during_a_check_is_named(
+    world: World, kept: timedelta | None, detail: str
+) -> None:
+    world.scripted = Scripted(interactive=True)
+    world.scripted.manifest = replace(world.scripted.manifest, keep_alive=kept)
+    account = world.account(session=STORED)
+    world.scripted.fetches = [raises(SessionExpired())]
+    world.scripted.refreshes = [raises(SessionExpired())]
+    world.check(account)
+    assert stopped(world, account) == ("action_required", detail, None)
+
+
+def test_a_refused_keep_alive_is_named(world: World) -> None:
+    world.scripted = Scripted(interactive=True)
+    account = world.account(session=STORED)
+    world.scripted.refreshes = [raises(SessionExpired())]
+    world.keep_alive(account)
+    assert world.state(account) is AccountState.ACTION_REQUIRED
+    assert stopped(world, account) == ("action_required", "renewal_refused", None)
+
+
+@pytest.mark.parametrize(
+    "junk", [b"", b"\xff", b"{", b"5", b'{"category": 1, "detail": []}', b"[1, 2]", b"[" * 100_000]
+)
+def test_a_damaged_note_is_as_if_there_were_none(world: World, junk: bytes) -> None:
+    one_per_service(world)
+    account = world.account(session=STORED)
+    for name in ("stopped", "others"):
+        world.repo.set_meta(f"{name}:{account}", junk)
+    assert stopped(world, account) is None and told(world, account) is None
+    assert reads(world, account, service(PHONE, TV)) is RunOutcome.OK
+    assert told(world, account) == (TV,)

@@ -68,9 +68,13 @@ DETAILS = {
     "not_soap": "detail.unreadable",
     "not_the_text": "detail.not_the_text",
     "other_service": "detail.other_service",
+    # Set by the application; what they say depends on the accounts, see ``stopped``.
+    "service_changed": "detail.service_changed",
+    "service_taken": "detail.service_taken",
     "soap_fault": "detail.soap_fault",
     "tokens_refused": "detail.tokens_refused",
     "rejected": "detail.rejected",
+    "renewal_refused": "detail.renewal_refused",
     "response_too_large": "detail.response_too_large",
     "unexpected_challenge": "detail.unexpected_challenge",
     "unknown_scenario": "detail.unknown_scenario",

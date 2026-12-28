@@ -13,6 +13,8 @@ that a restart does not repeat it at once and keeps the pause, and logged when i
 changes, and else once a day. These notes are best effort and decide nothing about how a renewal
 went. A renewed session that cannot be saved is held in memory and used from there, because the
 one before it is spent.
+
+Why the latest check or renewal stopped is kept as fixed keys, until one succeeds.
 """
 
 import asyncio
@@ -43,7 +45,15 @@ from bill_collector.connectors.http import client_for
 from bill_collector.connectors.registry import Registry
 from bill_collector.domain.bills import LocationFacts
 from bill_collector.logs import SafeLogger
-from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
+from bill_collector.storage.repo import (
+    Account,
+    AccountState,
+    LocationRefusedError,
+    NotFoundError,
+    Repo,
+    RunOutcome,
+    Stopped,
+)
 from bill_collector.vault import Vault, VaultError
 
 _log = logging.getLogger(__name__)
@@ -185,6 +195,7 @@ class _Result:
     category: ErrorCategory | None = None
     bills: int = 0
     event: str = "check"
+    stopped: Stopped | None = None
 
 
 def category_of(error: ConnectorError) -> ErrorCategory:
@@ -194,12 +205,16 @@ def category_of(error: ConnectorError) -> ErrorCategory:
     return error.category
 
 
-def _failed(category: ErrorCategory) -> _Result:
+def _failed(
+    category: ErrorCategory, detail: str | None = None, holder: str | None = None
+) -> _Result:
     states = {
         ErrorCategory.INVALID_CREDENTIALS: AccountState.INVALID_CREDENTIALS,
         ErrorCategory.ACTION_REQUIRED: AccountState.ACTION_REQUIRED,
     }
-    return _Result(RunOutcome.FAILED, states.get(category, AccountState.FAILING), category)
+    stopped = None if detail is None else Stopped(category, detail, holder)
+    state = states.get(category, AccountState.FAILING)
+    return _Result(RunOutcome.FAILED, state, category, stopped=stopped)
 
 
 # Our own fault, not the provider's, so it gets no category.
@@ -224,7 +239,7 @@ def _unclear_login(error: Exception) -> _Result:
     elif isinstance(error, _UnsavedError):
         result = _SAVE_FAILED
     elif isinstance(error, ConnectorError):
-        result = _failed(category_of(error))
+        result = _failed(category_of(error), error.detail_key)
     else:
         result = _unexpected(error)
     return replace(result, state=AccountState.ACTION_REQUIRED)
@@ -291,8 +306,14 @@ def _require_storable(snapshot: Snapshot) -> None:
         raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "bad_response")
 
 
-def _needs_owner() -> ConnectorError:
-    return ConnectorError(ErrorCategory.ACTION_REQUIRED, "sign_in_needed")
+def _needs_owner(detail: str = "sign_in_needed") -> ConnectorError:
+    return ConnectorError(ErrorCategory.ACTION_REQUIRED, detail)
+
+
+def _refused_renewal(connector: Connector) -> ConnectorError:
+    """For a session that no longer works where only the owner can sign in."""
+    kept = connector.manifest.keep_alive is not None
+    return _needs_owner("renewal_refused" if kept else "sign_in_needed")
 
 
 class Runner:
@@ -560,7 +581,8 @@ class Runner:
         except SessionExpired:
             # Without a person the others sign in with the stored password at the next check.
             if connector.manifest.interactive_login:
-                self._repo.set_state(account.id, AccountState.ACTION_REQUIRED)
+                why = Stopped(ErrorCategory.ACTION_REQUIRED, "renewal_refused")
+                self._repo.set_state(account.id, AccountState.ACTION_REQUIRED, stopped=why)
             return Refresh.REFUSED
         except ConnectorError as error:
             return category_of(error)
@@ -617,7 +639,7 @@ class Runner:
             snapshot = await self._fetch(account, connector, ctx)
             return self._store(account.id, connector, snapshot)
         except ConnectorError as error:
-            return _failed(category_of(error))
+            return _failed(category_of(error), error.detail_key)
         except _LoginLimitError:
             return _LIMITED
         except SessionExpired:
@@ -664,6 +686,8 @@ class Runner:
             except SessionExpired:
                 if signed_in:
                     raise
+                if connector.manifest.interactive_login:
+                    raise _refused_renewal(connector) from None
         return await connector.fetch(ctx, await self._login(account, connector, ctx))
 
     async def _renew_first(
@@ -675,7 +699,7 @@ class Runner:
         except SessionExpired:
             if connector.manifest.interactive_login:
                 # Only the owner can help, so nothing more is sent.
-                raise _needs_owner() from None
+                raise _refused_renewal(connector) from None
         return await self._login(account, connector, ctx), True
 
     def _outdated(self, account_id: str, connector: Connector) -> bool:
@@ -736,10 +760,21 @@ class Runner:
 
     def _store(self, account_id: str, connector: Connector, snapshot: Snapshot) -> _Result:
         _require_storable(snapshot)
-        unique = connector.manifest.unique_bill_ids
-        self._repo.save_locations(
-            account_id, snapshot.locations, self._clock(), unique_bill_ids=unique
-        )
+        others = snapshot.other_accounts
+        if others is not None and len(others) > _MOST_LOCATIONS:
+            others = None
+        try:
+            self._repo.save_locations(
+                account_id,
+                snapshot.locations,
+                self._clock(),
+                unique_bill_ids=connector.manifest.unique_bill_ids,
+                unique_locations=connector.manifest.unique_locations,
+                other_accounts=others,
+            )
+        except LocationRefusedError as refused:
+            detail = "service_changed" if refused.changed else "service_taken"
+            return _failed(ErrorCategory.ACTION_REQUIRED, detail, refused.holder)
         bills = sum(len(location.bills) for location in snapshot.locations)
         # No address at all is more likely the provider's trouble, or ours, than the truth.
         if not snapshot.locations or not snapshot.complete:
@@ -855,7 +890,13 @@ class Runner:
         now = self._clock()
         try:
             self._repo.finish_run(
-                run_id, result.outcome, result.category, result.bills, now, state=result.state
+                run_id,
+                result.outcome,
+                result.category,
+                result.bills,
+                now,
+                state=result.state,
+                stopped=result.stopped,
             )
         except NotFoundError:
             self._set_state_of_closed(account.id, result.state)

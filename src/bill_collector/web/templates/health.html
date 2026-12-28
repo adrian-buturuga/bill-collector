@@ -2,6 +2,9 @@
 {% block title %}{{ t("health.title") }}{% endblock %}
 {% block content %}
 <h1>{{ t("health.title") }}</h1>
+{% for text in missing %}
+<p class="notice warn">{{ text }} <a href="/accounts">{{ t("accounts.title") }}</a></p>
+{% endfor %}
 {% for account in accounts %}
 {% set run = runs[account.id] %}
 {% set off = account.id in switched_off %}

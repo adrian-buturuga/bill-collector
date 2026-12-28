@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import several_days
-from test_vodafone import ACCOUNT, PASTED, Row, Site, bill
+from test_vodafone import ACCOUNT, OTHER, PASTED, Row, Site, bill
 
 from bill_collector import runner as runner_module
 from bill_collector.domain.bills import BillFacts, BillStatus, LocationFacts
@@ -104,3 +104,20 @@ def test_a_bill_paid_within_days_of_its_issue(world: World) -> None:
     world.shows([new], 0, days=2)
     world.assert_fine({})
     assert world.open_rows() == []
+
+
+def test_a_sign_in_with_another_service_selected_adds_nothing(world: World) -> None:
+    old = world.issued("1", 50, ago=40)
+    world.shows([old], 50)
+    owed = world.owed()
+    assert [(m.connector, m.number) for m in world.overview().missing] == [("vodafone", "3444")]
+    # A new sign-in while TV is selected: the session answers for that account.
+    stored = world.vault.load(world.account, "session")
+    assert stored is not None
+    world.vault.store(world.account, "session", stored | {"account": OTHER})
+    world.site.account = OTHER
+    assert world.check() is RunOutcome.FAILED
+    (account,) = world.repo.list_accounts()
+    assert account.state is AccountState.ACTION_REQUIRED
+    assert [item.provider_location_id for item in world.repo.list_locations()] == [ACCOUNT]
+    assert world.owed() == owed

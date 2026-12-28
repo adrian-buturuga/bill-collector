@@ -377,6 +377,7 @@ class VodafoneConnector:
         interactive_login=True,
         keep_alive=timedelta(minutes=30),
         unique_bill_ids=True,
+        unique_locations=True,
         instructions_key="connector.vodafone.paste_steps",
     )
 
