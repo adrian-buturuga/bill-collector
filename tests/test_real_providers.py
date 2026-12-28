@@ -458,7 +458,7 @@ def test_four_providers_over_several_days(app: App) -> None:
     [(failed_at, name, status)] = [item for item in found if item[2] != 200]
     assert status == 502
     later = [item for item in found if item[1] == name and item[0] > failed_at]
-    assert later[0][2] == 200 and later[0][0] - failed_at <= timedelta(minutes=30)
+    assert later[0][2] == 200 and later[0][0] - failed_at <= timedelta(minutes=10)
 
     # Day 3. The balance has the new bill, and Digi's session is over.
     sessions.phone.balance = 110

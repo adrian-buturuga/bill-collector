@@ -11,8 +11,9 @@ providers and shows what has to be paid. It only reads from providers. It never 
 ## Unofficial project
 
 Bill Collector is not made, checked or supported by any provider. It asks a provider the way the
-provider's own app or website does; a provider may change or block that at any time. The terms of a provider
-may restrict automated access to your account. Read them. Connect only accounts you may use.
+provider's own app or website does; a provider may change or block that at any time. The terms
+of a provider may restrict automated access to your account. Read them. Connect only accounts you
+may use.
 
 ## Where to start
 

@@ -144,8 +144,8 @@ For each service:
 1. In Bill Collector, open **Accounts**. Under **Add an account**, choose **Vodafone**, a
    household and a name such as `Vodafone phone`. Choose **Add and sign in**. Leave this page
    open.
-2. Close every private window of your browser, then open a **new private window**
-   (Ctrl+Shift+N in Chrome and Edge, Ctrl+Shift+P in Firefox).
+2. In **Chrome** or **Edge**, close every private window, then open a **new private window**
+   (Ctrl+Shift+N). Other browsers are not tried.
 3. In it, sign in at `vodafone.ro`.
 4. Select the service that this account is for, and wait for its page to load.
 5. Press **F12** and open **Console**. Copy this command, paste it there and press **Enter**:
@@ -157,9 +157,11 @@ For each service:
     The browser may first ask you to type `allow pasting`. The console then shows `undefined`.
     **That is normal:** the command puts the text in your clipboard and shows nothing.
 
-6. **Close the private window without signing out.** Signing out would end what you copied.
-7. In Bill Collector, paste into the field **Copied text** and choose **Send the text**.
-8. **Clear the clipboard and its history.** Copy any other word. On Windows, also press
+6. In Bill Collector, **paste** into the field **Copied text**. Do not send it yet. Paste first,
+   because closing a private window may clear the clipboard.
+7. **Close the private window without signing out.** Signing out would end what you copied.
+8. Back in Bill Collector, choose **Send the text** straight away.
+9. **Clear the clipboard and its history.** Copy any other word. On Windows, also press
    **Windows+V** and choose **Clear all**. If another program keeps a history of what you copy,
    delete it there.
 
@@ -279,7 +281,7 @@ particular:
 - **How PPC answers when nothing is unpaid** has never been seen. If it differs from what is
   expected, the check fails with "The provider's answer was different from what is expected", and
   nothing is shown as paid because of it.
-- **Several addresses** under one login, at either provider.
+- **Several addresses** under one login, at PPC or Engie.
 - **Electricity at Engie**, alone or together with gas, and gas at PPC.
 - Bills that are partly paid or in dispute, and credits.
 - **An unpaid bill at Digi** has never been seen. It is read the way an open-source project reads

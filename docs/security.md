@@ -31,6 +31,10 @@ the bills of one. Somebody who has the database and the key has that access too.
   other users can read.
 - After a key leak, **rotate the key and change your passwords at the providers**. Old backups
   still open with the old key.
+- **For Digi and Vodafone, a leak of the key and the database gives away the signed-in session
+  itself**, which works without the password. Where the provider offers it, end the open sessions
+  there. Change the password, and sign in again in Bill Collector. It is not confirmed whether a
+  password change ends a session.
 - The setup token stays in `docker compose logs` until the container is removed. It is useless
   after you have chosen a password.
 

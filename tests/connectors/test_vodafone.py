@@ -214,8 +214,17 @@ def test_the_page_tells_the_owner_what_to_do(language: str) -> None:
     command = (
         "`copy(JSON.stringify(JSON.parse(JSON.parse(localStorage['persist:root']).auth).baseSSO))`"
     )
-    assert len(steps) == 5 and command in steps[2] and "undefined" in steps[2]
-    assert "vodafone.ro" in steps[0]
+    assert len(steps) == 6 and command in steps[2] and "undefined" in steps[2]
+    assert all(name in steps[0] for name in ("vodafone.ro", "Chrome", "Edge"))
+    # Paste first: closing a private window may clear the clipboard. Then close, then send.
+    paste, close, send = {
+        "en": ("Paste", "Close the private window without signing out", "send the text"),
+        "ro": ("Lipiți", "Închideți fereastra privată fără să vă deconectați", "trimiteți textul"),
+    }[language]
+    assert steps[3].startswith(paste)
+    assert steps[4].startswith(close) and send in steps[4]
+    # What stays in the clipboard and its history is as good as signed in.
+    assert "Win+V" in steps[5]
 
 
 def test_requests_are_those_of_the_website() -> None:

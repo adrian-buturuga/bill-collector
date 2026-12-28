@@ -16,8 +16,8 @@ This takes a few minutes the first time. The last lines say that the image was b
 
 ## 2. Create the encryption key
 
-The key protects the saved provider passwords and sign-ins. It is a file on this computer, outside the data.
-Do this once. An existing key is never overwritten.
+The key protects the saved provider passwords and sign-ins. It is a file on this computer,
+outside the data. Do this once. An existing key is never overwritten.
 
 Windows (PowerShell):
 
@@ -47,8 +47,8 @@ belongs to the application.
 
 ## 3. Try it with the invented provider, if you want
 
-PPC, Engie, Digi and Vodafone are offered without any change. To try the program without a real account, open
-`compose.yaml` and remove the `#` in front of this line:
+PPC, Engie, Digi and Vodafone are offered without any change. To try the program without a real
+account, open `compose.yaml` and remove the `#` in front of this line:
 
 ```yaml
       BILL_COLLECTOR_ENABLE_SIMULATED: "true"

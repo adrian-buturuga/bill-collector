@@ -134,8 +134,9 @@ Vodafone.
 
 - Only over HTTPS with the certificate checked, and only to the one host of that connector.
   Proxy settings of the environment are ignored.
-- A redirect never carries a password on: it is not followed, except within Digi's sign-in pages,
-  where the next page is fetched without it, on the same host only.
+- A redirect of a request that carries a password is not followed as it is, so it cannot send the
+  password a second time or elsewhere. Within Digi's sign-in pages, the next page is then fetched
+  without the password, on the same host only.
 - Passwords, cookies and tokens are not logged.
 - The Digi password is kept in no database. It is used for the one sign-in.
 - **What remains:** the provider, and whoever controls its server, receives the password. So would
@@ -148,9 +149,11 @@ the whole Vodafone account.**
 
 - The pasted text is not stored or logged. The application renews the tokens at once, so the
   copy cannot be used to sign in here again, and stores only the new pair.
-- **What remains:** until then, and if the sign-in is not completed, the text works for whoever
-  reads it from the clipboard, its history or a place it was pasted into by mistake. The steps tell
-  the owner to clear the clipboard. A page opened to the network without HTTPS sends it in the
+- **What remains:** it is not confirmed whether the copied access token stops working at once
+  after the renewal, so the copied text stays dangerous also after the sign-in. Until the sign-in,
+  and if it is not completed, the whole text works for whoever reads it from the clipboard, its
+  history or a place it was pasted into by mistake. The steps tell the owner to clear the
+  clipboard and its history. A page opened to the network without HTTPS sends it in the
   clear. And whoever gets the stored tokens and the key can use the whole account.
 
 ### Replies that are hostile, or have changed
