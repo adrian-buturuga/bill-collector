@@ -20,6 +20,7 @@ nav:
       - PPC: discovery/ppc.md
       - Engie: discovery/engie.md
       - Digi: discovery/digi.md
+      - Vodafone: discovery/vodafone.md
 markdown_extensions:
   - admonition
 # A link to a heading that does not exist fails the build, like a link to a missing page.

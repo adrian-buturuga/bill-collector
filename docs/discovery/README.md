@@ -81,25 +81,23 @@ and keep the computer awake; Ctrl+C stops it and keeps the file.
 #### Two services
 
 `vodafone.py --two` checks whether two services (for example phone and TV) can be read side by
-side. Vodafone answers for the service that was selected on the website when the tokens were
-made, so you copy them twice.
+side. Vodafone remembers the selected service for each session, and the tokens do not change
+when you select another. So sign in twice, once for each service.
 
 1. Start the script in PowerShell:
    `python -m uv run python tools/discovery/vodafone.py --two`
-2. In the browser, sign in as above and select service 1.
-3. Copy with the console command of step 2 above, and paste into the script at
-   "service 1 selected". Press Enter.
-4. **Straight after that paste**, without signing out, select service 2 on the website, wait for
-   its page to load, and run the same command again.
-5. **Straight after the second copy**, close the vodafone.ro tab without signing out. Then paste
-   at "service 2 selected" and press Enter.
+2. Open a private window, sign in at vodafone.ro and select service 1. Wait for its page to load
+   and copy with the console command of step 2 above.
+3. Close that window without signing out, paste at "service 1 selected" and press Enter.
+4. Open a new private window, sign in again, select service 2 and copy in the same way.
+5. Close that window without signing out, paste at "service 2 selected" and press Enter.
 6. Copy something else, so that the tokens do not stay in the clipboard. If Windows keeps a
    clipboard history (Win+V), delete **both** entries there.
 7. Press Enter in the script to start.
 
-Be quick in steps 4 and 5 because an open tab renews the same tokens, and a renewed pair no
-longer works. For the same reason, a pair refused at its first renewal is not conclusive: it
-says nothing about reading two services side by side. Copy both again and run once more. A
+Close each window soon after copying, because an open tab renews the same tokens, and a renewed
+pair no longer works. For the same reason, a pair refused at its first renewal is not conclusive:
+it says nothing about reading two services side by side. Copy both again and run once more. A
 paste that cannot be read is asked for again, at most three times.
 
 It renews each pair twice and reads bills, but never selects a service itself. It ends by saying

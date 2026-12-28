@@ -147,23 +147,49 @@ Starts when `docs/discovery/digi.md` says go.
 - [ ] **Step 3: Failing tests for the session**: cookies are saved after each check, because their expiry moves on; a redirect to `/auth/` raises `SessionExpired`, the account waits for its owner, its bills stay, and no request to the code address is made.
 - [ ] **Step 4: Implement. Step 5: Gate, commit** `feat: Digi connector`
 
-### Task 7: Vodafone
+### Task 7: Vodafone connector
 
-Starts when `docs/discovery/vodafone.md` says go.
+`docs/discovery/vodafone.md` says go. Read it first: it replaces what the reference project does.
 
 **Files:**
 - Create: `src/bill_collector/connectors/vodafone.py`
-- Modify: `src/bill_collector/connectors/registry.py`, `src/bill_collector/web/i18n/{en,ro}.json`, `THIRD_PARTY_NOTICES.md`
-- Test: `tests/connectors/test_vodafone.py`
+- Modify: `src/bill_collector/connectors/{base,registry}.py`, `src/bill_collector/web/i18n/{en,ro}.json`, `THIRD_PARTY_NOTICES.md`, `tools/discovery/vodafone_two.py` (one message)
+- Test: `tests/connectors/test_vodafone.py`, `tests/tools/`
 
 **Interfaces:**
-- Produces: `VodafoneConnector`, manifest `id="vodafone"`, `name="Vodafone"`, hosts `{"authprime.vodafone.ro"}`, no fields, `interactive_login=True`, `keep_alive` from discovery (30 minutes if it gave no answer). Session: `access`, `refresh`.
-- Requests: `POST /dxl-aws-sso/refresh/shopcbuweb`, `GET /dxl-shop-cbu-customer/userinfo`, `GET /dxl-identity-selector/contact-roles`, `GET /dxl-ebill/api/customerBill?banId=`.
+- Produces: `VodafoneConnector`, manifest `id="vodafone"`, `name="Vodafone"`, hosts `{"authprime.vodafone.ro"}`, no fields, `interactive_login=True`, `keep_alive=timedelta(minutes=30)`, `unique_bill_ids=True`. Session: `access`, `refresh`, `account` (the `vfOdsBan` at sign-in).
+- Produces: `Snapshot.other_accounts: tuple[str, ...] | None = None`: provider IDs of billing accounts that the login has and this sign-in does not read; `None` means not told. Task 7b uses it.
+- Requests: `POST /dxl-aws-sso/refresh/shopcbuweb` with `{accessToken, refreshToken}`, `GET /dxl-shop-cbu-customer/userinfo`, `GET /dxl-identity-selector/contact-roles?skipCache=true`, `GET /dxl-ebill/api/customerBill?banId=`. Never one that selects a service.
 
-- [ ] **Step 1: Failing tests for the sign-in**: the page tells the owner to sign in at vodafone.ro, copy the tokens with the shown command, paste them here, and close the tab without signing out. It says what the command copies and that nobody else should ever be given this text. JSON with `accessToken` and `refreshToken`, also inside `baseSSO`, is accepted; anything else is refused without repeating it. The pair is renewed at once, and the new one is saved before the next request.
-- [ ] **Step 2: Failing tests for renewing**: a refusal is `SessionExpired`, and the text names the likely reasons, a browser still signed in or a long pause of the computer; an outage is not; an answer with one token is `FORMAT_CHANGED` and the old pair stays.
-- [ ] **Step 3: Failing tests for the bills**: a location for each billing account, labelled with its last 4 digits; `leftToPay` is what is left; if `paymentStatus` contradicts it, the bill is unknown; a missing currency or one that is not known is `FORMAT_CHANGED`; a billing account that answers 403 makes the snapshot incomplete; no billing account at all is an error; an empty list of bills is accepted only for an account whose role says that it has none, if discovery shows such a thing; an account balance is used only if discovery showed its meaning.
-- [ ] **Step 4: Implement. Step 5: Gate, commit** `feat: Vodafone connector`
+- [ ] **Step 1: Failing tests for the sign-in.** The page tells the owner, one step a line: open a private window and sign in at vodafone.ro; select the service this account is for; copy with the shown command; close the window without signing out; paste here. It says that each service needs an account of its own in the app, that `undefined` in the console is normal, and that nobody else should ever be given this text. JSON with `accessToken` and `refreshToken`, also inside `baseSSO`, is accepted; anything else is refused without repeating it. The pair is renewed at once, the new one is saved before the next request, and `userinfo` gives `account`; without `vfOdsBan` it is `FORMAT_CHANGED`.
+- [ ] **Step 2: Failing tests for renewing.** A refusal is `SessionExpired`, and the text names the likely reasons: a browser that was still signed in, or a computer that was off for long. An outage is not a refusal. An answer with one token is `FORMAT_CHANGED` and the old pair stays. `account` survives every renewal.
+- [ ] **Step 3: Failing tests for the selected service.** `userinfo` is read before and after the bills. If either names another billing account than the session, nothing is stored and the error is `ACTION_REQUIRED` with a text of its own: another service was selected in that session, sign in again for this one.
+- [ ] **Step 4: Failing tests for the bills.** One location, ID `account`, labelled with its last 4 digits.
+  - All bills must give the same balance, one entry, in `lei`, and `leftToPay` must be min(`amountDue`, balance), or max(0, that) if the balance is negative. Anything else is `FORMAT_CHANGED`.
+  - The balance is spread over the bills from the newest back: each bill's remaining amount is min(its total, what is left of the balance). `paymentStatus` is never used, and `explicitly_paid` is never set.
+  - The balance is also reported on the location, as the Engie connector does, so that a balance above the listed bills shows as incomplete through the existing rule.
+  - A balance of 0 or below means that all listed bills are paid, except one issued in the last 3 days, whose remaining amount is unknown, as at PPC.
+  - The same bill ID twice in the answer counts once if both are equal, else `FORMAT_CHANGED`.
+  - An empty list of bills: the location is left out and the snapshot is not `complete`, because nothing says what is owed.
+- [ ] **Step 5: Failing tests for the other accounts.** `other_accounts` holds `ban.crmBanFaId` of each `BAN` entry of `contact-roles` except `account`. If that request is refused or not understood, or an entry has no number, it is `None` and the bills are still stored. If the list does not contain `account` itself, it is `None` too.
+- [ ] **Step 6: The message of `vodafone.py --two` for equal pairs** says to sign in separately for each service and to start the script again.
+- [ ] **Step 7: Implement. Gate, commit** `feat: Vodafone connector`
+
+### Task 7b: Services that are missing or connected twice
+
+**Files:**
+- Modify: `src/bill_collector/{runner,overview}.py`, `src/bill_collector/storage/repo.py`, `src/bill_collector/connectors/{base,vodafone}.py`, the dashboard and health templates, `web/i18n/{en,ro}.json`
+- Test: beside the existing tests of each
+
+**Interfaces:**
+- Consumes: `Snapshot.other_accounts`.
+- Produces: `Manifest.unique_locations: bool = False` (true for Vodafone): a location ID means the same thing in every account of this connector.
+- Storage: the last `other_accounts` that was told, per account, in the existing `meta` table; no migration. It goes when the account is deleted. Backups and restore treat it like the rest.
+
+- [ ] **Step 1: Failing tests, connected twice.** If a check of a connector with `unique_locations` returns a location that another account of the same connector already has, nothing of it is stored, the account gets `ACTION_REQUIRED`, and the text names the other account. So nothing is counted twice, also after signing in again with the wrong service. Deleting the other account frees the location.
+- [ ] **Step 2: Failing tests, missing.** If `other_accounts` names one that no account of this connector has as a location, in any household, the dashboard and Health say so with its last 4 digits: a service of this login is not connected, so its bills are not included. Two accounts that name the same missing one give one sentence. It disappears once that service is connected and checked. `None` keeps what was told before.
+- [ ] **Step 3: It is a notice, not an error**: totals stay as they are, no account changes its state, and the household filter shows it only where the account that told it is shown.
+- [ ] **Step 4: Implement. Gate, commit** `feat: say when a service is missing or connected twice`
 
 ### Task 8: Through the whole application, and documentation
 
@@ -171,7 +197,7 @@ Starts when `docs/discovery/vodafone.md` says go.
 - Modify: `tests/test_real_providers.py`, `docs/{connectors,install,docker,index,security,threat-model}.md`, `README.md`, spec sections 3.4-3.6, 4.3, 4.4 and 8
 
 - [ ] **Step 1: Failing end-to-end test** with invented replies, four providers in two households, through the pages: sign in to each, three days of checks with a night of keep-alives, Digi's session ends on the third. Totals per household and overall are asserted each day.
-- [ ] **Step 2: Fix what this shows. Document** both sign-ins with their steps, what happens when a session ends, that a computer which sleeps loses the Vodafone session, and that both are unofficial interfaces.
+- [ ] **Step 2: Fix what this shows. Document** both sign-ins with their steps, what happens when a session ends, that a computer which is off for long may lose the Vodafone session, that each Vodafone service needs its own sign-in, and that both are unofficial interfaces.
 - [ ] **Step 3: Gate, image session, commit** `docs: connect Digi and Vodafone`
 
 ### Task 9: First real check (the owner)
