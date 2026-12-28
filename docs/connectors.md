@@ -178,7 +178,7 @@ an account takes at most 3 sign-ins in 15 minutes and 8 in 24 hours.
 - While it runs, it **renews the tokens every 30 minutes**. After a renewal that Vodafone did not
   answer, it tries again after 5 minutes, then waits longer each time, up to 30 minutes.
 - **If the computer is off or asleep, or the program is closed, for long, the connection may be
-  lost.** A pause of 4 hours has been seen to work. Longer pauses are not confirmed.
+  lost.** A pause of 8 hours has been seen to work. Longer pauses are not confirmed.
 - When it is lost, the account shows **Waiting for you to sign in**. The bills read before stay.
   Do the steps again for that account: choose **Sign in** next to it and go on from step 2.
 - **Health** shows when each Vodafone account was last signed in or renewed.
@@ -288,7 +288,7 @@ particular:
   it. Codes by email and several addresses at Digi have not been seen either.
 - **A Vodafone account with nothing owed, with a credit or without any bill** has never been seen.
 - **How long a Digi sign-in lasts**, and how long a Vodafone sign-in survives a pause of more
-  than 4 hours.
+  than 8 hours.
 
 ## Choose which providers are offered
 

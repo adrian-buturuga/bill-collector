@@ -167,6 +167,9 @@ Your accounts, bills and settings stay: they are not in the program's folder.
     uv run --locked --no-dev bill-collector backup --out "$HOME/bill-collector-2026-01-31.db"
     ```
 
+    In the Windows Command Prompt (`cmd`), which does not know `$HOME`, write `%USERPROFILE%`
+    in its place. There, changing to a folder on another drive takes `cd /d`.
+
     You see `The backup is in ...`. The file holds your bills and addresses **not encrypted**.
     Keep it private.
 
@@ -179,6 +182,9 @@ Your accounts, bills and settings stay: they are not in the program's folder.
     ```
 
     You see a list of changed files, or `Already up to date.`
+
+    If the next step says that bill-collector is already running, the old version still runs in
+    another window. Stop it there first.
 
     Without Git: download the ZIP again as in [step 1](#1-get-the-files), unzip it to a **new**
     folder and open a terminal there.

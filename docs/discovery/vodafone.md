@@ -9,7 +9,7 @@ The two tokens which the browser holds after a sign-in were accepted and renewed
 request succeeded. There was no captcha or other bot protection.
 
 - Each renewal gives a new pair. The tokens carry no readable lifetime.
-- A session still worked after a pause of 4 hours. Longer pauses are not confirmed yet.
+- Both sessions still worked after pauses of 1, 2, 4 and 8 hours. Longer pauses are not confirmed.
 
 ## One service for each sign-in
 
