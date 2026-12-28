@@ -28,7 +28,7 @@ _PLAIN_PAID = re.compile(r"(?:istoric )?facturi achitate(?: ?:? ?\(?[0-9]+\)?)? 
 _LONGEST_HEADING = 80
 _MOST_HEADING_WORDS = 6
 # Elements that stand within a line of words, not apart from it.
-_INLINE = frozenset({"b", "br", "em", "font", "i", "small", "span", "strong", "u"})
+_INLINE = frozenset({"a", "b", "br", "em", "font", "i", "label", "small", "span", "strong", "u"})
 _PAID_WORDS = frozenset({"achitat\u0103", "achitata"})
 _PHONE_SELECTS = frozenset(
     {
@@ -307,56 +307,84 @@ def _announces(text: str | None, titled: bool) -> str | None:
     return match[1].casefold()
 
 
-def _line(holder: Element, index: int) -> str:
-    """The words of the line that has this piece of ``holder`` in it.
-
-    The pieces are the text of ``holder`` and then each child and what stands after it. A
-    line ends at a child that is not one of running text.
-    """
-    pieces: list[str | Element] = [holder.text]
-    for child in holder.children:
-        pieces += (child, child.tail)
-    line: list[str] = []
-    for position, piece in enumerate(pieces):
-        if isinstance(piece, str):
-            line.append(piece)
-        elif piece.tag in _INLINE and not any(map(_is_row, piece.iter())):
-            line.append(_text(piece))
-        elif position < index:
-            line = []
-        else:
-            break
-    return " ".join(" ".join(line).split())
-
-
 class _Around:
-    """What stands around the elements of a page."""
+    """What stands around the elements of a page.
+
+    Everything is worked out once for each element, however many headings stand in it.
+    """
 
     def __init__(self, page: Element) -> None:
         elements = list(page.iter())
         self._parents = {id(child): element for element in elements for child in element.children}
+        self._places = {
+            id(child): 2 * number + 1
+            for element in elements
+            for number, child in enumerate(element.children)
+        }
+        # How many children of each element stand apart from a line.
+        self._apart = {
+            id(element): sum(child.tag not in _INLINE for child in element.children)
+            for element in elements
+        }
         self._holding: set[int] = set()  # the elements that are or hold a bill's row
         for element in reversed(elements):
             if _is_row(element) or any(id(child) in self._holding for child in element.children):
                 self._holding.add(id(element))
+        self._tops: dict[int, Element] = {}
+        self._words: dict[int, str] = {}
+        self._lines: dict[int, list[str]] = {}
+
+    def _wraps(self, parent: Element, node: Element) -> bool:
+        """Whether ``parent`` only wraps ``node`` and words of the same line."""
+        if id(parent) in self._holding:
+            return False
+        return parent.tag in _TITLES or self._apart[id(parent)] == (node.tag not in _INLINE)
+
+    def _top(self, node: Element) -> Element:
+        """The outermost wrapper of an element, or itself."""
+        passed = []
+        while id(node) not in self._tops:
+            parent = self._parents.get(id(node))
+            if parent is None or not self._wraps(parent, node):
+                break
+            passed.append(node)
+            node = parent
+        top = self._tops.get(id(node), node)
+        self._tops.update((id(element), top) for element in (*passed, node))
+        return top
+
+    def _line(self, holder: Element, place: int) -> str:
+        """The words of the line that has this piece of ``holder`` in it.
+
+        The pieces are the text of ``holder`` and then each child and what stands after it.
+        A line ends at a child that is not one of running text.
+        """
+        if id(holder) not in self._lines:
+            found: list[str] = []
+            line, pieces = [holder.text], 1
+            for child in holder.children:
+                if child.tag in _INLINE and id(child) not in self._holding:
+                    line += (_text(child), child.tail)
+                    pieces += 2
+                else:
+                    found += [" ".join(" ".join(line).split())] * pieces + [""]
+                    line, pieces = [child.tail], 1
+            self._lines[id(holder)] = found + [" ".join(" ".join(line).split())] * pieces
+        return self._lines[id(holder)][place]
 
     def heading(self, node: Element) -> str:
         """All the words that stand with a heading: in its wrappers and on its line."""
-        while (parent := self._parents.get(id(node))) is not None:
-            wrapper = parent.tag in _TITLES or all(
-                child is node or child.tag in _INLINE for child in parent.children
-            )
-            if id(parent) in self._holding or not wrapper:
-                break
-            node = parent
-        if parent is None or node.tag not in _INLINE:
-            return _text(node)
-        position = next(n for n, child in enumerate(parent.children) if child is node)
-        return _line(parent, 2 * position + 1)
+        node = self._top(node)
+        parent = self._parents.get(id(node))
+        if parent is not None and node.tag in _INLINE:
+            return self._line(parent, self._places[id(node)])
+        if id(node) not in self._words:
+            self._words[id(node)] = _text(node)
+        return self._words[id(node)]
 
-    def loose(self, holder: Element, index: int) -> str:
+    def loose(self, holder: Element, place: int) -> str:
         """The same for a heading that is a text beside elements."""
-        return _line(holder, index) if id(holder) in self._holding else self.heading(holder)
+        return self._line(holder, place) if id(holder) in self._holding else self.heading(holder)
 
 
 @dataclass(frozen=True, slots=True)

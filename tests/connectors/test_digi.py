@@ -4,6 +4,8 @@ import html
 import json
 import logging
 import re
+import subprocess
+import sys
 import traceback
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -1066,6 +1068,8 @@ def paid_history(layout: str, bills: list[Bill]) -> Callable[[Site], None]:
         "<span>Restante si</span> <b>Facturi achitate</b>",
         "Restante din anii trecuti si <b>Facturi achitate</b>",
         "<span>Restante din anii trecuti si</span> Facturi achitate",
+        "<a>Restante din anii trecuti si</a> <b>Facturi achitate</b>",
+        "<label>Restante din anii trecuti si</label> Facturi achitate",
     ],
 )
 def test_words_beside_a_heading_in_the_wrapper_of_the_rows(heading: str) -> None:
@@ -1076,6 +1080,28 @@ def test_words_beside_a_heading_in_the_wrapper_of_the_rows(heading: str) -> None
 
     site, snapshot = fetched(change)
     assert snapshot.complete and site.calls.count(DETAIL) == 6
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["<h3>Facturi achitate</h3>", "<b>Facturi achitate</b> ", "Facturi achitate<br>"],
+)
+def test_many_headings_in_one_element_are_read_quickly(unit: str) -> None:
+    script = (
+        "import sys, time\n"
+        "from bill_collector.connectors.base import ConnectorError\n"
+        "from bill_collector.connectors.digi_pages import read_bills\n"
+        "from bill_collector.connectors.pages import parse\n"
+        "page = parse('<div>' + sys.argv[1] * 20_000 + '</div>')\n"
+        "started = time.process_time()\n"
+        "try:\n"
+        "    read_bills(page)\n"
+        "except ConnectorError:\n"
+        "    pass\n"
+        "assert time.process_time() - started < 5\n"
+    )
+    # In its own process: a reader that goes quadratic cannot be interrupted from here.
+    subprocess.run([sys.executable, "-c", script, unit], check=True, timeout=60)
 
 
 def fetched(change: Callable[[Site], None]) -> tuple[Site, Snapshot]:
@@ -1154,6 +1180,8 @@ def headed(heading: str, unpaid: bool) -> Callable[[Site], None]:
         "<h3>Restante din anii trecuti si <b>Facturi achitate</b></h3>",
         "<h3>Facturi restante din anii trecuti si <b>Facturi achitate</b></h3>",
         "<div><span>Restante si</span> <em><b>Facturi achitate</b></em></div>",
+        "<div><a>Restante si</a> <b>Facturi achitate</b></div>",
+        "<div><label>Restante si</label> <b>Facturi achitate</b></div>",
     ],
 )
 def test_a_mixed_heading_proves_nothing(heading: str) -> None:
