@@ -524,7 +524,7 @@ THREE = [bill("1", "2026-01-05", 20), bill("2", OLD, 30), bill("3", RECENT, 30)]
         (two(50, 60), 60, {"1": 0, "2": 6000}),
         (two(50, 60), 110, {"1": 5000, "2": 6000}),
         (two(50, 60), 30, {"1": None, "2": None}),
-        (two(50, 60), 200, {"1": 5000, "2": None}),
+        (two(50, 60), 200, {"1": 5000, "2": 6000}),
         (two(50, 50), 50, {"1": None, "2": None}),
         (two(50, 50), 100, {"1": 5000, "2": 5000}),
         (THREE, 30, {"1": 0, "2": None, "3": None}),
@@ -557,6 +557,35 @@ def test_from_the_fourth_day_the_balance_includes_the_bill(
     snapshot = read(holding(rows, balance))
     assert remaining(snapshot) == expected
     assert snapshot.locations[0].balance == Money(round(balance * 100), "RON")
+
+
+@pytest.mark.parametrize("first", [OLD, "2026-03-13"])
+def test_two_bills_of_one_price_a_day_apart(first: str) -> None:
+    rows = [bill("1", first, 60), bill("2", "2026-03-14", 60)]
+    snapshot = read(holding(rows, 60))
+    assert remaining(snapshot) == {"1": None, "2": None}
+    assert snapshot.locations[0].balance is None
+
+
+def test_each_number_of_new_bills_may_be_missing_from_the_balance() -> None:
+    # Old 20 and the recent 40 add up to the newest bill.
+    rows = [bill("1", OLD, 20), bill("2", "2026-03-13", 40), bill("3", "2026-03-14", 60)]
+    assert remaining(read(holding(rows, 60))) == {"1": None, "2": None, "3": None}
+
+
+@pytest.mark.parametrize("older", [[], [bill("1", OLD, 30)]])
+def test_two_new_bills_and_a_balance_that_is_the_newest(older: list[Row]) -> None:
+    rows = [*older, bill("2", "2026-03-13", 40), bill("3", "2026-03-14", 60)]
+    expected = {item["id"]: 0 for item in rows} | {"3": 6000}
+    assert remaining(read(holding(rows, 60))) == expected
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_either_of_two_bills_of_one_day_may_be_the_missing_one(order: int) -> None:
+    # One of the recent two and the old bill add up to the balance, whichever is listed first.
+    same = [bill("2", "2026-03-14", 30), bill("3", "2026-03-14", 20)][::order]
+    found = remaining(read(holding([bill("1", OLD, 30), *same], 50)))
+    assert found == {"1": None, "2": None, "3": None}
 
 
 @pytest.mark.parametrize("written", ["100.000", "1E+2"])

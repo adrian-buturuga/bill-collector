@@ -301,25 +301,45 @@ def _split(
     return found, exact and balance == 0
 
 
+def _missing(bills: list[_Bill], recent: set[str]) -> set[frozenset[str]]:
+    """Which bills the balance may not include yet: the newest one, the newest two and so on.
+
+    Of the bills of one day either may be the newer, so both orders are taken.
+    """
+    found: set[frozenset[str]] = set()
+    for listed in (bills, bills[::-1]):
+        newest_first = sorted(
+            (bill for bill in listed if bill.key in recent),
+            key=lambda bill: bill.issued,
+            reverse=True,
+        )
+        keys = [bill.key for bill in newest_first]
+        found |= {frozenset(keys[:count]) for count in range(1, len(keys) + 1)}
+    return found
+
+
 def _remaining(bills: list[_Bill], balance: int, today: date) -> tuple[dict[str, int | None], bool]:
     """What is left of each bill, in bani; ``None`` if that cannot be told.
 
     Also whether the balance may be older than a bill of unknown amount. A bill of the last
-    days may or may not be in the balance, so it is counted both ways, and only what comes out
-    the same is known.
+    days may or may not be in the balance, so it is counted with and without, and only what
+    comes out the same is known.
     """
     recent = {bill.key for bill in bills if (today - bill.issued).days <= _LAG_DAYS}
     if balance <= 0:
         return {bill.key: None if bill.key in recent else 0 for bill in bills}, bool(recent)
     totals = {bill.key: bill.total.minor for bill in bills}
-    whole, whole_exact = _split(bills, balance, totals)
-    if not recent:
+    # More than all the bills: each is owed in full, and the balance says that there is more.
+    if balance > sum(total for total in totals.values() if total > 0):
+        return dict(totals), False
+    whole, exact = _split(bills, balance, totals)
+    others = [
+        _split(bills, balance, totals | dict.fromkeys(keys, 0)) for keys in _missing(bills, recent)
+    ]
+    # The usual case: the balance is the newest bills, and could not be any without them.
+    if exact and not any(other_exact for _, other_exact in others):
         return whole, False
-    older, older_exact = _split(bills, balance, totals | dict.fromkeys(recent, 0))
-    # The usual case: the balance is the new bill, and could not be the older ones alone.
-    if whole_exact and not older_exact:
-        return whole, False
-    differ = {key for key in whole if whole[key] != older[key]}
+    differ = {key for key in whole for other, _ in others if other[key] != whole[key]}
     return {key: None if key in differ else left for key, left in whole.items()}, bool(differ)
 
 

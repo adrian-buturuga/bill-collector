@@ -93,6 +93,23 @@ def test_a_balance_of_an_earlier_check_does_not_hide_the_new_bill(
     assert world.owed() == {"RON": 2500 + before * 100}
 
 
+def test_a_balance_that_grows_above_the_new_bill_is_not_dropped(world: World) -> None:
+    old, new = world.issued("1", 50, ago=40), world.issued("2", 60, ago=0)
+    world.shows([old, new], 110)
+    world.assert_fine({"RON": 11_000})
+    for _ in range(3):
+        world.shows([old, new], 200)
+        world.assert_not_complete()
+
+
+def test_a_balance_above_a_single_new_bill_is_not_dropped(world: World) -> None:
+    old, new = world.issued("1", 50, ago=40), world.issued("2", 60, ago=0)
+    world.shows([old, new], 60)
+    world.assert_fine({"RON": 6000})
+    world.shows([old, new], 200)
+    world.assert_not_complete()
+
+
 def test_a_bill_paid_within_days_of_its_issue(world: World) -> None:
     new = world.issued("1", 60, ago=1)
     world.shows([new], 60)
