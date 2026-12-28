@@ -279,13 +279,11 @@ The provider gave a total for an address that does not match its bills. The tota
 ## What is not yet confirmed
 
 The four connections were written after read-only looks at each provider, and are tested with
-invented answers. **They have not yet been confirmed with the real services as part of this
-program.** Compare what you see with the provider's app or site, above all at the start. In
-particular:
+invented answers. With the real services, signing in and reading the bills have been confirmed for
+one household at PPC, Engie, Digi and a Vodafone phone service. A bill that was paid turned to
+**Paid** at PPC and Engie. Still compare what you see with the provider's app or site, above all at
+the start. **Not yet confirmed:**
 
-- **How PPC answers when nothing is unpaid** has never been seen. If it differs from what is
-  expected, the check fails with "The provider's answer was different from what is expected", and
-  nothing is shown as paid because of it.
 - **Several addresses** under one login, at PPC or Engie.
 - **Electricity at Engie**, alone or together with gas, and gas at PPC.
 - Bills that are partly paid or in dispute, and credits.
