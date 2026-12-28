@@ -1060,6 +1060,24 @@ def paid_history(layout: str, bills: list[Bill]) -> Callable[[Site], None]:
     return change
 
 
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "<span>Restante si</span> <b>Facturi achitate</b>",
+        "Restante din anii trecuti si <b>Facturi achitate</b>",
+        "<span>Restante din anii trecuti si</span> Facturi achitate",
+    ],
+)
+def test_words_beside_a_heading_in_the_wrapper_of_the_rows(heading: str) -> None:
+    def change(site: Site) -> None:
+        paid_history("bare heading", YEARS)(site)
+        assert site.page is not None
+        site.page = site.page.replace("<div>Facturi achitate", f"<div>{heading}")
+
+    site, snapshot = fetched(change)
+    assert snapshot.complete and site.calls.count(DETAIL) == 6
+
+
 def fetched(change: Callable[[Site], None]) -> tuple[Site, Snapshot]:
     site, harness = start()
     session = signed_in(harness)
@@ -1132,6 +1150,10 @@ def headed(heading: str, unpaid: bool) -> Callable[[Site], None]:
         "<div>Restante si <b>Facturi achitate</b></div>",
         "<div><b>Facturi achitate</b> si restante</div>",
         "<div>Facturi achitate si neachitate</div>",
+        "<div><span>Restante si</span> <b>Facturi achitate</b></div>",
+        "<h3>Restante din anii trecuti si <b>Facturi achitate</b></h3>",
+        "<h3>Facturi restante din anii trecuti si <b>Facturi achitate</b></h3>",
+        "<div><span>Restante si</span> <em><b>Facturi achitate</b></em></div>",
     ],
 )
 def test_a_mixed_heading_proves_nothing(heading: str) -> None:
@@ -1150,6 +1172,7 @@ def test_a_mixed_heading_proves_nothing(heading: str) -> None:
         "<h3>Istoric facturi achitate</h3>",
         "<div>Istoric <b>Facturi achitate</b> (4)</div>",
         "<h3><span>Facturi achitate</span></h3>",
+        "<div><div>Contul meu si alte lucruri</div><div><h3>Facturi achitate</h3></div></div>",
     ],
 )
 def test_a_plain_heading_proves_what_stands_under_it(heading: str) -> None:
@@ -1408,6 +1431,11 @@ def test_an_answer_after_which_the_code_is_asked_for(response: httpx.Response) -
         'id="input_2fa"',
         'name="user[pin]"',
         'name="verificationCode"',
+        'name="smsPin"',
+        'name="otpInput"',
+        'id="OTPInput"',
+        'name="api-post-2fa-code"',
+        'id="apiPost2faPin"',
     ],
 )
 def test_other_names_of_the_code_field(attribute: str) -> None:
@@ -1420,6 +1448,8 @@ def test_other_names_of_the_code_field(attribute: str) -> None:
     [
         'name="cod_postal"',
         'name="codPostal"',
+        'name="postCode"',
+        'id="post_code"',
         'id="postal-code"',
         'name="zipcode"',
         'name="shipping"',

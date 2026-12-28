@@ -11,9 +11,10 @@ HAForgeLabs/utilitati_romania (MIT); see THIRD_PARTY_NOTICES.md.
 import html
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date
+from functools import partial
 
 from bill_collector.connectors.common import believable, format_changed
 from bill_collector.connectors.pages import Element
@@ -26,6 +27,8 @@ _TITLES = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _PLAIN_PAID = re.compile(r"(?:istoric )?facturi achitate(?: ?:? ?\(?[0-9]+\)?)? ?:?", re.IGNORECASE)
 _LONGEST_HEADING = 80
 _MOST_HEADING_WORDS = 6
+# Elements that stand within a line of words, not apart from it.
+_INLINE = frozenset({"b", "br", "em", "font", "i", "small", "span", "strong", "u"})
 _PAID_WORDS = frozenset({"achitat\u0103", "achitata"})
 _PHONE_SELECTS = frozenset(
     {
@@ -44,6 +47,9 @@ _NEAR_PHONE = re.compile(
 _NO_VALUE = frozenset({"", "0", "-1"})
 _FLAGS = _NO_VALUE | {"1", "true", "false"}
 _CODE_WORDS = frozenset({"otp", "pin", "2fa"})
+# Where one word of a joined name such as "smsPin" or "OTPInput" ends.
+_NAME_PARTS = re.compile(r"[^a-zA-Z0-9]+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_POSTAL = ("postal", "postcode", "zip")
 _WIDGETS = ("g-recaptcha", "h-captcha", "cf-turnstile")
 # On these, an id, class, name or source that names a captcha is one to be solved.
 _CHALLENGE_TAGS = ("img", "input", "iframe", "frame")
@@ -218,10 +224,11 @@ def names_captcha(page: Element) -> bool:
 
 def _names_a_code(name: str) -> bool:
     """Whether the name or ID of a field is one for a code, and not for a postal code."""
-    name = name.casefold()
-    if "post" in name or "zip" in name:
+    parts = [part.casefold() for part in _NAME_PARTS.split(name)]
+    joined = "".join(parts)
+    if any(word in joined for word in _POSTAL):
         return False
-    return "cod" in name or bool(_CODE_WORDS & set(re.split(r"[^a-z0-9]+", name)))
+    return "cod" in joined or bool(_CODE_WORDS & set(parts))
 
 
 def code_field(page: Element) -> bool:
@@ -300,6 +307,58 @@ def _announces(text: str | None, titled: bool) -> str | None:
     return match[1].casefold()
 
 
+def _line(holder: Element, index: int) -> str:
+    """The words of the line that has this piece of ``holder`` in it.
+
+    The pieces are the text of ``holder`` and then each child and what stands after it. A
+    line ends at a child that is not one of running text.
+    """
+    pieces: list[str | Element] = [holder.text]
+    for child in holder.children:
+        pieces += (child, child.tail)
+    line: list[str] = []
+    for position, piece in enumerate(pieces):
+        if isinstance(piece, str):
+            line.append(piece)
+        elif piece.tag in _INLINE and not any(map(_is_row, piece.iter())):
+            line.append(_text(piece))
+        elif position < index:
+            line = []
+        else:
+            break
+    return " ".join(" ".join(line).split())
+
+
+class _Around:
+    """What stands around the elements of a page."""
+
+    def __init__(self, page: Element) -> None:
+        elements = list(page.iter())
+        self._parents = {id(child): element for element in elements for child in element.children}
+        self._holding: set[int] = set()  # the elements that are or hold a bill's row
+        for element in reversed(elements):
+            if _is_row(element) or any(id(child) in self._holding for child in element.children):
+                self._holding.add(id(element))
+
+    def heading(self, node: Element) -> str:
+        """All the words that stand with a heading: in its wrappers and on its line."""
+        while (parent := self._parents.get(id(node))) is not None:
+            wrapper = parent.tag in _TITLES or all(
+                child is node or child.tag in _INLINE for child in parent.children
+            )
+            if id(parent) in self._holding or not wrapper:
+                break
+            node = parent
+        if parent is None or node.tag not in _INLINE:
+            return _text(node)
+        position = next(n for n, child in enumerate(parent.children) if child is node)
+        return _line(parent, 2 * position + 1)
+
+    def loose(self, holder: Element, index: int) -> str:
+        """The same for a heading that is a text beside elements."""
+        return _line(holder, index) if id(holder) in self._holding else self.heading(holder)
+
+
 @dataclass(frozen=True, slots=True)
 class _Item:
     """A bill's row, the heading of a list or a loose text."""
@@ -312,7 +371,7 @@ class _Item:
 
 def _in_order(page: Element) -> Iterator[_Item]:
     """What matters for the lists, as it stands on the page; no scripts."""
-    short = _short_texts(page)
+    short, around = _short_texts(page), _Around(page)
     waiting: list[_Item | tuple[Element, Element | None, bool]] = [(page, None, False)]
     while waiting:
         current = waiting.pop()
@@ -328,11 +387,12 @@ def _in_order(page: Element) -> Iterator[_Item]:
             continue
         kind = _announces(short.get(id(element)), titled)
         if kind and _is_whole_heading(element, short, titled):
-            yield _Item(kind, text=short[id(element)])
+            yield _Item(kind, text=around.heading(element))
             continue
-        for child in reversed(element.children):
-            waiting += (_loose(child.tail, titled), (child, element, titled))
-        waiting.append(_loose(element.text, titled))
+        for position, child in reversed(list(enumerate(element.children))):
+            after = partial(around.loose, element, 2 * position + 2)
+            waiting += (_loose(child.tail, titled, after), (child, element, titled))
+        waiting.append(_loose(element.text, titled, partial(around.loose, element, 0)))
 
 
 def _is_whole_heading(element: Element, short: dict[int, str], titled: bool) -> bool:
@@ -347,10 +407,11 @@ def _is_whole_heading(element: Element, short: dict[int, str], titled: bool) -> 
     return not any(_announces(short.get(id(child)), titled) for child in element.children)
 
 
-def _loose(text: str, titled: bool) -> _Item:
-    """A text beside elements, which may be a heading of its own."""
+def _loose(text: str, titled: bool, words: Callable[[], str]) -> _Item:
+    """A text beside elements; ``words`` gives what stands with it, if it is a heading."""
     text = " ".join(text.split())
-    return _Item(_announces(text, titled) or "text", text=text)
+    kind = _announces(text, titled)
+    return _Item(kind, text=words()) if kind else _Item("text", text=text)
 
 
 def _sections(page: Element) -> tuple[list[Element], list[Element], int]:
