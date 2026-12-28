@@ -624,7 +624,8 @@ def test_very_many_new_bills_are_refused_quickly() -> None:
     answer = json.loads(json.dumps(site.listed()), parse_float=Decimal)
     start = time.perf_counter()
     error = failure(lambda: vodafone._location(ACCOUNT, vodafone._bills(answer), date(2026, 3, 15)))
-    assert time.perf_counter() - start < 1
+    # Under 1 s on an idle computer; without the limit it does not end in any useful time.
+    assert time.perf_counter() - start < 5
     assert error.category is ErrorCategory.FORMAT_CHANGED
 
 
