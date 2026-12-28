@@ -80,6 +80,13 @@ exceptions:
       but the application has no FTS5 table and passes no SQL from outside.
     owner: project owner
     expires: 2027-02-28
+  - id: CVE-2026-159452
+    scanner: grype
+    reason: >-
+      No fix in Debian 13. In the full-text search (FTS5) of SQLite. The library is in use,
+      but the application has no FTS5 table and passes no SQL from outside.
+    owner: project owner
+    expires: 2027-02-28
   - id: CVE-2026-119379
     scanner: grype
     reason: >-
