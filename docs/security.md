@@ -2,16 +2,29 @@
 
 ## What is protected
 
-- Saved provider passwords, cookies and tokens are encrypted (AES-256-GCM).
+- Saved provider passwords, cookies and tokens are encrypted (AES-256-GCM). See
+  [what is stored](#what-is-stored-for-each-provider).
 - The key is never in the data folder. It is in the system keychain or in a separate file.
 - The page has one administrator, with a password and a setup token at the first start.
 - Out of the box, only this computer can reach the page.
 
+## What is stored for each provider
+
+| Provider | Stored encrypted | Never stored |
+| --- | --- | --- |
+| PPC, Engie | email address, password and the provider's token | |
+| Digi | email address and the cookies of the sign-in | the password, the code |
+| Vodafone | two tokens and the number of the billing account | the password, which is never asked for, and the copied text as pasted |
+
+**The Vodafone tokens give access to your whole Vodafone account**, all its services, not only to
+the bills of one. Somebody who has the database and the key has that access too.
+
 ## What is not protected
 
 - **Someone who controls the running computer can get the key.**
-- **Bills and addresses are not encrypted by the program.** Use disk encryption, and keep your
-  backups private.
+- **Bills and addresses are not encrypted by the program.** Neither are its notes about which
+  Vodafone billing account an account reads and which others the login has: they hold billing
+  account numbers. Use disk encryption, and keep your backups private.
 - **Key files on Windows get no access check.** Anybody who can read the folder can read the key.
   Keep it in your own user folder. For the Docker `secrets` folder, use the `icacls` command in
   [Docker](docker.md#2-create-the-encryption-key). On Linux the program refuses a key file that

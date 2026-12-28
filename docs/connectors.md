@@ -6,14 +6,20 @@
 | --- | --- |
 | PPC Energie | Can be connected. See [what is not yet confirmed](#what-is-not-yet-confirmed). |
 | Engie Romania | Can be connected. See [what is not yet confirmed](#what-is-not-yet-confirmed). |
+| Digi Romania | Can be connected. See [what is not yet confirmed](#what-is-not-yet-confirmed). |
+| Vodafone Romania | Can be connected. See [what is not yet confirmed](#what-is-not-yet-confirmed). |
 | Simulated provider | Invented data, for trying out. Off unless you turn it on. |
 | Simulated provider (SMS code) | The same, with a sign-in that asks for a code. Off unless you turn it on. |
 
 No other provider works.
 
 **These are unofficial connections.** Bill Collector asks PPC and Engie the way their own apps
-for phones do. The providers do not offer this to other programs. Either of them may change it or
-block it at any time, and then the connection stops working until the program is changed.
+for phones do, and Digi and Vodafone the way their own websites do. The providers do not offer
+this to other programs. Any of them may change it or block it at any time, and then the
+connection stops working until the program is changed.
+
+You connect each one differently: [PPC or Engie](#connect-ppc-or-engie),
+[Digi](#connect-digi), [Vodafone](#connect-vodafone).
 
 ## Connect PPC or Engie
 
@@ -77,6 +83,131 @@ in a way that leaves unclear whether it accepted the password.
 
 The bills read before stay, and are still counted.
 
+## Connect Digi
+
+### What you need
+
+The email address and password of your Digi account on `digi.ro`, and the phone or mailbox where
+Digi sends its codes.
+
+### Steps
+
+1. Open **Accounts**. Add a household first if you have none.
+2. Under **Add an account**, choose **Digi**, a household and a name. Choose
+   **Add and sign in**.
+3. Type the email address and the password. Choose **Sign in**.
+4. Choose where Digi should send the code, to a phone or by email, if it asks.
+5. Type the code. If Digi then asks which address, choose one.
+6. The first check starts by itself. Compare what you see with what Digi shows.
+
+Each question waits 10 minutes for your answer. **Send me another code** works at most once a
+minute, and each further code counts towards the limit on signing in: 3 in 15 minutes and 8 in 24
+hours for an account. Add each Digi login only once, also if it serves several addresses: choose
+the household of each address on the **Accounts** page.
+
+### What is kept
+
+- **The password is used for this one sign-in and is not saved.** After a successful sign-in,
+  Bill Collector keeps the email address and the cookies that Digi gives, both encrypted.
+- They go only to `www.digi.ro`, over HTTPS. It reads the list of bills and their details and
+  pays nothing.
+- It checks once a day, at the same hours as the [others](#how-often-it-signs-in), with the saved
+  cookies. **It never asks Digi for a code by itself**: a code is asked for only when you choose
+  during a sign-in where it should go.
+
+### When the sign-in ends
+
+Digi ends the sign-in after a while, so expect to do the steps again **after about 90 days**, and
+perhaps sooner. The account then shows **Waiting for you to sign in** and is not checked. The
+bills read before stay and are still counted, with the date of the last complete check; after 48
+hours they are called old. Choose **Sign in** next to the account.
+
+## Connect Vodafone
+
+### One account for each service
+
+A Vodafone sign-in reads **one service**, such as a phone or TV, even if your login has several.
+So add **one account in Bill Collector for each service**, and sign in to each separately. Give
+them names that say which is which.
+
+Bill Collector never asks for your Vodafone password. You sign in with your browser, and hand
+over the text that keeps the browser signed in.
+
+!!! danger
+    **Never give the copied text to anybody else**, and do not put it in a message, a file or a
+    screenshot. Whoever has it can use your whole Vodafone account.
+
+### Steps
+
+For each service:
+
+1. In Bill Collector, open **Accounts**. Under **Add an account**, choose **Vodafone**, a
+   household and a name such as `Vodafone phone`. Choose **Add and sign in**. Leave this page
+   open.
+2. Close every private window of your browser, then open a **new private window**
+   (Ctrl+Shift+N in Chrome and Edge, Ctrl+Shift+P in Firefox).
+3. In it, sign in at `vodafone.ro`.
+4. Select the service that this account is for, and wait for its page to load.
+5. Press **F12** and open **Console**. Copy this command, paste it there and press **Enter**:
+
+    ```js
+    copy(JSON.stringify(JSON.parse(JSON.parse(localStorage['persist:root']).auth).baseSSO))
+    ```
+
+    The browser may first ask you to type `allow pasting`. The console then shows `undefined`.
+    **That is normal:** the command puts the text in your clipboard and shows nothing.
+
+6. **Close the private window without signing out.** Signing out would end what you copied.
+7. In Bill Collector, paste into the field **Copied text** and choose **Send the text**.
+8. **Clear the clipboard and its history.** Copy any other word. On Windows, also press
+   **Windows+V** and choose **Clear all**. If another program keeps a history of what you copy,
+   delete it there.
+
+Then do the same for the next service, again from step 1 and with a new private window.
+
+Each copy works only once. If anything goes wrong, start again from step 2. As with passwords,
+an account takes at most 3 sign-ins in 15 minutes and 8 in 24 hours.
+
+### Staying connected
+
+- Bill Collector keeps what it needs encrypted: the two tokens from the copied text and the number
+  of the billing account. They go only to `authprime.vodafone.ro`, over HTTPS. It reads bills, and
+  it never selects a service or changes anything.
+- While it runs, it **renews the tokens every 30 minutes**. After a renewal that Vodafone did not
+  answer, it tries again after 5 minutes, then waits longer each time, up to 30 minutes.
+- **If the computer is off or asleep, or the program is closed, for long, the connection may be
+  lost.** A pause of 4 hours has been seen to work. Longer pauses are not confirmed.
+- When it is lost, the account shows **Waiting for you to sign in**. The bills read before stay.
+  Do the steps again for that account: choose **Sign in** next to it and go on from step 2.
+- **Health** shows when each Vodafone account was last signed in or renewed.
+
+### What is owed at Vodafone
+
+- What is owed is the **balance** of the service's billing account, taken from the newest bill
+  backwards. A bill that the balance no longer reaches shows as paid. Vodafone's own "left to
+  pay" on a bill is not used.
+- **For up to 3 days after a new bill, the balance might not include it yet.** So a new bill can
+  show as **Unknown**, and the totals say **Data incomplete**. Sometimes the bill before it shows
+  as unknown too; what was known about it is still counted. A bill that you pay in that time may
+  still show as due. You need to do nothing: wait.
+- If Vodafone lists no bill at all, nothing says what is owed, and the account stays
+  **Data incomplete**.
+
+### Messages about services
+
+The first one stands under the totals and on **Health**. **Vodafone did not accept the copied
+text** shows when you send the text. The others stand on **Health** and on the account's sign-in
+page. A sign-in may say that it worked, and the check right after it then finds the problem.
+
+| Message | What it means | What to do |
+| --- | --- | --- |
+| A Vodafone service ending in ... is not connected, so its bills are not included. | Your login has a service that no account reads. | Add another account and select that service when you sign in. |
+| This service is already connected as ..., so nothing was stored. | The service that was selected already has an account. | Choose **Sign in** next to the new account and select the service it is for. |
+| This account is for the service ending in ..., but another one was selected. | You signed in to an account with another service selected. | Sign in again with the right one, or add another account for the new one. If the account had the wrong service from the start, delete it and add it again. |
+| Another service was selected in this Vodafone session. | The selection in this sign-in changed, for example because a browser stayed signed in and another service was chosen there. | Sign in again for the service that the account is for. |
+| Vodafone did not accept the copied text. | The text no longer works: a browser stayed signed in, or the copy was old. | Copy it again from a new private window. |
+| The provider no longer accepts the saved sign-in. | A renewal was refused, for example after a long pause. | Sign in again. |
+
 ## What the pages tell you
 
 Under the totals, the pages say in words what is wrong and with which account. **Health** shows
@@ -93,7 +224,7 @@ Something may be missing from the totals, or an amount is not known. So do not t
 | The last check could not read everything | It is tried once more after 5 minutes, then the next day. If it lasts, compare with the provider's app. |
 | No addresses were found | If you expect bills there, look in the provider's app. See [below](#things-to-know). |
 | Neither bills nor a balance for an address | Look in the provider's app. |
-| Some bills have an unknown amount | For a new PPC bill, [waiting is enough](#things-to-know). Otherwise look it up in the provider's app; once it is paid, open its **Details** and choose **Mark as paid**. |
+| Some bills have an unknown amount | For a new bill at [PPC](#things-to-know) or [Vodafone](#what-is-owed-at-vodafone), waiting is enough. Otherwise look it up at the provider; once it is paid, open its **Details** and choose **Mark as paid**. |
 | The provider's balance is higher than the known bills | A bill or a fee may be missing. Look in the provider's app. |
 
 ### Old data
@@ -121,6 +252,10 @@ The provider gave a total for an address that does not match its bills. The tota
 
 - **"Paid" at PPC** means that a bill is no longer on PPC's list of unpaid documents.
 - **"Paid" at Engie** means that Engie says that nothing is left to pay on the bill.
+- **"Paid" at Digi** means that Digi lists the bill under the paid ones, or says that nothing is
+  left to pay on it.
+- **"Paid" at Vodafone** is worked out from the balance, see
+  [What is owed at Vodafone](#what-is-owed-at-vodafone).
 - **A new PPC bill** that is not on the list of unpaid documents shows as **Unknown** until it
   is more than three days old, and the totals say **Data incomplete** for those days. You need
   to do nothing: wait.
@@ -136,9 +271,10 @@ The provider gave a total for an address that does not match its bills. The tota
 
 ## What is not yet confirmed
 
-The two connections were written after one read-only look at each provider, and are tested with
+The four connections were written after read-only looks at each provider, and are tested with
 invented answers. **They have not yet been confirmed with the real services as part of this
-program.** Compare what you see with the provider's app, above all at the start. In particular:
+program.** Compare what you see with the provider's app or site, above all at the start. In
+particular:
 
 - **How PPC answers when nothing is unpaid** has never been seen. If it differs from what is
   expected, the check fails with "The provider's answer was different from what is expected", and
@@ -146,10 +282,15 @@ program.** Compare what you see with the provider's app, above all at the start.
 - **Several addresses** under one login, at either provider.
 - **Electricity at Engie**, alone or together with gas, and gas at PPC.
 - Bills that are partly paid or in dispute, and credits.
+- **An unpaid bill at Digi** has never been seen. It is read the way an open-source project reads
+  it. Codes by email and several addresses at Digi have not been seen either.
+- **A Vodafone account with nothing owed, with a credit or without any bill** has never been seen.
+- **How long a Digi sign-in lasts**, and how long a Vodafone sign-in survives a pause of more
+  than 4 hours.
 
 ## Choose which providers are offered
 
-PPC and Engie are both offered unless you set `BILL_COLLECTOR_PROVIDERS`. See
+PPC, Engie, Digi and Vodafone are all offered unless you set `BILL_COLLECTOR_PROVIDERS`. See
 [Settings](install.md#settings).
 
 ## Turn on the simulated provider
@@ -173,7 +314,7 @@ When you sign in to it:
 ## How the connections were found out
 
 The notes are here: [how it was done](discovery/README.md), [PPC](discovery/ppc.md),
-[Engie](discovery/engie.md).
+[Engie](discovery/engie.md), [Digi](discovery/digi.md), [Vodafone](discovery/vodafone.md).
 
 ## Write a connector
 
