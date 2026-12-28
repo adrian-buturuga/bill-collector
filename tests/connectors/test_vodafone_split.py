@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from itertools import product
 
-from hypothesis import assume, example, given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from bill_collector.connectors import vodafone
@@ -78,8 +78,7 @@ def histories(draw: st.DrawFn) -> tuple[list[Truth], int, int, list[int]]:
     the balance, and the order in which they are listed.
 
     Paid oldest first and in full. Not covered, as the balance cannot show it: bills paid out
-    of order, a credit or part payment beside a balance that lags, and an amount left out of a
-    balance that holds a newer bill.
+    of order, and a credit or part payment beside a balance that lags.
     """
     bills = sorted(draw(st.lists(TRUTHS, min_size=1, max_size=5)), key=lambda b: -b.ago)
     paid = draw(st.integers(0, len(bills)))
@@ -96,15 +95,13 @@ def histories(draw: st.DrawFn) -> tuple[list[Truth], int, int, list[int]]:
 @example(([Truth(30, 4), Truth(30, 6), Truth(1, 6)], 1, 1, [1, 0, 2]))
 # An unsaid bill that is no longer new, with nothing else to pay.
 @example(([Truth(30, 4), Truth(4, 2, said=False, counted=False)], 1, 0, [0, 1]))
+# An amount left out of the balance while a newer bill is in it.
+@example(([Truth(30, 1, said=False, counted=False), Truth(4, 1)], 0, 0, [0, 1]))
 def test_what_is_really_owed_is_never_shown_as_paid_or_as_less_without_a_warning(
     history: tuple[list[Truth], int, int, list[int]],
 ) -> None:
     truths, paid, lagging, order = history
     owing = range(paid, len(truths))
-    # An amount left out of the balance while a newer bill is in it cannot be seen: such a
-    # bill is taken as paid once nothing of the balance is left for it, and without a warning.
-    newer_counted = range(paid, len(truths) - lagging - 1)
-    assume(all(truths[n].said or truths[n].counted for n in newer_counted))
     balance = sum(
         truths[n].amount
         for n in owing

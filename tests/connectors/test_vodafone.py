@@ -669,8 +669,8 @@ BETWEEN = "2026-02-20"
         ([OLD_40, unsaid("2", AGED)], 500, {"1": None, "2": None}),
         ([OLD_40, unsaid("2", AGED)], 0, {"1": 0, "2": None}),
         ([OLD_40, unsaid("2", AGED)], -12.5, {"1": 0, "2": None}),
-        # Nothing of the balance is left behind the newer bill.
-        ([OLD_40, unsaid("2", BETWEEN), NEW_30], 30, {"1": 0, "2": 0, "3": 3000}),
+        # Nothing of the balance is left behind the newer bill: still not known to be paid.
+        ([OLD_40, unsaid("2", BETWEEN), NEW_30], 30, {"1": 0, "2": None, "3": 3000}),
         ([OLD_40, unsaid("2", BETWEEN), NEW_30], 50, {"1": None, "2": None, "3": 3000}),
         (
             [OLD_40, unsaid("2", BETWEEN), unsaid("3", "2026-03-01")],

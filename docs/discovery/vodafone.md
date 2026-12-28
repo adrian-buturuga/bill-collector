@@ -41,6 +41,8 @@ anything is owed.
 `paymentStatus` are all null, while the rest of the row is as usual. The app keeps it as a bill of
 unknown amount. A balance that is not a sum of the newest older bills usually includes it, but
 not certainly: a part payment, a credit or bills paid out of order give such a balance too.
+Such a bill is never taken as paid. The app can still get a bill wrong if bills were paid out of
+order, or if there was a credit or part payment and the balance does not have the newest bill yet.
 
 The balance does say what is owed. For both services it equalled the newest bill, which was the
 only unpaid one. The app counts the balance from the newest bill back.

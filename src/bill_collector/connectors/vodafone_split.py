@@ -34,8 +34,8 @@ def _split(bills: list[Owing], balance: int, totals: dict[str, int | None]) -> t
     """A positive balance counted from the newest bill back, each bill taken as its total.
 
     Also whether that is exact: the balance runs out at the end of a bill, with nothing over.
-    A total of ``None`` makes what depends on it ``None``, and the result counts as exact if
-    the balance reaches such a bill, as some amount would make it so.
+    A bill with a total of ``None`` is always ``None``. So is what depends on it, and the
+    result counts as exact if the balance reaches such a bill, as some amount would make it so.
     """
     found: Left = {}
     exact, open_ended = True, False
@@ -48,10 +48,7 @@ def _split(bills: list[Owing], balance: int, totals: dict[str, int | None]) -> t
         unsure = len(owed) > 1 and 0 < balance < sum(owed)
         open_ended = open_ended or (None in day.values() and balance > 0)
         for key, total in day.items():
-            if total is None:
-                found[key] = None if open_ended else 0
-                continue
-            if unsure and total > 0:
+            if total is None or (unsure and total > 0):
                 found[key] = None
                 continue
             # A credit note is already part of the balance, so it takes and adds nothing.
@@ -111,7 +108,7 @@ def remaining(bills: list[Owing], balance: int, today: date) -> tuple[Left, bool
         found, exact_without = _split(bills, balance, totals | dict.fromkeys(left_out, 0))
         others.append(found)
         # With two bills of one day, which of them a balance holds cannot be told.
-        unsure = None in found.values()
+        unsure = any(found[key] is None for key in totals.keys() - unsaid)
         if exact_without or unsure or (credit and unsaid & left_out):
             explaining.append(left_out)
 
@@ -119,6 +116,7 @@ def remaining(bills: list[Owing], balance: int, today: date) -> tuple[Left, bool
     # bill without an amount cannot show in the first half, so it needs only the second.
     if not explaining and (exact or unsaid):
         return whole, False
-    differ = {key for key in whole for other in others if other[key] != whole[key]}
+    # A bill without an amount stays unknown whatever a split without it says.
+    differ = {key for key in totals.keys() - unsaid for other in others if other[key] != whole[key]}
     left = {key: None if key in differ else value for key, value in whole.items()}
     return left, bool(differ) or any(unsaid & left_out for left_out in explaining)
