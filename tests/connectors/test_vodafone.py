@@ -986,3 +986,12 @@ def test_the_account_read_is_named_also_without_bills(listed: bool) -> None:
     assert snapshot.service == ACCOUNT
     assert bool(snapshot.locations) is listed
     assert ACCOUNT not in repr(replace(snapshot, locations=()))
+
+
+@pytest.mark.parametrize(
+    ("language", "words"),
+    [("en", "close every private window"), ("ro", "închideți toate ferestrele private")],
+)
+def test_the_steps_start_with_no_private_window_open(language: str, words: str) -> None:
+    first = load_texts(language)["connector.vodafone.paste_steps"].split("\n")[0]
+    assert words in first.casefold()

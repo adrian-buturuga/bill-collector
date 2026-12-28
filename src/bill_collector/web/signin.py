@@ -29,16 +29,25 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
+    NamesService,
     Reply,
     Session,
     SessionExpired,
 )
 from bill_collector.runner import PAUSED, Runner, category_of
 from bill_collector.scheduler import REFUSALS, Scheduler
-from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
+from bill_collector.storage.repo import (
+    Account,
+    AccountState,
+    NotFoundError,
+    Records,
+    Repo,
+    RunOutcome,
+)
 from bill_collector.vault import Vault
 from bill_collector.attempts import Limit, NotCountedError
 from bill_collector.web.present import CATEGORIES, whole_minute
+from bill_collector.web.rendering import clean
 
 _log = logging.getLogger(__name__)
 
@@ -129,6 +138,8 @@ class Note:
     written: datetime
     # The time that a text names, if one does.
     moment: datetime | None = None
+    # What else the texts name, such as another account.
+    values: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +157,7 @@ class _Failure:
     texts: tuple[str, ...]
     category: ErrorCategory | None = None
     may_repeat: bool = False
+    values: dict[str, str] = field(default_factory=dict)
 
 
 class _Done:
@@ -314,7 +326,7 @@ class SignIns:
             if result.category is ErrorCategory.INVALID_CREDENTIALS:
                 self._rejected.add(account_id)
             self._history.fail(account_id)
-            self._write(owner, account_id, *result.texts)
+            self._write(owner, account_id, *result.texts, values=result.values)
         return isinstance(result, _Done)
 
     async def first_question(self, account_id: str) -> Challenge | None:
@@ -512,7 +524,7 @@ class SignIns:
                 self._scheduler.held_until(pending.account_id),
             )
             moment = whole_minute(max(end for end in ends if end))
-        self._write(pending.owner, pending.account_id, *texts, moment=moment)
+        self._write(pending.owner, pending.account_id, *texts, moment=moment, values=result.values)
 
     async def _contact(
         self,
@@ -538,7 +550,8 @@ class SignIns:
                 ctx = replace(ctx, save_session=_do_not_save)
                 state = self._begin(account_id, connector, sent, stored)
                 try:
-                    decided.append(await self._step(account_id, act(connector, ctx), kept))
+                    step = self._step(account_id, connector, act(connector, ctx), kept)
+                    decided.append(await step)
                 except (TimeoutError, asyncio.CancelledError):
                     # No answer in time, or a shutdown: that may be tried again.
                     self._give_back(account_id, state)
@@ -621,6 +634,7 @@ class SignIns:
     async def _step(
         self,
         account_id: str,
+        connector: Connector,
         answer: Awaitable[Session | Challenge],
         credentials: Credentials,
     ) -> _Result:
@@ -635,11 +649,73 @@ class SignIns:
             if result.kind == "choice" and not result.options:
                 return _failure(ConnectorError(ErrorCategory.FORMAT_CHANGED, "missing_fields"))
             return result
+        if refused := self._refused_service(account_id, connector, result):
+            return refused
         self._vault.store_sign_in(account_id, credentials, result)
         self._runner.drop_unsaved(account_id)
         self._rejected.discard(account_id)
         self._history.succeed(account_id)
         return _Done()
+
+    def _refused_service(
+        self, account_id: str, connector: Connector, session: Session
+    ) -> _Failure | None:
+        """Why a session must not be stored: it is for a service that the account may not have.
+
+        Asked before anything is stored, so that a working session stays. If it cannot be told,
+        the session is stored, so that it is not lost, and the first check judges it.
+        """
+        if not (connector.manifest.unique_locations and isinstance(connector, NamesService)):
+            return None
+        try:
+            return self._wrong_service(account_id, connector, session)
+        except Exception as error:
+            _log.warning("could not compare the services of accounts", exc_info=error)
+            return None
+
+    def _wrong_service(
+        self, account_id: str, connector: NamesService, session: Session
+    ) -> _Failure | None:
+        records = self._repo.read_records()
+        service = connector.service_of(session)
+        own = records.bindings.get(account_id, frozenset())
+        if service is None or service in own:
+            return None
+        holder = self._holder(records, account_id, connector, service)
+        if not own:
+            if holder is None:
+                return None
+            texts: tuple[str, ...] = ("connect.service_taken",)
+            values = {"account": holder}
+        else:
+            values = {"number": min(own)[-4:]}
+            texts = ("detail.service_changed", "connect.nothing_stored")
+            if holder is not None:
+                values["account"] = holder
+                texts = ("detail.service_changed_taken", "connect.nothing_stored")
+        # The question stays, for the text of the right service.
+        return _Failure(texts, may_repeat=True, values=values)
+
+    def _holder(
+        self, records: Records, account_id: str, connector: NamesService, service: str
+    ) -> str | None:
+        """The label of another account of this provider that has the service."""
+        [own] = [account for account in records.accounts if account.id == account_id]
+        others = [
+            account
+            for account in records.accounts
+            if account.connector == own.connector and account.id != account_id
+        ]
+        for account in others:
+            if service in records.bindings.get(account.id, ()):
+                return clean(account.label)
+        # One that has not been read yet names its service only in its session.
+        for account in others:
+            if account.id not in records.bindings:
+                stored = self._vault.load(account.id, "session")
+                if stored is not None and connector.service_of(stored) == service:
+                    return clean(account.label)
+        return None
 
     # Remembering and forgetting
 
@@ -682,9 +758,14 @@ class SignIns:
         return self._runner.lock(account_id).locked()
 
     def _write(
-        self, owner: str, account_id: str, *texts: str, moment: datetime | None = None
+        self,
+        owner: str,
+        account_id: str,
+        *texts: str,
+        moment: datetime | None = None,
+        values: dict[str, str] | None = None,
     ) -> None:
-        self._notes[owner, account_id] = Note(texts, self._clock(), moment)
+        self._notes[owner, account_id] = Note(texts, self._clock(), moment, values or {})
 
     def _hold(self, pending: Pending) -> None:
         """Keep a question until it is answered or too old, unless nobody can answer it."""

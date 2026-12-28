@@ -1971,7 +1971,7 @@ def test_a_service_connected_twice_names_the_other_account(twins: Twins, browser
     assert twins.signed_in(first, PHONE) is RunOutcome.OK
     totals = part(browser.get("/"), "totals")
     assert twins.signed_in(second, PHONE) is RunOutcome.FAILED
-    wanted = f"This service is already connected as {clean(HOSTILE)}, so nothing was stored."
+    wanted = f"already connected as {clean(HOSTILE)}, so its bills were not stored here."
     for text in stop_texts(browser, second):
         assert "The provider needs you to sign in." in text and wanted in text
     for path in ("/health", f"/accounts/{second}/signin"):
@@ -2013,7 +2013,10 @@ def test_a_service_that_is_not_connected_is_said_once(twins: Twins, browser: Bro
     twins.signed_in(twins.connect(home, "Phone"), PHONE, TV)
     twins.signed_in(twins.connect(parents, "Fixed"), "700444444", TV)
     twins.signed_in(twins.connect(twins.household("Empty"), "Other"), "700555555")
-    sentence = "A Twin service ending in 2222 is not connected, so its bills are not included."
+    sentence = (
+        "A Twin service ending in 2222 is not connected, or has not been read yet, "
+        "so its bills are not included."
+    )
     romanian = "Un serviciu Twin care se termină în 2222 nu este conectat"
     for path in ("/", "/?household=home", "/health"):
         page = browser.get(path)
@@ -2027,6 +2030,17 @@ def test_a_service_that_is_not_connected_is_said_once(twins: Twins, browser: Bro
     twins.signed_in(twins.connect(home, "Television"), TV, PHONE)
     for path in ("/", "/health"):
         assert "is not connected" not in words(browser.get(path))
+
+
+def test_a_service_that_was_never_read_is_not_called_unconnected(
+    twins: Twins, browser: Browser
+) -> None:
+    home = twins.household()
+    twins.signed_in(twins.connect(home, "Phone"), PHONE, TV)
+    television = twins.connect(home, "Television")
+    twins.site.services.vault.store(television, "session", {"down": True})
+    twins.site.run(twins.site.services.runner.check(television))
+    assert "ending in 2222 is not connected, or has not been read yet" in words(browser.get("/"))
 
 
 def test_a_refused_renewal_says_the_likely_reasons(

@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum, auto
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 
@@ -184,6 +184,8 @@ class Context:
 class Connector(Protocol):
     """A provider connector.
 
+    One with ``unique_locations`` should also be a :class:`NamesService`.
+
     Failures are raised as :class:`ConnectorError` or :class:`SessionExpired`. A connector
     calls ``ctx.save_session`` as soon as a provider replaces a token, before its next
     request. All requests go through ``ctx.http``.
@@ -217,4 +219,17 @@ class Connector(Protocol):
         A connector must not retry by itself. A failure is raised, and the application decides
         whether and when to ask again.
         """
+        ...
+
+
+@runtime_checkable
+class NamesService(Protocol):
+    """A connector whose session says which service it is for.
+
+    A sign-in for a service that the account may not have is then refused before anything is
+    stored. Without it, only the first check finds out.
+    """
+
+    def service_of(self, session: Session) -> str | None:
+        """The provider's ID of the billing account, without a request."""
         ...

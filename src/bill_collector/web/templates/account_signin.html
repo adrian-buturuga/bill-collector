@@ -67,7 +67,7 @@
   {% if note or attempts_left %}
   <div class="notice" role="alert">
     {% for text in note %}
-    <p>{{ t(text, maximum=longest_reply, moment=t.moment(note_moment) if note_moment else "") }}</p>
+    <p>{{ t(text, maximum=longest_reply, moment=t.moment(note_moment) if note_moment else "", **note_values) }}</p>
     {% endfor %}
     {% if attempts_left %}
     <p>{{ t.count("connect.attempts_left", attempts_left) }}</p>

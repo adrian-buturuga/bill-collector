@@ -20,6 +20,7 @@ import test_digi as digi
 import test_engie as engie
 import test_ppc as ppc
 import test_vodafone as vodafone
+from sqlalchemy.exc import OperationalError
 from website import Browser, Site, csrf_in, open_site, part, words
 
 from bill_collector.connectors import engie as engie_connector
@@ -389,10 +390,13 @@ DIGI_CABIN = digi.Bill(
     status="Neachitat&abreve;",
 )
 MISSING_TV = {
-    "en": "A Vodafone service ending in 3444 is not connected, so its bills are not included.",
+    "en": (
+        "A Vodafone service ending in 3444 is not connected, or has not been read yet, "
+        "so its bills are not included."
+    ),
     "ro": (
-        "Un serviciu Vodafone care se termină în 3444 nu este conectat, "
-        "așa că facturile lui nu sunt incluse."
+        "Un serviciu Vodafone care se termină în 3444 nu este conectat sau încă nu a fost "
+        "citit, așa că facturile lui nu sunt incluse."
     ),
 }
 
@@ -540,3 +544,91 @@ def test_an_ended_digi_session_says_why(app: App) -> None:
         ("ro", "Nu există o conectare salvată care să mai funcționeze."),
     ):
         assert reason in words(app.browser.get(f"/health?lang={language}"))
+
+
+# --- a Vodafone sign-in with the wrong service ---
+
+
+def phone_copy(app: App, number: int = 2) -> dict[str, str]:
+    """Another copy from a browser in which the phone is selected."""
+    copy = f"pasted-refresh-phone-{number}"
+    app.providers.vodafone.phone.refresh.add(copy)
+    return {"accessToken": f"pasted-access-phone-{number}", "refreshToken": copy}
+
+
+def vodafone_home(app: App) -> str:
+    app.post("/households", name="Home")
+    return app.site.repo.list_households()[0].id
+
+
+def accounts_by_label(app: App) -> dict[str, str]:
+    return {account.label: account.id for account in app.site.repo.list_accounts()}
+
+
+def kept(app: App, account: str) -> tuple[object, object, AccountState]:
+    vault = app.site.services.vault
+    [state] = [a.state for a in app.site.repo.list_accounts() if a.id == account]
+    return vault.load(account, "credentials"), vault.load(account, "session"), state
+
+
+TAKEN = {
+    "en": "This service is already connected as Phone, so nothing was stored.",
+    "ro": "Acest serviciu este deja conectat ca Phone, așa că nu s-a salvat nimic.",
+}
+
+
+def shown_on(app: App, path: str, sentences: dict[str, str]) -> None:
+    for language in ("ro", "en"):
+        assert sentences[language] in words(app.browser.get(f"{path}?lang={language}"))
+
+
+@pytest.mark.parametrize("read", [True, False], ids=["read", "not read yet"])
+def test_a_sign_in_with_a_taken_service_stores_nothing(app: App, read: bool) -> None:
+    home = vodafone_home(app)
+    if not read:
+        app.providers.vodafone.phone.answers[vodafone.BILLS] = httpx.Response(502)
+    app.connect_vodafone(home, "Phone", vodafone.PASTED)
+    path = app.add(home, "vodafone", "TV")
+    tv = accounts_by_label(app)["TV"]
+    before = kept(app, tv)
+    assert before[:2] == (None, None)
+    app.submit_step(path, "/answer", reply=json.dumps(phone_copy(app)))
+    assert kept(app, tv) == before
+    shown_on(app, path, TAKEN)
+    # The same question takes the text of the right service.
+    app.submit_step(path, "/answer", reply=json.dumps(TV_PASTED))
+    assert kept(app, tv)[1] is not None and kept(app, tv)[2] is AccountState.OK
+
+
+@pytest.mark.parametrize("phone_connected", [True, False])
+def test_a_working_account_keeps_its_session_after_a_wrong_service(
+    app: App, phone_connected: bool
+) -> None:
+    home = vodafone_home(app)
+    if phone_connected:
+        app.connect_vodafone(home, "Phone", vodafone.PASTED)
+    app.connect_vodafone(home, "TV", TV_PASTED)
+    tv = accounts_by_label(app)["TV"]
+    before = kept(app, tv)
+    assert before[2] is AccountState.OK
+    path = f"/accounts/{tv}/signin"
+    app.submit_step(path, "/answer", reply=json.dumps(phone_copy(app)))
+    assert kept(app, tv) == before
+    end = "already connected as Phone" if phone_connected else "add another account for the new one"
+    page = words(app.browser.get(f"{path}?lang=en"))
+    assert "This account is for the service ending in 3444" in page and end in page
+    assert "Nothing was stored." in page
+    assert "Nu s-a salvat nimic." in words(app.browser.get(f"{path}?lang=ro"))
+
+
+def test_a_sign_in_is_kept_when_the_services_cannot_be_compared(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = vodafone_home(app)
+
+    def locked(*args: object) -> None:
+        raise OperationalError("select", {}, Exception("locked"))
+
+    monkeypatch.setattr(signin.SignIns, "_wrong_service", locked)
+    app.connect_vodafone(home, "Phone", vodafone.PASTED)
+    assert kept(app, accounts_by_label(app)["Phone"])[2] is AccountState.OK

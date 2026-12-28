@@ -356,6 +356,10 @@ class VodafoneConnector:
             raise ConnectorError(error.category, "copy_used") from None
         return {**session, "account": account}
 
+    def service_of(self, session: Session) -> str | None:
+        """The billing account that was selected at the sign-in."""
+        return _account_number(session.get("account"))
+
     async def refresh(self, ctx: Context, session: Session) -> Session:
         """Exchange both tokens."""
         _stored(session, "access", "refresh")

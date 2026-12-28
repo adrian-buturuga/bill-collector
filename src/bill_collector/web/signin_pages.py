@@ -209,6 +209,7 @@ def _page(
         step=pending.step if pending else signins.first_step(owner, account.id),
         note=texts,
         note_moment=note.moment if note else None,
+        note_values=note.values if note else {},
         inputs=entries.inputs() if entries else [],
         limit=limit,
         limit_ends=whole_minute(limit.until) if limit else None,
