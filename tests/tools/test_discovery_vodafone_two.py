@@ -330,7 +330,9 @@ def test_the_same_service_pasted_twice(start: Start, same: tuple[str, ...]) -> N
     second = PASTED[2] | {name: PASTED[1][name] for name in same}
     result = start(server, pasted=f"{json.dumps(PASTED[1])}\r{json.dumps(second)}\r\r")
     assert (result.code, server.requests, result.files) == (1, [], [])
-    assert "same" in result.terminal
+    assert "same pair twice" in result.terminal
+    assert "Sign in separately for each service" in result.terminal
+    assert "start the script again" in result.terminal
     assert "Nothing was sent." in result.terminal
 
 

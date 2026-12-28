@@ -151,6 +151,8 @@ class ConnectorContract:
     """Set to ``False`` if no response to a fetch replaces a token."""
     refresh_rotates_tokens = True
     """Set to ``False`` if a refresh extends the session without replacing a token."""
+    optional_fetch_requests: frozenset[int] = frozenset()
+    """The requests of a fetch, counted from 1, that a complete snapshot does without."""
 
     def connector(self) -> Connector:
         raise NotImplementedError
@@ -287,7 +289,8 @@ class ConnectorContract:
             except (ConnectorError, SessionExpired) as error:
                 assert expected(error), f"request {position} of the fetch"
             else:
-                assert not snapshot.complete, f"request {position} of the fetch"
+                may = position in self.optional_fetch_requests
+                assert may or not snapshot.complete, f"request {position} of the fetch"
                 damaged = [item for item in snapshot.locations if item not in whole.locations]
                 assert not damaged, f"request {position} of the fetch: locations read in part"
 

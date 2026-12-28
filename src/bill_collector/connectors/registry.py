@@ -12,12 +12,14 @@ from bill_collector.connectors.simulated import (
     SimulatedPasteConnector,
     SimulatedSmsConnector,
 )
+from bill_collector.connectors.vodafone import VodafoneConnector
 
 # The real providers by ID. Each is added here when its connector is written.
 REAL: dict[str, Callable[[], Connector]] = {
     "digi": DigiConnector,
     "engie": EngieConnector,
     "ppc": PpcConnector,
+    "vodafone": VodafoneConnector,
 }
 
 

@@ -90,10 +90,15 @@ class Challenge:
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
-    """What a provider reports now. ``complete`` is false if anything could not be read."""
+    """What a provider reports now. ``complete`` is false if anything could not be read.
+
+    ``other_accounts`` are the provider's IDs of billing accounts that the login has and this
+    sign-in does not read; ``None`` means that the provider did not tell.
+    """
 
     locations: tuple[LocationFacts, ...]
     complete: bool
+    other_accounts: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 class ErrorCategory(StrEnum):

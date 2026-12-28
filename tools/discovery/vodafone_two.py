@@ -581,7 +581,9 @@ def ask() -> dict[str, str] | None:
             return None
         pasted.append(tokens)
     if any(pasted[0][name] == pasted[1][name] for name in _TOKENS):
-        print("That is the same pair twice. Select the other service and copy again.")
+        print("That is the same pair twice: selecting another service does not change the copy.")
+        print("Sign in separately for each service, in a new private window each time, copy")
+        print("after each sign-in, and start the script again.")
         print("Nothing was sent.")
         return None
     print("If the vodafone.ro tab is still open, close it now without signing out.")

@@ -90,8 +90,8 @@ SOFTWARE.
 
 ## MyVodafone România
 
-`tools/discovery/vodafone.py` contains request formats, field names, the shape of the pasted
-tokens and small pieces of logic adapted from
+`tools/discovery/vodafone.py` and `src/bill_collector/connectors/vodafone.py` contain request
+formats, field names, the shape of the pasted tokens and small pieces of logic adapted from
 [RazvanR1/Vodafone](https://github.com/RazvanR1/Vodafone) at `de577ff`, used under the
 following licence.
 
