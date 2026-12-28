@@ -8,11 +8,14 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from itertools import product
 from typing import Any
 
 import httpx
 import pytest
 from contract import NOW, ConnectorContract, Harness
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from bill_collector.connectors import vodafone
 from bill_collector.connectors.base import (
@@ -636,6 +639,160 @@ def test_whole_bani_however_written(written: str) -> None:
         site.answers[BILLS] = httpx.Response(200, content=content)
 
     assert remaining(read(change)) == {"1": 10_000}
+
+
+def unsaid(number: str, issued: str) -> Row:
+    """A bill that Vodafone lists before it says its amount."""
+    nothing = {"amountDue": None, "leftToPay": None, "paymentStatus": None}
+    return bill(number, issued, 0) | nothing
+
+
+def test_a_new_bill_without_an_amount_is_listed() -> None:
+    older = [bill(str(n), f"2025-{7 + n:02}-05", 10) for n in range(1, 6)]
+    snapshot = read(holding([unsaid("9", RECENT), *older], 60))
+    assert snapshot.complete and len(facts(snapshot)) == 6
+    assert facts(snapshot)["9"].total is None
+    assert remaining(snapshot) == dict.fromkeys("123459")
+    # No sum of the older bills is 60: the balance has the new one in it.
+    assert snapshot.locations[0].balance == Money(6000, "RON")
+
+
+OLD_40 = bill("1", OLD, 40)
+NEW_30 = bill("3", "2026-03-01", 30)
+BETWEEN = "2026-02-20"
+
+
+@pytest.mark.parametrize(
+    "rows, balance, expected",
+    [
+        # The older bill may be owed or paid: the balance cannot say.
+        ([OLD_40, unsaid("2", AGED)], 65, {"1": None, "2": None}),
+        ([OLD_40, unsaid("2", AGED)], 40, {"1": None, "2": None}),
+        ([OLD_40, unsaid("2", AGED)], 25, {"1": None, "2": None}),
+        ([OLD_40, unsaid("2", AGED)], 500, {"1": None, "2": None}),
+        ([OLD_40, unsaid("2", AGED)], 0, {"1": 0, "2": 0}),
+        ([OLD_40, unsaid("2", AGED)], -12.5, {"1": 0, "2": 0}),
+        # Nothing of the balance is left behind the newer bill.
+        ([OLD_40, unsaid("2", BETWEEN), NEW_30], 30, {"1": 0, "2": 0, "3": 3000}),
+        ([OLD_40, unsaid("2", BETWEEN), NEW_30], 50, {"1": None, "2": None, "3": 3000}),
+        (
+            [OLD_40, unsaid("2", BETWEEN), unsaid("3", "2026-03-01")],
+            100,
+            {"1": None, "2": None, "3": None},
+        ),
+        # Of the same day: unsure, and only what is beyond the others' amounts is older.
+        (
+            [OLD_40, bill("2", BETWEEN, 30), unsaid("3", BETWEEN)],
+            30,
+            {"1": 0, "2": None, "3": None},
+        ),
+        (
+            [OLD_40, bill("2", BETWEEN, 30), unsaid("3", BETWEEN)],
+            100,
+            {"1": None, "2": None, "3": None},
+        ),
+    ],
+)
+def test_what_is_left_beside_a_bill_without_an_amount(
+    rows: list[Row], balance: float, expected: dict[str, int | None]
+) -> None:
+    snapshot = read(holding(rows, balance))
+    assert remaining(snapshot) == expected
+    assert snapshot.locations[0].balance == Money(round(balance * 100), "RON")
+
+
+NEW = unsaid("9", RECENT)
+
+
+@pytest.mark.parametrize(
+    "rows, balance, reported",
+    [
+        # No sum of the newest older bills: the balance has the new one in it.
+        ([OLD_40, NEW], 65, True),
+        ([OLD_40, NEW], 25, True),
+        ([NEW], 65, True),
+        ([OLD_40, unsaid("8", "2026-03-13"), NEW], -0.01, False),
+        ([OLD_40, bill("8", "2026-03-13", 20), NEW], 65, True),
+        # Without the newest alone, the balance could be 40 and the other new one.
+        ([OLD_40, unsaid("8", "2026-03-13"), NEW], 65, False),
+        # It may be the balance from before the new bill.
+        ([OLD_40, NEW], 40, False),
+        ([OLD_40, NEW], 0, False),
+        ([OLD_40, NEW], -12.5, False),
+        ([OLD_40, unsaid("8", "2026-03-13"), NEW], 40, False),
+        ([OLD_40, unsaid("2", BETWEEN), NEW], 65, False),
+        # An older credit note or two bills of one day: whether it is a sum cannot be told.
+        ([OLD_40, bill("2", BETWEEN, -10), NEW], 30, False),
+        ([bill("1", OLD, 30), bill("2", OLD, 30), NEW], 30, False),
+    ],
+)
+def test_the_balance_beside_a_new_bill_without_an_amount(
+    rows: list[Row], balance: float, reported: bool
+) -> None:
+    snapshot = read(holding(rows, balance))
+    assert facts(snapshot)["9"].remaining is None
+    expected = Money(round(balance * 100), "RON") if reported else None
+    assert snapshot.locations[0].balance == expected
+
+
+BILLED = st.lists(
+    st.tuples(st.integers(0, 7), st.one_of(st.none(), st.integers(-2, 5))),
+    min_size=1,
+    max_size=5,
+).filter(lambda rows: 1 <= sum(total is None for _, total in rows) <= 2)
+
+
+def billed(key: str, ago: int, total: int | None) -> vodafone._Bill:
+    nothing = Money(0, "RON")
+    amount = None if total is None else Money(total, "RON")
+    day = date(2026, 3, 15) - timedelta(days=ago)
+    return vodafone._Bill(key, key, day, None, amount, amount, nothing)
+
+
+@settings(max_examples=400, deadline=None)
+@given(BILLED, st.integers(-2, 12))
+@example([(1, None), (1, 1), (40, 2)], 2)
+def test_nothing_is_said_that_another_amount_would_change(
+    rows: list[tuple[int, int | None]], balance: int
+) -> None:
+    today = date(2026, 3, 15)
+    bills = [billed(str(number), *row) for number, row in enumerate(rows)]
+    said, _ = vodafone._remaining(bills, balance, today)
+    unsaid_keys = [item.key for item in bills if item.total is None]
+    results: list[dict[str, int | None]] = []
+    # From nothing to more than the whole balance: beyond that, nothing changes.
+    for amounts in product(range(max(balance, 0) + 2), repeat=len(unsaid_keys)):
+        filled = dict(zip(unsaid_keys, amounts, strict=True))
+        whole = [
+            billed(item.key, rows[int(item.key)][0], filled[item.key])
+            if item.key in filled
+            else item
+            for item in bills
+        ]
+        results.append(vodafone._remaining(whole, balance, today)[0])
+    for key, left in said.items():
+        assert left is None or {found[key] for found in results} <= {left, None}, key
+    # Settled bills of different days: what is left unknown really depends on the amount.
+    if all(ago > 3 for ago, _ in rows) and len({ago for ago, _ in rows}) == len(rows):
+        for key, left in said.items():
+            every = {found[key] for found in results}
+            assert every == {left} if left is not None else len(every) > 1, key
+
+
+@pytest.mark.parametrize("name", ["amountDue", "leftToPay"])
+@pytest.mark.parametrize("gone", [False, True], ids=["null", "missing"])
+def test_a_bill_with_one_amount_null_or_no_amount_field(name: str, gone: bool) -> None:
+    def change(site: Site) -> None:
+        site.bills, site.balance = [bill("1", OLD, 40)], 40
+        [row] = site.listed()
+        if gone:
+            row |= {"amountDue": None, "leftToPay": None}
+            del row[name]
+        else:
+            row[name] = None
+        site.answers[BILLS] = httpx.Response(200, json=[row])
+
+    assert failure(lambda: read(change)).category is ErrorCategory.FORMAT_CHANGED
 
 
 def with_balances(*entries: Any) -> Row:

@@ -37,6 +37,10 @@ sign-in for each service and never selects a service itself.
 balance of the whole account, on every bill, so bills paid long ago look unpaid as long as
 anything is owed.
 
+**A bill just issued may be listed without an amount:** `amountDue`, `leftToPay` and
+`paymentStatus` are all null, while the rest of the row is as usual. The app keeps it as a bill of
+unknown amount. A balance that is not a sum of the newest older bills must include it.
+
 The balance does say what is owed. For both services it equalled the newest bill, which was the
 only unpaid one. The app counts the balance from the newest bill back.
 

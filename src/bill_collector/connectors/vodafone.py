@@ -55,6 +55,7 @@ _HEADERS = {
 }
 
 _UNIT = "lei"
+_AMOUNTS = ("amountDue", "leftToPay")
 _CURRENCY = "RON"
 # A bill this many days old or younger may not be in the balance yet.
 _LAG_DAYS = 3
@@ -226,8 +227,8 @@ class _Bill:
     number: str
     issued: date
     due: date | None
-    total: Money
-    left: Money
+    total: Money | None  # None until Vodafone says the amount of a new bill.
+    left: Money | None  # None exactly when the total is.
     balance: Money
 
 
@@ -242,13 +243,16 @@ def _bill(row: Any) -> _Bill:
     if issued.year < _FIRST_YEAR:
         raise format_changed()
     due = row["paymentDueDate"]
+    # A bill may be listed before its amount is known: both fields are there, and null.
+    unsaid = all(name in row and row[name] is None for name in _AMOUNTS)
+    total, left = (None if unsaid else _money(row.get(name)) for name in _AMOUNTS)
     return _Bill(
         key=_text(row.get("id")),
         number=_text(row.get("billNo")),
         issued=issued,
         due=None if due in (None, "") else _date(due),
-        total=_money(row.get("amountDue")),
-        left=_money(row.get("leftToPay")),
+        total=total,
+        left=left,
         balance=_money(entries[0].get("amount")),
     )
 
@@ -264,6 +268,8 @@ def _bills(answer: Any) -> list[_Bill]:
     if len({bill.balance for bill in found.values()}) > 1:
         raise format_changed("conflicting_entries")
     for bill in found.values():
+        if bill.total is None or bill.left is None:
+            continue
         expected = min(bill.total.minor, bill.balance.minor)
         allowed = {expected, max(0, expected)} if bill.balance.minor < 0 else {expected}
         if bill.left.minor not in allowed:
@@ -275,22 +281,30 @@ def _bills(answer: Any) -> list[_Bill]:
 
 
 def _split(
-    bills: list[_Bill], balance: int, totals: dict[str, int]
+    bills: list[_Bill], balance: int, totals: dict[str, int | None]
 ) -> tuple[dict[str, int | None], bool]:
     """A positive balance counted from the newest bill back, each bill taken as its total.
 
     Also whether that is exact: the balance runs out at the end of a bill, with nothing over.
+    A total of ``None`` may be any amount from 0 up: what depends on it is ``None``, and the
+    result counts as exact if the balance reaches such a bill, as some amount would make it so.
     """
     found: dict[str, int | None] = {}
-    exact = True
+    exact, open_ended = True, False
     newest_first = sorted(bills, key=lambda bill: bill.issued, reverse=True)
     for _, group in groupby(newest_first, key=lambda bill: bill.issued):
         same_day = list(group)
-        owed = [totals[bill.key] for bill in same_day if totals[bill.key] > 0]
+        # An amount that is not known is counted as 0, which leaves the most for the rest.
+        day = {bill.key: totals[bill.key] for bill in same_day}
+        owed = [total for total in day.values() if total is not None and total > 0]
         # Which of several bills of one day is the newest is not known.
         unsure = len(owed) > 1 and 0 < balance < sum(owed)
+        open_ended = open_ended or (None in day.values() and balance > 0)
         for bill in same_day:
-            total = totals[bill.key]
+            total = day[bill.key]
+            if total is None:
+                found[bill.key] = None if open_ended else 0
+                continue
             if unsure and total > 0:
                 found[bill.key] = None
                 continue
@@ -299,9 +313,12 @@ def _split(
             found[bill.key] = part
             exact = exact and part in (total, 0)
             balance -= max(part, 0)
+            # Any of these could get less, down to nothing, after a larger unknown amount.
+            if open_ended and total > 0 and part != 0:
+                found[bill.key] = None
         if unsure:
             balance, exact = 0, False
-    return found, exact and balance == 0
+    return found, open_ended or (exact and balance == 0)
 
 
 def _missing(bills: list[_Bill], recent: set[str]) -> set[frozenset[str]]:
@@ -326,26 +343,40 @@ def _remaining(bills: list[_Bill], balance: int, today: date) -> tuple[dict[str,
 
     Also whether the balance may be older than a bill of unknown amount. A bill of the last
     days may or may not be in the balance, so it is counted with and without, and only what
-    comes out the same is known.
+    comes out the same is known. A balance that no leaving out makes exact has them all.
     """
     recent = {bill.key for bill in bills if (today - bill.issued).days <= _LAG_DAYS}
     if len(recent) > _MOST_NEW:
         raise format_changed("bad_response")
     if balance <= 0:
         return {bill.key: None if bill.key in recent else 0 for bill in bills}, bool(recent)
-    totals = {bill.key: bill.total.minor for bill in bills}
+    totals = {bill.key: None if bill.total is None else bill.total.minor for bill in bills}
+    unsaid = {key for key, total in totals.items() if total is None}
     # More than all the bills: each is owed in full, and the balance says that there is more.
-    if balance > sum(total for total in totals.values() if total > 0):
+    owed = sum(total for total in totals.values() if total is not None and total > 0)
+    if not unsaid and balance > owed:
         return dict(totals), False
     whole, exact = _split(bills, balance, totals)
-    others = [
-        _split(bills, balance, totals | dict.fromkeys(keys, 0)) for keys in _missing(bills, recent)
-    ]
-    # The usual case: the balance is the newest bills, and could not be any without them.
-    if exact and not any(other_exact for _, other_exact in others):
+    # Whether a sum holds a credit note, or one of two bills of a day, cannot be told. Then a
+    # balance beside a new bill without an amount is not taken to have that bill in it.
+    credited = any(total is not None and total < 0 for total in totals.values())
+    others: list[dict[str, int | None]] = []
+    older = False  # Whether the balance may be from before some of the recent bills.
+    withheld = False  # The same, of a bill without an amount.
+    for keys in _missing(bills, recent):
+        found, fits = _split(bills, balance, totals | dict.fromkeys(keys, 0))
+        others.append(found)
+        if unsaid & keys:
+            fits = fits or credited or None in found.values()
+            withheld = withheld or fits
+        older = older or fits
+    # The usual case: the balance is the newest bills, and could not be any without them. A
+    # new bill without an amount needs only the second half.
+    if not older and (exact or unsaid & recent):
         return whole, False
-    differ = {key for key in whole for other, _ in others if other[key] != whole[key]}
-    return {key: None if key in differ else left for key, left in whole.items()}, bool(differ)
+    differ = {key for key in whole for other in others if other[key] != whole[key]}
+    left = {key: None if key in differ else value for key, value in whole.items()}
+    return left, withheld or bool(differ)
 
 
 def _location(account: str, bills: list[_Bill], today: date) -> LocationFacts:
