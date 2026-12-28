@@ -243,3 +243,10 @@ def test_a_cookie_may_be_without_a_value() -> None:
     http = client()
     restore(http, [GOOD | {"value": None}], HOSTS)
     assert [c["value"] for c in cookies(http)] == [None]
+
+
+@pytest.mark.parametrize("page", ["<p>&#{};</p>", '<p title="&#{};">x</p>'])
+def test_a_number_too_long_to_read(page: str) -> None:
+    # Python refuses to turn this many digits into a number.
+    with pytest.raises(PageError):
+        parse(page.format("1" * 5000))

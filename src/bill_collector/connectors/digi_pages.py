@@ -58,8 +58,9 @@ _AMOUNT = re.compile(
     r"(-?(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)\.[0-9]{2})\s*(?:LEI|RON)", re.IGNORECASE
 )
 _DATE = re.compile(r"([0-9]{2})-([0-9]{2})-([0-9]{4})")
-# The due date alone, or behind a word such as "Scadenta".
-_DUE = re.compile(r"(?:[^0-9]*scaden[^0-9]*)?([0-9]{2}-[0-9]{2}-[0-9]{4})", re.IGNORECASE)
+# The due date and what stands before it. The word is looked for apart: a pattern that also
+# named it would take a time that grows with the square of the length.
+_DUE = re.compile(r"([^0-9]*)([0-9]{2}-[0-9]{2}-[0-9]{4})")
 _TITLE = re.compile(r"Factura ([^<]{1,60}?) din data de ([0-9./-]+)", re.IGNORECASE)
 _BILL_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 _LONGEST_STATUS = 60
@@ -502,16 +503,20 @@ def _money(text: str) -> Money:
     match = _AMOUNT.fullmatch(text)
     if match is None:
         raise format_changed()
-    return believable(Money.parse(match[1], _CURRENCY, decimal="."))
+    try:
+        return believable(Money.parse(match[1], _CURRENCY, decimal="."))
+    except ValueError:  # more digits than Python turns into a number
+        raise format_changed() from None
 
 
 def _due_date(description: Element) -> date | None:
     """The date in the span of the description; its form has not been seen."""
     spans = description.find_all("span")
     match = _DUE.fullmatch(_text(spans[0])) if len(spans) == 1 else None
-    if match is None:
+    # The date alone, or behind a word such as "Scadenta".
+    if match is None or (match[1] and "scaden" not in match[1].casefold()):
         return None
-    day, month, year = map(int, match[1].split("-"))
+    day, month, year = map(int, match[2].split("-"))
     try:
         return date(year, month, day)
     except ValueError:

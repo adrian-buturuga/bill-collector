@@ -1,11 +1,13 @@
 """The Digi connector, against invented pages. Nothing here was sent by the provider."""
 
+import asyncio
 import html
 import json
 import logging
 import re
 import subprocess
 import sys
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -30,7 +32,10 @@ from bill_collector.connectors.base import (
     SessionExpired,
     Snapshot,
 )
+from bill_collector.connectors import digi
 from bill_collector.connectors.digi import DigiConnector
+from bill_collector.connectors.digi_pages import read_bills
+from bill_collector.connectors.pages import parse
 from bill_collector.connectors.registry import REAL, Registry
 from bill_collector.domain.bills import BillFacts
 from bill_collector.domain.money import Money
@@ -1662,3 +1667,188 @@ def _no_leftover_handlers() -> Iterator[None]:
     handlers, level = list(root.handlers), root.level
     yield
     root.handlers, root.level = handlers, level
+
+
+# --- hostile or unusual pages ---
+
+
+def due_of(text: str) -> date | None:
+    """The due date read from a current row whose description has this in its span."""
+    page = parse(Site().bills_page().replace(f"<span>{OWED.due}</span>", f"<span>{text}</span>"))
+    return read_bills(page).current[0].due
+
+
+@pytest.mark.parametrize(
+    ("text", "due"),
+    [
+        ("25-03-2026", date(2026, 3, 25)),
+        ("Scadenta: 25-03-2026", date(2026, 3, 25)),
+        ("data SCADEN\u021aEI 25-03-2026", date(2026, 3, 25)),
+        ("Emisa 25-03-2026", None),
+        ("scadenta", None),
+        ("", None),
+    ],
+)
+def test_the_due_date_and_what_stands_before_it(text: str, due: date | None) -> None:
+    assert due_of(text) == due
+
+
+def test_a_long_due_text_is_read_quickly() -> None:
+    # Took half a minute at this size, and grew with its square.
+    began = time.monotonic()
+    assert due_of("scaden" * 20_000) is None
+    assert time.monotonic() - began < 10
+
+
+def huge_amount(site: Site) -> None:
+    site.current = [replace(OWED, amount="9" * 5000 + ".00")]
+
+
+def huge_reference(site: Site) -> None:
+    site.page = site.bills_page().replace("Toate adresele", "&#" + "1" * 5000 + ";")
+
+
+@pytest.mark.parametrize("change", [huge_amount, huge_reference])
+def test_an_overlong_number_is_an_unreadable_answer(change: Callable[[Site], None]) -> None:
+    format_changed(change)
+
+
+# --- the application keeps answering ---
+
+
+def watched(
+    monkeypatch: pytest.MonkeyPatch, name: str, seen: list[str], *, slow: float = 0
+) -> None:
+    """Note each call of a function of the connector that is made on the event loop."""
+    real = getattr(digi, name)
+
+    def watching(*args: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            seen.append(name)
+        time.sleep(slow)
+        return real(*args)
+
+    monkeypatch.setattr(digi, name, watching)
+
+
+def test_pages_are_not_parsed_or_read_on_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    for name in ("parse", "read_bills", "read_details"):
+        watched(monkeypatch, name, seen)
+    site, harness = start()
+    fetch(harness, signed_in(harness))
+    assert DETAIL in site.calls and seen == []
+
+
+def test_other_work_goes_on_while_a_page_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    site, harness = start()
+    session = signed_in(harness)
+    watched(monkeypatch, "parse", [], slow=0.2)
+
+    async def meanwhile(ctx: Context) -> int:
+        work = asyncio.create_task(harness.connector.fetch(ctx, session))
+        looks = 0
+        while not work.done():
+            await asyncio.sleep(0.02)
+            looks += 1
+        await work
+        return looks
+
+    # At least 4 pages of 0.2 seconds each: the loop looks far more often than once a page.
+    assert harness.run(meanwhile) > 15
+
+
+def test_a_time_limit_ends_the_wait_for_a_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    site, harness = start()
+    session = signed_in(harness)
+    watched(monkeypatch, "parse", [], slow=1)
+
+    async def limited(ctx: Context) -> None:
+        began = time.monotonic()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await harness.connector.fetch(ctx, session)
+        assert time.monotonic() - began < 0.9
+
+    harness.run(limited)
+
+
+# --- cookies ---
+
+
+class Cookies(Site):
+    """A Digi that sets further cookies with its list of bills."""
+
+    def __init__(self, extra: list[bytes]) -> None:
+        super().__init__()
+        self.extra = extra
+        self.received: list[str] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.received.append(request.headers.get("cookie", ""))
+        response = super().handle(request)
+        if f"{request.method} {request.url.path}" == INVOICES:
+            own = [
+                (b"set-cookie", value.encode()) for value in response.headers.get_list("set-cookie")
+            ]
+            added = [(b"set-cookie", value + b"; Path=/; Max-Age=7776000") for value in self.extra]
+            return httpx.Response(200, headers=own + added, content=response.content)
+        return response
+
+
+def checked_with(
+    extra: list[bytes], session: Session | None = None
+) -> tuple[list[Session], Harness]:
+    """Two checks, each with what the one before saved; the saved sessions."""
+    site = Cookies(extra)
+    harness = Harness(DigiConnector(), site.handle)
+    session = session or signed_in(harness)
+    saved: list[Session] = []
+
+    async def check(ctx: Context) -> Snapshot:
+        ctx.save_session = saved.append
+        return await harness.connector.fetch(ctx, saved[-1] if saved else session)
+
+    for _ in range(2):
+        assert harness.run(check).complete
+    return saved, harness
+
+
+def names(session: Session) -> set[str]:
+    return {cookie["name"] for cookie in session["cookies"]}
+
+
+@pytest.mark.parametrize(
+    "cookie",
+    [b"k=\xc3\xa9", b"\xc3\xa9=1", b"k=a\x01b"],
+    ids=["value", "name", "control character"],
+)
+def test_a_cookie_that_cannot_be_sent_back_is_not_kept(cookie: bytes) -> None:
+    saved, _ = checked_with([cookie])
+    assert names(saved[-1]) == {"DGSESS"}
+
+
+def test_a_stored_cookie_that_cannot_be_sent_does_not_stop_the_account() -> None:
+    harness = Harness(DigiConnector(), Site().handle)
+    session = signed_in(harness)
+    bad = session["cookies"][0] | {"name": "k", "value": "\u00e9"}
+    saved, _ = checked_with([], {"cookies": [*session["cookies"], bad]})
+    assert names(saved[-1]) == {"DGSESS"}
+
+
+def test_the_number_of_kept_cookies_is_limited() -> None:
+    # Their names sort before the one of the session, which is kept all the same.
+    saved, _ = checked_with([f"A{number:03}=1".encode() for number in range(90)])
+    for session in saved:
+        assert len(session["cookies"]) == 50 and "DGSESS" in names(session)
+
+
+def test_the_size_of_kept_cookies_is_limited() -> None:
+    saved, _ = checked_with([f"A{number:03}=".encode() + b"x" * 3000 for number in range(20)])
+    for session in saved:
+        size = sum(len(c["name"]) + len(c["value"]) for c in session["cookies"])
+        assert size <= 16 * 1024 and "DGSESS" in names(session)

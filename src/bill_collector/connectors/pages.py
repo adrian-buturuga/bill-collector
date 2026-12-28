@@ -1,7 +1,7 @@
 """What the providers with web pages share: their pages as trees, and their cookies.
 
 A page comes from outside, so its elements, its depth and its pieces of text are limited. The
-work grows in proportion to the length of the page.
+work grows in proportion to the length of the page. Its cookies are limited too.
 """
 
 import time
@@ -18,6 +18,9 @@ MAX_ELEMENTS = 200_000
 MAX_DEPTH = 200
 # The parser hands over each stray "<" as a piece of its own, and each costs about a microsecond.
 MAX_TEXTS = 1_000_000
+# A site of a provider sets a handful; far more would be a burden on every request after.
+MAX_COOKIES = 50
+MAX_COOKIE_BYTES = 16 * 1024
 _VOID = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source"}
     | {"track", "wbr"}
@@ -28,6 +31,10 @@ _NOT_NESTED = frozenset({"dd", "dt", "li", "option", "p", "td", "th", "tr"})
 
 class PageError(ValueError):
     """The page is too large, too broken up or too deeply nested to be read."""
+
+
+class UnreadableNumberError(PageError):
+    """A character reference names a number that is too long to be read."""
 
 
 @dataclass(slots=True)
@@ -145,11 +152,51 @@ def parse(text: str) -> Element:
     """The page as a tree under one element that stands for the document.
 
     Raises :class:`PageError` for more than ``MAX_ELEMENTS`` elements, ``MAX_DEPTH`` levels or
-    ``MAX_TEXTS`` pieces of text.
+    ``MAX_TEXTS`` pieces of text, and its subclass :class:`UnreadableNumberError` for a number
+    that Python does not read.
     """
     builder = _Builder()
-    builder.feed(text)
-    return builder.finish()
+    try:
+        builder.feed(text)
+        return builder.finish()
+    except PageError:
+        raise
+    except ValueError:
+        raise UnreadableNumberError("a number too long") from None
+
+
+type CookieKey = tuple[str, str, str]
+
+
+def _key(cookie: Cookie) -> CookieKey:
+    return cookie.domain, cookie.path, cookie.name
+
+
+def _can_be_sent(text: str) -> bool:
+    """Whether a name or value can stand in a header: printable ASCII, no space at an end."""
+    return text.isascii() and text.isprintable() and text == text.strip()
+
+
+def held_cookies(client: httpx.AsyncClient) -> frozenset[CookieKey]:
+    """Which cookies the client has, to be kept before any that come later."""
+    return frozenset(map(_key, client.cookies.jar))
+
+
+def tidy_cookies(client: httpx.AsyncClient, held: Collection[CookieKey] = ()) -> None:
+    """Drop the cookies that cannot be sent back, and those that are too many or too large.
+
+    A cookie that cannot be sent would let every later request fail. Those in ``held`` are kept
+    first, so that new ones cannot push out the one that keeps the session.
+    """
+    count, room = 0, MAX_COOKIE_BYTES
+    for cookie in sorted(client.cookies.jar, key=lambda item: _key(item) not in held):
+        value = cookie.value or ""
+        size = len(cookie.name) + len(value)
+        fits = count < MAX_COOKIES and size <= room
+        if fits and _can_be_sent(cookie.name) and _can_be_sent(value):
+            count, room = count + 1, room - size
+        else:
+            client.cookies.jar.clear(*_key(cookie))
 
 
 def cookies(client: httpx.AsyncClient) -> list[dict[str, Any]]:
@@ -197,7 +244,8 @@ def restore(
 ) -> None:
     """Give a client the cookies that :func:`cookies` returned.
 
-    Those of another host, the expired ones and damaged entries are dropped. To be called once,
+    Those of another host, the expired ones, damaged entries and those that
+    :func:`tidy_cookies` drops are left out. To be called once,
     before the first request of an operation: it overwrites, so a later call would put back
     what the provider has renewed meanwhile.
     """
@@ -231,3 +279,4 @@ def restore(
                 rest={},
             )
         )
+    tidy_cookies(client)

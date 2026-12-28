@@ -24,6 +24,7 @@ from website import Browser, Site, csrf_in, open_site, part, words
 
 from bill_collector.connectors import engie as engie_connector
 from bill_collector.storage.repo import AccountState
+from bill_collector.web import signin
 
 PASSWORDS = {"ppc": ppc.PASSWORD, "engie": engie.PASSWORD}
 ROMANIA = ZoneInfo("Europe/Bucharest")
@@ -486,3 +487,56 @@ def test_four_providers_over_several_days(app: App) -> None:
     assert_night(app, 26, ["phone", "tv"])
     assert app.providers.passwords["digi"] == 1
     assert digi_site.calls.count(digi.SEND) == 1
+
+
+def digi_fails_after_the_code(app: App, monkeypatch: pytest.MonkeyPatch, how: str) -> str:
+    """A Digi sign-in up to the code, after which the question for the address fails."""
+    app.post("/households", name="Home")
+    path = app.add(app.site.repo.list_households()[0].id, "digi", "Digi")
+    app.submit_step(path, field_username=digi.USER, field_password=digi.PASSWORD)
+    app.submit_step(path, "/answer", reply="0")
+    handle = app.providers.handle
+
+    async def failing(transport: object, request: httpx.Request) -> httpx.Response:
+        if f"{request.method} {request.url.path}" != digi.SELECT:
+            return await handle(request)
+        if how == "outage":
+            return httpx.Response(502)
+        if how == "network":
+            raise httpx.ConnectError("invented", request=request)
+        await asyncio.sleep(5)
+        return await handle(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", failing)
+    if how == "too slow":
+        monkeypatch.setattr(signin, "TIME_LIMIT", timedelta(seconds=0.5))
+    return path
+
+
+@pytest.mark.parametrize("how", ["outage", "network", "too slow"])
+def test_a_code_that_digi_accepted_is_not_asked_for_again(
+    app: App, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    path = digi_fails_after_the_code(app, monkeypatch, how)
+    app.submit_step(path, "/answer", reply=digi.CODE)
+    page = app.browser.get(f"{path}?lang=en")
+    text = words(page)
+    assert "The code was accepted, but the next step did not work." in text
+    assert "Start again when you are ready." in text
+    assert 'name="reply"' not in page.text and "did not accept the code" not in text
+    assert 'name="field_password"' in page.text
+    assert "Codul a fost acceptat" in words(app.browser.get(f"{path}?lang=ro"))
+    assert app.providers.digi.calls.count(digi.CHECK) == 1
+    assert app.providers.digi.calls.count(digi.SEND) == 1
+
+
+def test_an_ended_digi_session_says_why(app: App) -> None:
+    app.post("/households", name="Home")
+    app.connect_digi(app.site.repo.list_households()[0].id)
+    app.providers.digi.expired = True
+    app.day(24)
+    for language, reason in (
+        ("en", "There is no saved sign-in that still works."),
+        ("ro", "Nu există o conectare salvată care să mai funcționeze."),
+    ):
+        assert reason in words(app.browser.get(f"/health?lang={language}"))

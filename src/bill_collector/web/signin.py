@@ -74,6 +74,7 @@ DETAILS = {
     "soap_fault": "detail.soap_fault",
     "tokens_refused": "detail.tokens_refused",
     "rejected": "detail.rejected",
+    "sign_in_needed": "detail.sign_in_needed",
     "renewal_refused": "detail.renewal_refused",
     "response_too_large": "detail.response_too_large",
     "unexpected_challenge": "detail.unexpected_challenge",
@@ -492,7 +493,12 @@ class SignIns:
         else:
             pending.failures += 1
         texts, moment = result.texts, None
-        if not result.may_repeat or not pending.attempts_left or self._is_expired(pending):
+        # A code that the provider has taken cannot be typed again.
+        used = bool(pending.challenge.state.get("code_accepted"))
+        if used:
+            texts = (*texts, "connect.code_used")
+        may_repeat = result.may_repeat and not used
+        if not may_repeat or not pending.attempts_left or self._is_expired(pending):
             self._drop(pending.account_id)
             self._history.fail(pending.account_id)
             texts = tuple(dict.fromkeys((*texts, "connect.start_again")))

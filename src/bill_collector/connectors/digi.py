@@ -4,10 +4,15 @@ The owner signs in with email and password, has a code sent to a phone or by ema
 and confirms an address if asked. The session is the cookies; the password is not kept, so a
 check can never sign in, and never makes Digi send a code.
 
+A large page takes seconds to parse and to read, so that is done in another thread, and the
+application keeps answering. A thread cannot be stopped: after a cancellation or the time limit
+it ends by itself, and what it makes is dropped. It changes nothing that anybody else sees.
+
 The request formats are adapted from mbaciu/ha-digi-ro (MIT), which builds on
 HAForgeLabs/utilitati_romania (MIT); see THIRD_PARTY_NOTICES.md.
 """
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -46,7 +51,16 @@ from bill_collector.connectors.digi_pages import (
     read_details,
 )
 from bill_collector.connectors.http import is_html, send
-from bill_collector.connectors.pages import Element, PageError, cookies, parse, restore
+from bill_collector.connectors.pages import (
+    Element,
+    PageError,
+    UnreadableNumberError,
+    cookies,
+    held_cookies,
+    parse,
+    restore,
+    tidy_cookies,
+)
 from bill_collector.domain.bills import BillFacts, LocationFacts
 from bill_collector.domain.money import Money
 
@@ -81,9 +95,10 @@ _MOST_REQUESTS = 40
 type Check = Callable[[Element], bool]
 
 
-def _page(response: httpx.Response) -> Element:
+async def _page(response: httpx.Response) -> Element:
     try:
-        return parse(response.content.decode("utf-8", errors="replace"))
+        text = response.content.decode("utf-8", errors="replace")
+        return await asyncio.to_thread(parse, text)
     except PageError:
         raise format_changed("bad_response") from None
 
@@ -93,10 +108,14 @@ def _is_digis(text: str, expected: tuple[Check, ...]) -> bool:
 
     Digi's pages load a captcha nobody sees, so a page that has merely changed names one too.
     """
-    page = parse(text)
+    marked = any(mark in text.casefold() for mark in _PROTECTION)
+    try:
+        page = parse(text)
+    except UnreadableNumberError:
+        # Unreadable rather than blocked: every page of Digi loads a captcha.
+        return not marked
     if any(check(page) for check in expected):
         return True
-    marked = any(mark in text.casefold() for mark in _PROTECTION)
     return not marked and not asks_captcha(page) and not names_captcha(page)
 
 
@@ -110,6 +129,7 @@ async def _send(
 ) -> httpx.Response:
     """One request. A redirect is returned; ``refusal`` is raised for a 401 or 403."""
     headers = _HEADERS | request.pop("headers", {})
+    held = held_cookies(ctx.http)
     response = await send(
         ctx.http,
         method,
@@ -119,6 +139,7 @@ async def _send(
         own_page=lambda text: _is_digis(text, expected),
         **request,
     )
+    tidy_cookies(ctx.http, held)
     if not response.has_redirect_location:
         check_refusal(response, refusal)
     return response
@@ -164,9 +185,9 @@ async def _visit(
     raise format_changed("bad_response")
 
 
-def _ended(response: httpx.Response | None, moved: str) -> Element:
+async def _ended(response: httpx.Response | None, moved: str) -> Element:
     """The page of a step after the password, which must not be the sign-in's."""
-    page = Element("[document]") if response is None else _page(response)
+    page = Element("[document]") if response is None else await _page(response)
     if moved == "/auth/login" or (login_form(page) and not code_page(page)):
         raise SessionExpired
     return page
@@ -240,7 +261,7 @@ async def _after_sign_in(ctx: Context) -> Session | Challenge:
     response, moved = await _visit(ctx, "GET", _ADDRESSES, expected, SessionExpired())
     if moved == "/auth/2fa":
         raise SessionExpired
-    page = _ended(response, moved)
+    page = await _ended(response, moved)
     if response is None:
         return _session(ctx)
     if found := addresses(page):
@@ -260,7 +281,7 @@ async def _send_code(ctx: Context, challenge: Challenge, reply: Reply) -> Challe
         SessionExpired(),
         data={"action": "myAccount2FASend"} | target,
     )
-    page = _ended(response, moved)
+    page = await _ended(response, moved)
     if response is not None:
         _require_sent(page)
         # The answer is not JSON; if it is after all, it may say that nothing was sent.
@@ -300,10 +321,10 @@ async def _check_code(ctx: Context, challenge: Challenge, reply: Reply) -> Sessi
     if moved == "/auth/2fa":
         raise _wrong_code()
     if response is None:
-        _ended(response, moved)
+        await _ended(response, moved)
         raise format_changed()
     if is_html(response):
-        if code_page(_ended(response, moved)):
+        if code_page(await _ended(response, moved)):
             raise _wrong_code()
         raise format_changed()
     worked = _success(_json(response))
@@ -311,6 +332,8 @@ async def _check_code(ctx: Context, challenge: Challenge, reply: Reply) -> Sessi
         raise _wrong_code()
     if worked is None:
         raise format_changed()
+    # Digi takes a code once, so whatever fails from here on must not ask for it again.
+    challenge.state["code_accepted"] = True
     return await _after_sign_in(ctx)
 
 
@@ -326,7 +349,7 @@ async def _confirm(ctx: Context, challenge: Challenge, reply: Reply) -> Session:
     )
     if moved == "/auth/2fa":
         raise SessionExpired
-    page = _ended(response, moved)
+    page = await _ended(response, moved)
     if response is not None:
         _require_confirmed(response, page)
     return _session(ctx)
@@ -381,7 +404,7 @@ class _Reader:
             request = {"params": dict(target.params)}
         else:
             raise format_changed("bad_response")
-        page = _page(response)
+        page = await _page(response)
         if not expected(page):
             if login_form(page):
                 raise SessionExpired
@@ -402,7 +425,7 @@ class _Reader:
             data={"url": path, "id": bill_id},
             headers={"X-Requested-With": "XMLHttpRequest"},
         )
-        return read_details(page)
+        return await asyncio.to_thread(read_details, page)
 
 
 def _agreeing(row: Row, details: Details) -> Details:
@@ -487,6 +510,8 @@ class DigiConnector:
         ),
         interactive_login=True,
         keeps_credentials=False,
+        # A bill keeps its ID, but the key of an address is made from how it is written.
+        unique_bill_ids=True,
     )
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
@@ -507,7 +532,7 @@ class DigiConnector:
         )
         if response is None:
             return await _after_sign_in(ctx)
-        page = _page(response)
+        page = await _page(response)
         if login_form(page):
             if asks_captcha(page):
                 raise _captcha()
@@ -551,7 +576,8 @@ class DigiConnector:
         if not ctx.http.cookies.jar:
             raise SessionExpired
         reader = _Reader(ctx)
-        listing = read_bills(await reader.read("GET", _INVOICES, bill_list))
+        invoices = await reader.read("GET", _INVOICES, bill_list)
+        listing = await asyncio.to_thread(read_bills, invoices)
         bills: list[tuple[str, BillFacts]] = []
         unread: set[str] = set()
         # The current bills first: what is still owed matters most.

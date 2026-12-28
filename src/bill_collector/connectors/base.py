@@ -83,6 +83,9 @@ class Challenge:
     ``sends_code`` must be set on a choice whose answer makes the provider send a code. It
     decides what counts as a further code, how soon one may be asked for, and which question
     "Send me another code" goes back to.
+
+    A connector sets ``state["code_accepted"]`` once the provider has taken a code. If anything
+    fails after that, the question is not asked again: the code cannot be used twice.
     """
 
     kind: Literal["choice", "code", "paste"]

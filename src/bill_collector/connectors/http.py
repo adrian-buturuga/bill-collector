@@ -1,5 +1,6 @@
 """The only way connectors reach the network, and the error mapping they share."""
 
+import asyncio
 import json
 import re
 import zlib
@@ -229,7 +230,8 @@ async def send(
     decides what those mean. A page of bot protection is ``BLOCKED``, and so is every page with
     the word captcha or a mark of Imperva or Cloudflare, unless ``own_page`` says of its text
     that it is the page this step expects. It has to recognise that by the parsed structure,
-    never by words. It is not asked about a status of 401, 403, 429 or 5xx.
+    never by words. It is not asked about a status of 401, 403, 429 or 5xx. It runs in another
+    thread, as parsing a large page takes seconds, so it must change nothing.
     With ``follow_redirects=False`` it may also be a redirect, for reading ``Location``.
 
     Every host in a manifest must be trusted with the credentials. A redirect from one to
@@ -254,7 +256,9 @@ async def send(
         raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error") from None
     except (httpx.HTTPError, httpx.InvalidURL):
         raise _unreadable("bad_response") from None
-    if _is_bot_page(response) and not _is_expected(response, own_page):
+    if _is_bot_page(response) and not (
+        own_page is not None and await asyncio.to_thread(_is_expected, response, own_page)
+    ):
         raise ConnectorError(ErrorCategory.BLOCKED, "bot_page")
     if not follow_redirects and response.has_redirect_location:
         return response
