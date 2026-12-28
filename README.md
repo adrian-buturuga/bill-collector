@@ -8,8 +8,9 @@ paid. It only reads from providers; it never pays anything.
 ## What works today
 
 - Connecting **PPC Energie**, **Engie Romania**, **Digi** and **Vodafone** accounts, which are
-  checked once a day. These connections are tested with invented answers and are
-  [not yet confirmed](docs/connectors.md#what-is-not-yet-confirmed) with the real services.
+  checked once a day. These connections are tested with invented answers. With the real
+  services, signing in and reading the bills have been confirmed for one household; much else is
+  [not yet confirmed](docs/connectors.md#what-is-not-yet-confirmed).
 - Digi asks for a code from time to time. For Vodafone you copy a text from your browser, once
   for each service, and the computer has to stay on.
 - Totals per household and overall, in English and Romanian.

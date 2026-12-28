@@ -4,9 +4,10 @@ Bill Collector is a program you run yourself. It collects your household bills f
 providers and shows what has to be paid. It only reads from providers. It never pays anything.
 
 !!! warning "Early development"
-    It can connect to **PPC Energie**, **Engie Romania**, **Digi** and **Vodafone** only. These
-    connections are [not yet confirmed](connectors.md#what-is-not-yet-confirmed) with the real
-    services, so check what you see against your provider.
+    It can connect to **PPC Energie**, **Engie Romania**, **Digi** and **Vodafone** only. With
+    the real services, signing in and reading the bills have been confirmed for one household;
+    much else is [not yet confirmed](connectors.md#what-is-not-yet-confirmed). Check what you see
+    against your provider.
 
 ## Unofficial project
 

@@ -168,7 +168,9 @@ For each service:
 Then do the same for the next service, again from step 1 and with a new private window.
 
 Each copy works only once. If anything goes wrong, start again from step 2. As with passwords,
-an account takes at most 3 sign-ins in 15 minutes and 8 in 24 hours.
+an account takes at most 3 sign-ins in 15 minutes and 8 in 24 hours. A sign-in counts once,
+also when Vodafone refuses the text and you send another one: one sign-in takes up to 3 texts,
+so up to 9 texts can be sent in 15 minutes and 24 in 24 hours.
 
 ### Staying connected
 
@@ -208,9 +210,10 @@ page. A sign-in may say that it worked, and the check right after it then finds 
 
 | Message | What it means | What to do |
 | --- | --- | --- |
-| A Vodafone service ending in ... is not connected, so its bills are not included. | Your login has a service that no account reads. | Add another account and select that service when you sign in. |
-| This service is already connected as ..., so nothing was stored. | The service that was selected already has an account. | Choose **Sign in** next to the new account and select the service it is for. |
-| This account is for the service ending in ..., but another one was selected. | You signed in to an account with another service selected. | Sign in again with the right one, or add another account for the new one. If the account had the wrong service from the start, delete it and add it again. |
+| A Vodafone service ending in ... is not connected, or has not been read yet, so its bills are not included. | Your login has a service whose bills no account has read. | If you have added an account for it already, do not add it again: look at **Health** and wait, or sign in if it asks for that. Otherwise add an account and select that service when you sign in. |
+| This service is already connected as ..., so nothing was stored. | The service that was selected in the browser already has an account. A sign-in that the account had stays. | Copy the text again with the service selected that this account is for. |
+| This service is already connected as ..., so its bills were not stored here. | Two accounts were signed in to one service, and the first check found it. | Choose **Sign in** next to this account and select the service it is for. |
+| This account is for the service ending in ..., but another one was selected. | You signed in to an account with another service selected. At a sign-in nothing is then stored, and the sign-in that the account had stays. | Sign in again with the right one, or add another account for the new one. If the account had the wrong service from the start, delete it and add it again. |
 | Another service was selected in this Vodafone session. | The selection in this sign-in changed, for example because a browser stayed signed in and another service was chosen there. | Sign in again for the service that the account is for. |
 | Vodafone did not accept the copied text. | The text no longer works: a browser stayed signed in, or the copy was old. | Copy it again from a new private window. |
 | The provider no longer accepts the saved sign-in. | A renewal was refused, for example after a long pause. | Sign in again. |
@@ -340,9 +343,25 @@ the scheduler. It is one module in `src/bill_collector/connectors/` with a class
 Add it to `REAL` in `registry.py`, give its fields texts in `web/i18n/en.json` and `ro.json`, and
 add the notice of any code you adapted to `THIRD_PARTY_NOTICES.md`.
 
-In the manifest, every host is trusted with the credentials. Set `unique_bill_ids` only if the
-provider never gives two bills of an account the same ID: a bill that is then named at another
-address is taken to have moved there.
+In the manifest, every host is trusted with the credentials. The other settings:
+
+| Setting | When to set it |
+| --- | --- |
+| `interactive_login` | A sign-in needs a person. A check then never signs in by itself. |
+| `keeps_credentials` | `False` if the password is only for the request that sends it. Needs `interactive_login`, and the password must stay out of `Challenge.state`. |
+| `keep_alive` | How often a session has to be renewed. A renewed session that cannot be saved is held in memory, as the one before it is spent. |
+| `instructions_key` | A text with one step a line, shown above the form; what stands between backticks can be copied. |
+| `unique_bill_ids` | The provider never gives two bills of an account the same ID. A bill that is then named at another address has moved there. Without it, such a bill is counted twice, so set it unless IDs repeat, above all where the address has no lasting ID. |
+| `unique_locations` | One sign-in reads one billing account, whose ID means the same in every Bill Collector account. Each `Snapshot` then names it in `service` and holds no other location, no two accounts get the same one, and an account keeps the one of its first stored check. |
+
+With `unique_locations`, `Snapshot.other_accounts` names the further billing accounts of the
+login, or `None` if the provider did not tell, and the connector has a `service_of(session)`
+(`NamesService` in `base.py`), so that a sign-in for the wrong one stores nothing.
+
+A `Challenge` is a `choice`, a `code` or a `paste`. Set `sends_code` on a choice whose answer makes
+the provider send a code: it is what counts as a further code. Once the provider has taken a code,
+set `challenge.state["code_accepted"]`, so that the owner is not asked for it again if the next
+step fails. A connector without fields returns its first question from `login` without a request.
 
 ### Shared parts
 
@@ -351,11 +370,20 @@ address is taken to have moved there.
   outage). `content` sends a body as raw bytes. `accept_status` names further statuses that the
   connector judges itself. Use `follow_redirects=False` for a request that carries the password.
   `parse_json` reads JSON without floats and refuses repeated keys.
+  A page with a captcha or a mark of bot protection counts as `BLOCKED`, unless `own_page` says
+  that it is the page this step expects. It judges by the parsed structure, never by words, runs
+  in another thread and must change nothing.
+- **`pages.py`**, for web pages. `parse` reads a page into a tree with limits on its size.
+  `cookies` and `restore` save and give back the cookies of a session, for the hosts of the
+  connector only; `held_cookies` and `tidy_cookies`, around each request, drop cookies that
+  cannot be sent back and limit how many are kept. A large page takes seconds, so parse and read
+  it with `asyncio.to_thread`, and match no pattern whose time grows faster than the text.
 - **`soap.py`.** `parse_soap` reads a SOAP envelope safely, `is_fault` finds a fault.
 - **`common.py`.** `format_changed` and `rejected` make the two usual errors. `check_refusal`
   handles 401, 403 and redirects. `check_sign_in_error` stops a sign-in answered with 500 and
   words, which may be a refused password. `unexpired` reads a stored session. `lowest` picks an
-  address when several would do.
+  address when several would do. `bani` turns a decimal amount into money and refuses fractions of
+  a ban; `believable` refuses amounts that no bill has.
 
 ### Rules
 

@@ -240,7 +240,7 @@ None of these interfaces is an official public API. All can change without notic
 - **Sign-in**: `GetToken` with email and password returns a token and its lifetime. When it expires, the connector signs in again. A lifetime is never trusted for more than a day.
 - **Data**: `ConsumptionLocationsAssociatedV2` for locations, `InvoicesListV4` per location for bills, `OnlinePaymentsListV2` for outstanding documents and balances.
 - **Status**: outstanding documents are matched to bills by document ID. The reference code treats a bill absent from that list as paid. We do so only when the outstanding call succeeded and was read in full, and only for a bill issued more than three days ago; this is the one connector-level exception to "absence does not mean paid", reported as an explicit remaining amount of 0. Discovery supports the rule only weakly. A document for which there is no bill goes to the address with the lowest ID among those with its payment code, so with a shared code it may show at the wrong one until its bill appears. A document with a balance above 0 that fits no address makes the report incomplete; one of 0 or a credit hides no debt and is ignored.
-- **Not yet confirmed**: how the reply looks when nothing is unpaid, and several addresses. A reply without its list is an error, never "nothing owed".
+- **Not yet confirmed**: several addresses. A paid bill has been seen to turn to paid. A reply without its list is an error, never "nothing owed".
 - **Risks**: the site is behind Imperva bot protection. The service answered an anonymous request, but a real login may behave differently.
 - **Person needed**: only if the password changes.
 
@@ -273,7 +273,7 @@ None of these interfaces is an official public API. All can change without notic
 - **Tokens**: each renewal replaces both tokens. The new pair is saved before any other request; losing it means signing in again. The browser must not use the session afterwards, as both would compete for the same tokens.
 - **Data**: `userinfo` for the selected billing account, `contact-roles` for the others, `customerBill` for the bills and the balance.
 - **What is owed**: the balance of the billing account, counted from the newest bill back. `leftToPay` and `paymentStatus` do not say whether a bill is paid. The balance may not yet include a bill of the last 3 days, so such a bill is counted with and without, and only what comes out the same is known. More than 10 such bills in one answer is `format_changed`. Without any bill the check is partial, as nothing says what is owed.
-- **Not yet confirmed**: an account with nothing owed, with a credit or without bills, whether the balance does lag, and pauses between renewals of more than 4 hours.
+- **Not yet confirmed**: an account with nothing owed, with a credit or without bills, whether the balance does lag, and pauses between renewals of more than 8 hours.
 - **Risks**: the lifetime of the refresh token is unknown. The app renews every 30 minutes; users are warned that a sleeping machine may lose the session.
 - **Person needed**: at setup, and whenever the session is lost.
 

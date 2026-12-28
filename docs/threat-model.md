@@ -92,6 +92,10 @@ Vodafone.
 *Wants* provider passwords, or the content.
 
 - The secrets are useless without the key, and the key is never in a backup.
+- A deleted or replaced secret is overwritten in the database (`secure_delete`), so it is not in
+  later backups. **What remains:** a database written by an earlier version can still hold the
+  encrypted values of deleted secrets in free pages, and the journal beside the database holds
+  earlier pages until it is written back.
 - **What remains:** bills and addresses are readable. The password hash can be attacked offline.
   Key and backup in the same place protect nothing.
 
@@ -188,6 +192,8 @@ Repeated wrong passwords or too many requests could lock the owner out at the pr
 - The password of an account is sent at most 3 times in 15 minutes and 8 times in 24 hours, and
   "Check now" works at most once in 15 minutes. After a provider refuses requests, nothing is
   sent to it automatically for at least 6 hours.
+- For Vodafone the same limit counts sign-ins, not pasted texts: a text that is refused may be
+  replaced twice within one sign-in, so up to 9 texts in 15 minutes and 24 in 24 hours are sent.
 - **What remains:** the limits of the providers are not known. The same login added as two
   accounts, or used in another program, is counted apart. A clock that is set ahead ends the wait
   early, and if it was up to a day ahead when a password was sent, the wait can last up to 48
