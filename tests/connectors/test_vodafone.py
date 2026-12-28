@@ -4,6 +4,7 @@ import json
 import logging
 import traceback
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -808,3 +809,11 @@ def test_no_other_question_is_answered() -> None:
     question = Challenge("code", "connector.vodafone.paste_tokens")
     error = failure(lambda: harness.run(lambda ctx: harness.connector.answer(ctx, question, TEXT)))
     assert error.detail_key == "unexpected_challenge" and harness.requests == []
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_the_account_read_is_named_also_without_bills(listed: bool) -> None:
+    snapshot = read(lambda site: None if listed else site.bills.clear())
+    assert snapshot.service == ACCOUNT
+    assert bool(snapshot.locations) is listed
+    assert ACCOUNT not in repr(replace(snapshot, locations=()))

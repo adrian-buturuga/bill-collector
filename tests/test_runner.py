@@ -1719,7 +1719,12 @@ def service(number: str, *others: str, told: bool = True) -> Snapshot:
     amount = Money(1000, "RON")
     facts = BillFacts(f"bill-{number}", None, None, None, amount, amount)
     location = LocationFacts(number, f"…{number[-4:]}", (facts,))
-    return Snapshot((location,), complete=True, other_accounts=others if told else None)
+    named = others if told else None
+    return Snapshot((location,), complete=True, service=number, other_accounts=named)
+
+
+def without_bills(number: str, *others: str) -> Snapshot:
+    return Snapshot((), complete=False, service=number, other_accounts=others)
 
 
 def one_per_service(world: World, **changes: Any) -> None:
@@ -1877,3 +1882,78 @@ def test_a_damaged_note_is_as_if_there_were_none(world: World, junk: bytes) -> N
     assert stopped(world, account) is None and told(world, account) is None
     assert reads(world, account, service(PHONE, TV)) is RunOutcome.OK
     assert told(world, account) == (TV,)
+
+
+def bound(world: World, account_id: str) -> frozenset[str] | None:
+    return world.repo.read_records().bindings.get(account_id)
+
+
+def test_a_service_without_bills_binds_the_account_too(world: World) -> None:
+    one_per_service(world)
+    phone, television = world.account(session=STORED), world.account(session=STORED)
+    assert reads(world, phone, service(PHONE, TV)) is RunOutcome.OK
+    assert reads(world, phone, without_bills(TV, PHONE)) is RunOutcome.FAILED
+    assert stopped(world, phone) == ("action_required", "service_changed", None)
+    assert world.state(phone) is AccountState.ACTION_REQUIRED
+    assert bound(world, phone) == frozenset({PHONE}) and told(world, phone) == (TV,)
+    assert reads(world, television, without_bills(TV, PHONE)) is RunOutcome.PARTIAL
+    assert bound(world, television) == frozenset({TV}) and told(world, television) == (PHONE,)
+    second = world.account(session=STORED)
+    assert reads(world, second, without_bills(TV)) is RunOutcome.FAILED
+    assert stopped(world, second) == ("action_required", "service_taken", television)
+    assert bound(world, second) is None and told(world, second) is None
+    world.repo.delete_account(television)
+    assert world.repo.get_meta(f"service:{television}") is None
+    assert reads(world, second, without_bills(TV)) is RunOutcome.PARTIAL
+
+
+def test_two_first_checks_of_a_service_without_bills_do_not_both_bind(world: World) -> None:
+    one_per_service(world)
+    first, second = world.account(session=STORED), world.account(session=STORED)
+    world.scripted.fetches = [returns(without_bills(PHONE))]
+    runner = world.runner()
+
+    async def check_both() -> list[RunOutcome]:
+        return list(await asyncio.gather(runner.check(first), runner.check(second)))
+
+    assert sorted(asyncio.run(check_both())) == [RunOutcome.FAILED, RunOutcome.PARTIAL]
+    assert [bound(world, first), bound(world, second)].count(None) == 1
+
+
+def test_a_stored_location_binds_an_account_without_a_note(world: World) -> None:
+    one_per_service(world)
+    phone = world.account(session=STORED)
+    world.repo.save_locations(phone, service(PHONE).locations, NOW)
+    assert bound(world, phone) == frozenset({PHONE})
+    assert reads(world, phone, without_bills(TV)) is RunOutcome.FAILED
+    other = world.account(session=STORED)
+    assert reads(world, other, without_bills(PHONE)) is RunOutcome.FAILED
+    assert stopped(world, other) == ("action_required", "service_taken", phone)
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        replace(service(PHONE), service=None),
+        replace(service(PHONE), service=TV),
+        without_bills("not-a-number"),
+        without_bills("7" * 33),
+    ],
+)
+def test_a_report_that_does_not_name_its_service_stores_nothing(
+    world: World, snapshot: Snapshot
+) -> None:
+    one_per_service(world)
+    account = world.account(session=STORED)
+    assert reads(world, account, snapshot) is RunOutcome.FAILED
+    assert world.repo.list_locations(account) == [] and bound(world, account) is None
+
+
+@pytest.mark.parametrize("junk", [b'"\\ud800"', b'""', b'"abc"', b"5", b"[1]", b"{", b'"\\u0661"'])
+def test_a_damaged_binding_is_as_if_there_were_none(world: World, junk: bytes) -> None:
+    one_per_service(world)
+    account = world.account(session=STORED)
+    world.repo.set_meta(f"service:{account}", junk)
+    assert bound(world, account) is None
+    assert reads(world, account, service(PHONE)) is RunOutcome.OK
+    assert bound(world, account) == frozenset({PHONE})

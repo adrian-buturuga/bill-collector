@@ -53,6 +53,7 @@ from bill_collector.storage.repo import (
     Repo,
     RunOutcome,
     Stopped,
+    is_service_id,
 )
 from bill_collector.vault import Vault, VaultError
 
@@ -303,6 +304,13 @@ def _require_storable(snapshot: Snapshot) -> None:
         raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "response_too_large")
     texts = (text for location in snapshot.locations for text in _texts(location))
     if any(text is not None and _UNSTORABLE.search(text) for text in texts):
+        raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "bad_response")
+
+
+def _require_one_service(snapshot: Snapshot) -> None:
+    """For a connector with unique locations; anything else is a mistake of the connector."""
+    named = {location.provider_location_id for location in snapshot.locations}
+    if not is_service_id(snapshot.service) or not named <= {snapshot.service}:
         raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "bad_response")
 
 
@@ -760,8 +768,13 @@ class Runner:
 
     def _store(self, account_id: str, connector: Connector, snapshot: Snapshot) -> _Result:
         _require_storable(snapshot)
+        unique = connector.manifest.unique_locations
+        if unique:
+            _require_one_service(snapshot)
         others = snapshot.other_accounts
-        if others is not None and len(others) > _MOST_LOCATIONS:
+        if others is not None and (
+            len(others) > _MOST_LOCATIONS or not all(map(is_service_id, others))
+        ):
             others = None
         try:
             self._repo.save_locations(
@@ -769,7 +782,8 @@ class Runner:
                 snapshot.locations,
                 self._clock(),
                 unique_bill_ids=connector.manifest.unique_bill_ids,
-                unique_locations=connector.manifest.unique_locations,
+                unique_locations=unique,
+                service=snapshot.service,
                 other_accounts=others,
             )
         except LocationRefusedError as refused:

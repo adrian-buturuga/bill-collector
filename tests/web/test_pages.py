@@ -1921,7 +1921,8 @@ class Twin:
             raise ConnectorError(ErrorCategory.PROVIDER_UNAVAILABLE, "network_error")
         number, others = session["number"], tuple(session["others"])
         location = LocationFacts(number, f"…{number[-4:]}", (THIS_MONTH,))
-        return Snapshot((location,), complete=True, other_accounts=others)
+        found = () if session.get("empty") else (location,)
+        return Snapshot(found, complete=bool(found), service=number, other_accounts=others)
 
 
 class Twins(Home):
@@ -1934,10 +1935,10 @@ class Twins(Home):
             household, label, checked=None, state=AccountState.NEW, connector="twin"
         )
 
-    def signed_in(self, account: str, number: str, *others: str) -> RunOutcome:
+    def signed_in(self, account: str, number: str, *others: str, empty: bool = False) -> RunOutcome:
         """A sign-in for one service, and its first check."""
         self.site.services.vault.store_sign_in(
-            account, {}, {"number": number, "others": list(others)}
+            account, {}, {"number": number, "others": list(others), "empty": empty}
         )
         outcome: RunOutcome = self.site.run(self.site.services.runner.check(account))
         return outcome
@@ -2053,3 +2054,65 @@ def test_other_providers_say_why_beside_the_category(
         "The provider is not available at the moment.",
         "",
     )
+
+
+WRONG_FROM_THE_START = "connected to the wrong service from the start, delete it and add it again"
+
+
+def test_another_service_without_bills_is_not_taken_for_this_one(
+    twins: Twins, browser: Browser
+) -> None:
+    phone = twins.connect(twins.household(), "Phone")
+    twins.signed_in(phone, PHONE, TV)
+    assert twins.signed_in(phone, TV, PHONE, empty=True) is RunOutcome.FAILED
+    assert twins.repo.list_accounts()[0].state is AccountState.ACTION_REQUIRED
+    for text in stop_texts(browser, phone):
+        assert "service ending in 1111" in text and WRONG_FROM_THE_START in text
+    assert "de la început" in stop_texts(browser, phone, "ro")[0]
+    assert "service ending in 2222 is not connected" in words(browser.get("/?lang=en"))
+
+
+def test_an_account_for_a_service_without_bills_connects_it(twins: Twins, browser: Browser) -> None:
+    home = twins.household()
+    twins.signed_in(twins.connect(home, "Phone"), PHONE, TV)
+    television = twins.connect(home, "Television")
+    assert twins.signed_in(television, TV, PHONE, empty=True) is RunOutcome.PARTIAL
+    assert "is not connected" not in words(browser.get("/"))
+    second = twins.connect(home, "Second")
+    assert twins.signed_in(second, TV, empty=True) is RunOutcome.FAILED
+    assert "already connected as Television" in stop_texts(browser, second)[1]
+    twins.repo.delete_account(television)
+    assert "service ending in 2222 is not connected" in words(browser.get("/"))
+    assert twins.signed_in(second, TV, empty=True) is RunOutcome.PARTIAL
+    assert "is not connected" not in words(browser.get("/health"))
+
+
+@pytest.mark.parametrize(
+    "junk",
+    [
+        rb'["\ud800\ud800\ud800\ud800"]',
+        rb'"\ud800\ud800"',
+        b'[""]',
+        b'""',
+        b'["abcd"]',
+        b"text",
+        b"5",
+        b"null",
+        b"[1]",
+        b'{"category": 1, "detail": 2}',
+        rb'{"category": "\ud800", "detail": "\ud800", "holder": "\ud800"}',
+        rb'{"category": "action_required", "detail": "service_changed", "holder": "\ud800"}',
+        rb'{"category": "action_required", "detail": "service_taken", "holder": 7}',
+        b"\xff",
+    ],
+)
+def test_damaged_notes_break_no_page(twins: Twins, browser: Browser, junk: bytes) -> None:
+    account = twins.connect(twins.household(), "Phone")
+    twins.signed_in(account, PHONE, TV)
+    for name in ("stopped", "others", "service"):
+        twins.repo.set_meta(f"{name}:{account}", junk)
+    for path in ("/", "/health", f"/accounts/{account}/signin"):
+        assert browser.get(path).status_code == 200, path
+    for name in ("others", "service", "stopped"):
+        twins.repo.set_meta(f"{name}:no-such-account", b'"1"')
+    assert browser.get("/").status_code == 200

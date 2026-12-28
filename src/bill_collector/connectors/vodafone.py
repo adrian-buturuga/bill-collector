@@ -436,6 +436,8 @@ class VodafoneConnector:
         bills = _bills(answer)
         if not bills:
             # Nothing says what is owed.
-            return Snapshot(locations=(), complete=False, other_accounts=others)
+            return Snapshot(locations=(), complete=False, other_accounts=others, service=account)
         location = _location(account, bills, today_in_bucharest(ctx.now()))
-        return Snapshot(locations=(location,), complete=True, other_accounts=others)
+        return Snapshot(
+            locations=(location,), complete=True, other_accounts=others, service=account
+        )

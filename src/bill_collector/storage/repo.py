@@ -113,10 +113,10 @@ class DuplicateIdError(ValueError):
 
 
 class LocationRefusedError(Exception):
-    """A report names a location that the account may not have; nothing of it was stored.
+    """A report is for a service that the account may not have; nothing of it was stored.
 
-    ``changed`` says that the account has another one already, and ``holder`` names another
-    account of the connector that has the one reported.
+    ``changed`` says that the account is bound to another one, and ``holder`` names another
+    account of the connector that is bound to the one reported.
     """
 
     def __init__(self, *, changed: bool, holder: str | None) -> None:
@@ -316,9 +316,11 @@ class Records:
     full_reports: dict[str, datetime]
     # The same if a later run that is open or was interrupted did not count against it.
     held_reports: dict[str, datetime]
-    # By account: why it stopped, and the other billing accounts its login was last said to have.
+    # By account: why it stopped, the other billing accounts its login was last said to have,
+    # and the services it is bound to.
     stopped: dict[str, Stopped] = field(repr=False)
     other_accounts: dict[str, tuple[str, ...]] = field(repr=False)
+    bindings: dict[str, frozenset[str]] = field(repr=False)
 
 
 def _new_id() -> str:
@@ -467,6 +469,7 @@ def _read_records(connection: Connection) -> Records:
         held_reports=_full_reports(connection, succeeded, unfinished_count=False),
         stopped=_notes(connection, _stopped_key, _stopped),
         other_accounts=_notes(connection, _others_key, _numbers),
+        bindings=_bindings(connection),
     )
 
 
@@ -703,6 +706,19 @@ def _others_key(account_id: str) -> str:
     return f"others:{account_id}"
 
 
+def _service_key(account_id: str) -> str:
+    return f"service:{account_id}"
+
+
+# A provider's ID of one account, as it is kept in a note.
+_SERVICE_ID = re.compile(r"[0-9]{1,32}")
+
+
+def is_service_id(value: object) -> bool:
+    """Whether this can be kept as a provider's ID of an account."""
+    return isinstance(value, str) and _SERVICE_ID.fullmatch(value) is not None
+
+
 def _decoded(value: bytes) -> Any:
     """What a note holds, or ``None`` if it cannot be read."""
     try:
@@ -723,9 +739,14 @@ def _stopped(value: bytes) -> Stopped | None:
 
 def _numbers(value: bytes) -> tuple[str, ...] | None:
     note = _decoded(value)
-    if not isinstance(note, list) or not all(isinstance(item, str) for item in note):
+    if not isinstance(note, list) or not all(map(is_service_id, note)):
         return None
     return tuple(note)
+
+
+def _service(value: bytes) -> str | None:
+    note = _decoded(value)
+    return note if is_service_id(note) else None
 
 
 def _notes[T](
@@ -751,29 +772,36 @@ def _note_stop(connection: Connection, account_id: str, stopped: Stopped | None)
     _upsert_meta(connection, key, json.dumps(note).encode())
 
 
-def _require_own_locations(
-    connection: Connection, account_id: str, items: Sequence[LocationFacts]
-) -> None:
-    """Raise :class:`LocationRefusedError` if a connector with unique locations may not store."""
-    query = select(location.c.provider_location_id).where(location.c.account_id == account_id)
-    mine = set(connection.execute(query).scalars())
-    named = [item.provider_location_id for item in items]
+def _bindings(connection: Connection) -> dict[str, frozenset[str]]:
+    """The services each account is bound to: the one noted, or else its stored locations."""
+    found: defaultdict[str, set[str]] = defaultdict(set)
+    query = select(location.c.account_id, location.c.provider_location_id)
+    for account_id, number in connection.execute(query):
+        found[account_id].add(number)
+    noted = _notes(connection, _service_key, _service)
+    stored = {account_id: frozenset(numbers) for account_id, numbers in found.items()}
+    return stored | {account_id: frozenset({number}) for account_id, number in noted.items()}
+
+
+def _bind(connection: Connection, account_id: str, service: str) -> None:
+    """Bind an account to the service it reported, or raise :class:`LocationRefusedError`."""
     connector = select(account.c.connector).where(account.c.id == account_id).scalar_subquery()
-    others = (
-        select(location.c.account_id)
-        .join(account, account.c.id == location.c.account_id)
-        .where(
-            account.c.connector == connector,
-            account.c.id != account_id,
-            location.c.provider_location_id.in_(named),
-        )
-        .order_by(account.c.id)
-        .limit(1)
+    others = select(account.c.id).where(
+        account.c.connector == connector, account.c.id != account_id
     )
-    holder = connection.execute(others).scalar_one_or_none()
-    changed = bool(mine) and not mine.issuperset(named)
+    bindings = _bindings(connection)
+    holder = next(
+        (
+            other
+            for other in connection.execute(others.order_by(account.c.id)).scalars()
+            if service in bindings.get(other, ())
+        ),
+        None,
+    )
+    changed = service not in bindings.get(account_id, (service,))
     if changed or holder is not None:
         raise LocationRefusedError(changed=changed, holder=holder)
+    _upsert_meta(connection, _service_key(account_id), json.dumps(service).encode())
 
 
 def _upsert_secret(connection: Connection, record: SecretRecord) -> None:
@@ -896,7 +924,8 @@ class Repo:
         """Delete an account with its secrets, locations, bills and runs."""
         with self._writer.begin() as connection:
             connection.execute(delete(account).where(account.c.id == account_id))
-            keys = [key(account_id) for key in (_renewal_key, _stopped_key, _others_key)]
+            names = (_renewal_key, _stopped_key, _others_key, _service_key)
+            keys = [key(account_id) for key in names]
             connection.execute(delete(meta_table).where(meta_table.c.key.in_(keys)))
 
     def set_state(
@@ -942,6 +971,7 @@ class Repo:
         *,
         unique_bill_ids: bool = False,
         unique_locations: bool = False,
+        service: str | None = None,
         other_accounts: Sequence[str] | None = None,
     ) -> None:
         """Store what a provider reported, all or nothing.
@@ -950,10 +980,11 @@ class Repo:
         balance, amounts and dates that a report leaves out. With ``unique_bill_ids`` a bill
         named at a location and no longer at the one where it is stored moves there.
 
-        With ``unique_locations`` nothing is stored, and :class:`LocationRefusedError` raised,
-        if another account of the connector has a location that is named, or if this account
-        has locations and another one is named. ``other_accounts`` then are remembered, unless
-        they are ``None``: the provider did not tell.
+        With ``unique_locations`` the report is for the one ``service``, which it must name,
+        and the account is bound to it. Nothing is stored, and :class:`LocationRefusedError`
+        raised, if the account is bound to another one or another account of the connector to
+        this one. ``other_accounts`` are then remembered, unless they are ``None``: the
+        provider did not tell.
         """
         require_aware(now)
         _require_unique((item.provider_location_id for item in items), "location")
@@ -962,7 +993,9 @@ class Repo:
         with self._writer.begin() as connection:
             _require(connection, account, account_id)
             if unique_locations:
-                _require_own_locations(connection, account_id, items)
+                if service is None:
+                    raise ValueError("a report without the service it was read for")
+                _bind(connection, account_id, service)
                 if other_accounts is not None:
                     value = json.dumps(list(other_accounts)).encode()
                     _upsert_meta(connection, _others_key(account_id), value)
@@ -1038,11 +1071,12 @@ class Repo:
         *,
         state: AccountState | None = None,
         stopped: Stopped | None = None,
+        keep_stopped: bool = False,
     ) -> None:
         """Close an open run and, in the same transaction, set the state of its account.
 
         ``stopped`` replaces why the account stopped, ``None`` included; an interrupted run
-        says nothing about that.
+        says nothing about that, and with ``keep_stopped`` neither does this one.
         """
         require_aware(now)
         if outcome is RunOutcome.RUNNING:
@@ -1061,7 +1095,7 @@ class Repo:
                     .where(account.c.id == owner.scalar_subquery())
                     .values(state=state)
                 )
-            if outcome is not RunOutcome.INTERRUPTED:
+            if outcome is not RunOutcome.INTERRUPTED and not keep_stopped:
                 _note_stop(connection, connection.execute(owner).scalar_one(), stopped)
 
     def interrupt_open_runs(self, now: datetime) -> int:

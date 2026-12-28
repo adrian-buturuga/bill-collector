@@ -43,8 +43,9 @@ class Manifest:
 
     ``unique_bill_ids`` says that the provider never gives two bills of an account the same ID,
     so that a bill named at another address is the same one, moved. ``unique_locations`` says that
-    a location ID means the same thing in every account of the connector: no two accounts may
-    then have one location, and an account keeps the one of its first stored check.
+    an account ID of the provider means the same thing in every account of the connector: each
+    report names the one it was read for, no two accounts may have one, and an account keeps the
+    one of its first stored check.
 
     A sign-in of a connector without ``fields`` starts with a question, and its ``login`` must
     make no request: it runs whenever the sign-in page is opened, with a client that refuses
@@ -96,12 +97,15 @@ class Snapshot:
     """What a provider reports now. ``complete`` is false if anything could not be read.
 
     ``other_accounts`` are the provider's IDs of billing accounts that the login has and this
-    sign-in does not read; ``None`` means that the provider did not tell.
+    sign-in does not read; ``None`` means that the provider did not tell. ``service`` is its ID
+    of the one that was read, also when nothing was found there; a connector with
+    ``unique_locations`` always gives it, and no location of another ID.
     """
 
     locations: tuple[LocationFacts, ...]
     complete: bool
     other_accounts: tuple[str, ...] | None = field(default=None, repr=False)
+    service: str | None = field(default=None, repr=False)
 
 
 class ErrorCategory(StrEnum):

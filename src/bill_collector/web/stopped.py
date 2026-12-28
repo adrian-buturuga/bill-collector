@@ -20,7 +20,7 @@ def _detail(t: Translator, records: Records, account_id: str, note: Stopped) -> 
             return t("detail.service_taken_gone")
         return t(key, account=holder)
     if note.detail == "service_changed":
-        own = [x.provider_location_id for x in records.locations if x.account_id == account_id]
+        own = sorted(records.bindings.get(account_id, ()))
         if not own:
             return None
         if holder is None:

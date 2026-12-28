@@ -1346,12 +1346,14 @@ def test_notes_about_services_and_stops_go_with_their_account_and_a_sign_in(
         why = Stopped("action_required", "other_service")
         repo.finish_run(run, RunOutcome.FAILED, why.category, 0, NOW, stopped=why)
 
-    repo.save_locations(account.id, [at(bill())], NOW, unique_locations=True, other_accounts=("2",))
+    repo.save_locations(
+        account.id, [], NOW, unique_locations=True, service="1", other_accounts=("2",)
+    )
     fail()
     assert notes() == (True, True)
     repo.save_sign_in(account.id, {"session": b"sealed"}, NOW)
     assert notes() == (False, True)
     fail()
     repo.delete_account(account.id)
-    for name in ("stopped", "others"):
+    for name in ("stopped", "others", "service"):
         assert repo.get_meta(f"{name}:{account.id}") is None

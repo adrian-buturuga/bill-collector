@@ -609,7 +609,8 @@ class SignIns:
     ) -> None:
         """As a check, because that is what the scheduler goes by, also after a restart."""
         run = self._repo.start_run(account_id, started)
-        self._repo.finish_run(run, RunOutcome.FAILED, category, 0, self._clock())
+        # The sign-in did not succeed, so why the account stopped still holds.
+        self._repo.finish_run(run, RunOutcome.FAILED, category, 0, self._clock(), keep_stopped=True)
 
     async def _step(
         self,

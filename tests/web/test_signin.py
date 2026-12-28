@@ -38,7 +38,7 @@ from bill_collector.domain.money import Money
 from bill_collector.logs import configure_logging
 from bill_collector.scheduler import slot_for
 from bill_collector.storage.backup import back_up
-from bill_collector.storage.repo import AccountState, Repo, RunOutcome, open_database
+from bill_collector.storage.repo import AccountState, Repo, RunOutcome, Stopped, open_database
 from bill_collector.vault import Vault, VaultError
 from bill_collector.web import signin, signin_pages
 from bill_collector.web.present import CATEGORIES
@@ -2504,3 +2504,29 @@ def test_signing_in_or_deleting_drops_a_session_held_in_memory(
     else:
         browser.submit(f"/accounts/{account}/delete", label="Digi")
     assert dropped == [account]
+
+
+@pytest.mark.parametrize(
+    "category",
+    [
+        ErrorCategory.RATE_LIMITED,
+        ErrorCategory.BLOCKED,
+        ErrorCategory.PROVIDER_UNAVAILABLE,
+        ErrorCategory.INVALID_CREDENTIALS,
+    ],
+)
+def test_a_refused_sign_in_keeps_why_the_account_stopped(
+    site: Site, browser: Browser, provider: Scripted, category: ErrorCategory
+) -> None:
+    account = add_account(site)
+    why = Stopped("action_required", "renewal_refused")
+    site.repo.set_state(account, AccountState.ACTION_REQUIRED, stopped=why)
+    provider.on_login = result(error(category))
+    log_in(browser, account)
+    assert site.repo.read_records().stopped == {account: why}
+    reason = "The provider no longer accepts the saved sign-in."
+    health = words(browser.get("/health"))
+    assert reason in health
+    if category in (ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED):
+        # What the provider answered just now is not hidden by the older reason.
+        assert load_texts("en")[f"category.{category}"] in health

@@ -32,6 +32,7 @@ from bill_collector.overview import (
     without,
 )
 from bill_collector.runner import PAUSED
+from bill_collector.scheduler import REFUSALS
 from bill_collector.storage.repo import (
     Account,
     AccountState,
@@ -168,7 +169,10 @@ def _problems(request: Request, accounts: list[AccountView]) -> dict[str, str]:
         key, texts = problem_text(account), waits[account.id]
         why = why_stopped(t, records, account.id)
         if why is not None:
-            texts = [why, *texts]
+            # A refused sign-in leaves the older reason; say what the provider answered since.
+            note = records.stopped[account.id]
+            since = account.last_error in REFUSALS and account.last_error != note.category
+            texts = [*([t(key)] if since else []), why, *texts]
         elif not texts or key not in ("health.none", "health.limit_over"):
             texts = [t(key), *texts]
         found[account.id] = " ".join(texts)

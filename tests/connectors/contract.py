@@ -211,6 +211,10 @@ class ConnectorContract:
         snapshot = self._fetch(harness, session)
         assert snapshot.complete
         assert any(location.bills for location in snapshot.locations)
+        if harness.connector.manifest.unique_locations:
+            # One account of the provider, named, and no location of another.
+            assert snapshot.service is not None
+            assert {item.provider_location_id for item in snapshot.locations} <= {snapshot.service}
 
     def test_a_choice_that_sends_a_code_says_so(self) -> None:
         harness = self._harness()

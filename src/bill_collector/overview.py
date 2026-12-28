@@ -245,8 +245,9 @@ def _missing(records: Records, shown: Iterable[AccountView]) -> tuple[MissingSer
     """What the logins of these accounts have and no account of any household does."""
     connector = {account.id: account.connector for account in records.accounts}
     connected = {
-        (connector[location.account_id], location.provider_location_id)
-        for location in records.locations
+        (connector.get(account_id), number)
+        for account_id, numbers in records.bindings.items()
+        for number in numbers
     }
     named = {
         (view.connector, number)

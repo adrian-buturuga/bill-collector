@@ -1289,6 +1289,7 @@ def reading(
         [place(number, balance=ron(0))],
         NOW,
         unique_locations=True,
+        service=number,
         other_accounts=others,
     )
     run(repo, account)

@@ -880,7 +880,9 @@ def test_a_restore_brings_back_the_notes_about_services(tmp_path: Path) -> None:
     repo = Repo(engine)
     home = repo.add_household("Home")
     account = repo.add_account(home.id, "vodafone", "Phone").id
-    repo.save_locations(account, [], NOW, unique_locations=True, other_accounts=("700222222",))
+    repo.save_locations(
+        account, [], NOW, unique_locations=True, service="1", other_accounts=("700222222",)
+    )
     run = repo.start_run(account, NOW)
     why = Stopped("action_required", "service_taken", "another")
     repo.finish_run(run, RunOutcome.FAILED, why.category, 0, NOW, stopped=why)
@@ -894,4 +896,5 @@ def test_a_restore_brings_back_the_notes_about_services(tmp_path: Path) -> None:
     records = Repo(engine).read_records()
     engine.dispose()
     assert records.stopped == {account: why}
+    assert records.bindings == {account: frozenset({"1"})}
     assert records.other_accounts == {account: ("700222222",)}
