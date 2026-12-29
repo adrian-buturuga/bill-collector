@@ -164,6 +164,13 @@ def test_unknown_uses_balance_instead_of_bills() -> None:
     assert a.outstanding == {"RON": 900} and a.this_month == {} and not a.mismatch
 
 
+def test_a_balance_does_not_cover_a_bill_of_unknown_total() -> None:
+    bills = [(bill(None, T, total=None), False), (bill(None, T), False)]
+    a = amounts_of(bills, Money(900, "RON"), T)
+    # Counted once, but nothing shows that the bill without a total is part of it.
+    assert a.due_now == {"RON": 900} and a.unknown_bills == 2 and a.incomplete
+
+
 def test_balance_replaces_upcoming_bills_too() -> None:
     bills = [(bill(None, None), False), (bill(100, date(2027, 1, 5)), False)]
     a = amounts_of(bills, Money(900, "RON"), T)

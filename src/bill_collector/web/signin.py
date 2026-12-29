@@ -1,26 +1,26 @@
 """Signing in at a provider, step by step, with the owner answering its questions.
 
 A repeated sign-in can lock the owner out and each one may cost a text message, so the provider
-is only contacted when the owner sends a form, and each form counts once. No secret is stored
-before a sign-in has succeeded. What is needed to finish one is kept in memory only.
+is only contacted when the owner sends a form, and each form is taken once. No secret is stored
+before a sign-in has succeeded. What is needed to finish one is kept in memory only, and a secret
+that the connector does not keep only for the request that sends it.
 
-The time of each attempt is on record before it is made. If it sends the stored password, the
-account waits for its owner from then on, until the result is known and leaves no doubt.
+A sign-in counts towards the limit once, with the first request that carries a secret, and once
+more for each further code that is asked for; a further code is asked for no sooner than a minute
+after the last, also by another sign-in. The time of each request that counts is on record before
+it is made. If it sends the stored password, the account waits for its owner from then on, until
+the result is known and leaves no doubt.
 """
 
 import asyncio
 import hmac
 import logging
-import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter
-from starlette.exceptions import HTTPException
-from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse, Response
+import httpx
 
 from bill_collector.connectors.base import (
     Challenge,
@@ -29,25 +29,25 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
-    Field,
+    NamesService,
     Reply,
     Session,
     SessionExpired,
 )
 from bill_collector.runner import PAUSED, Runner, category_of
 from bill_collector.scheduler import REFUSALS, Scheduler
-from bill_collector.storage.repo import Account, AccountState, NotFoundError, Repo, RunOutcome
-from bill_collector.vault import Vault, VaultError
-from bill_collector.attempts import Limit
-from bill_collector.web.auth import Admin
-from bill_collector.web.present import (
-    CATEGORIES,
-    find_account,
-    is_busy,
-    live_page,
-    provider_name,
-    whole_minute,
+from bill_collector.storage.repo import (
+    Account,
+    AccountState,
+    NotFoundError,
+    Records,
+    Repo,
+    RunOutcome,
 )
+from bill_collector.vault import Vault
+from bill_collector.attempts import Limit, NotCountedError
+from bill_collector.web.present import CATEGORIES, whole_minute
+from bill_collector.web.rendering import clean
 
 _log = logging.getLogger(__name__)
 
@@ -57,9 +57,8 @@ LIFETIME = timedelta(minutes=10)
 MOST_PENDING = 8
 _MOST_FAILURES = 3
 _CLOCK_SLACK = timedelta(minutes=1)
-_LONGEST_VALUE = 1024
-# A character can take twelve bytes in a form, and the whole of it has to fit into 64 KiB.
-_LONGEST_REPLY = {"choice": 3, "code": 64, "paste": 5000}
+# Before another code may be asked for; the last one may still be on its way.
+_BETWEEN_CODES = timedelta(seconds=60)
 
 # The texts for the keys that connectors put into their errors.
 DETAILS = {
@@ -67,19 +66,30 @@ DETAILS = {
     "bad_response": "detail.unreadable",
     "bot_page": "detail.bot_page",
     "broken_encoding": "detail.unreadable",
+    "captcha": "detail.captcha",
     "conflicting_entries": "detail.unreadable",
+    "copy_used": "detail.copy_used",
     "host_not_allowed": "detail.host_not_allowed",
     "http_status": "detail.http_status",
     "missing_fields": "detail.missing_fields",
     "network_error": "detail.network_error",
     "not_json": "detail.unreadable",
     "not_soap": "detail.unreadable",
+    "not_the_text": "detail.not_the_text",
+    "other_service": "detail.other_service",
+    # Set by the application; what they say depends on the accounts, see ``stopped``.
+    "service_changed": "detail.service_changed",
+    "service_taken": "detail.service_taken",
     "soap_fault": "detail.soap_fault",
+    "tokens_refused": "detail.tokens_refused",
     "rejected": "detail.rejected",
+    "sign_in_needed": "detail.sign_in_needed",
+    "renewal_refused": "detail.renewal_refused",
     "response_too_large": "detail.response_too_large",
     "unexpected_challenge": "detail.unexpected_challenge",
     "unknown_scenario": "detail.unknown_scenario",
     "unsupported_encoding": "detail.unreadable",
+    "wrong_code": "detail.wrong_code",
 }
 # After these the same question may be answered again; without a category, time ran out.
 _REPEATABLE = frozenset(
@@ -96,12 +106,19 @@ class Pending:
     account_id: str
     # The web session that may answer.
     owner: str = field(repr=False)
+    # Without the secrets, if the connector does not keep them.
     credentials: Credentials = field(repr=False)
     challenge: Challenge = field(repr=False)
     asked: datetime
     # Sent along with the answer and replaced each time, so that each form counts once.
     step: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     failures: int = 0
+    # Counted apart, so that a code that could not be sent uses up no try at typing one.
+    failed_sends: int = 0
+    # Whether this sign-in has asked for a code, so that the next one is a further one.
+    code_asked: bool = False
+    # The choice that led to the latest code; another code starts from there.
+    sender: Challenge | None = field(default=None, repr=False)
     in_use: bool = False
     timed_out: bool = False
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
@@ -109,7 +126,8 @@ class Pending:
     @property
     def attempts_left(self) -> int:
         """How many more answers may fail."""
-        return _MOST_FAILURES - self.failures
+        failures = self.failed_sends if self.challenge.sends_code else self.failures
+        return _MOST_FAILURES - failures
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +136,10 @@ class Note:
 
     texts: tuple[str, ...]
     written: datetime
+    # The time that a text names, if one does.
+    moment: datetime | None = None
+    # What else the texts name, such as another account.
+    values: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +157,7 @@ class _Failure:
     texts: tuple[str, ...]
     category: ErrorCategory | None = None
     may_repeat: bool = False
+    values: dict[str, str] = field(default_factory=dict)
 
 
 class _Done:
@@ -160,6 +183,10 @@ def _failure(error: ConnectorError) -> _Failure:
     return _Failure(tuple(texts), category, category in _REPEATABLE)
 
 
+def _refuse(request: httpx.Request) -> httpx.Response:
+    raise RuntimeError("a connector without fields made a request before its first question")
+
+
 def _do_not_save(session: Session) -> None:
     """A token replaced on the way is part of what the step returns; until then nothing counts."""
 
@@ -174,19 +201,27 @@ class SignIns:
         runner: Runner,
         scheduler: Scheduler,
         clock: Callable[[], datetime],
+        monotonic: Callable[[], float],
     ) -> None:
-        """Start with none. Attempts are counted together with those of the checks."""
+        """Start with none. Attempts are counted together with those of the checks.
+
+        ``monotonic`` gives seconds that pass evenly, whatever the ``clock`` is set to.
+        """
         self._repo = repo
         self._vault = vault
         self._runner = runner
         self._scheduler = scheduler
         self._clock = clock
+        self._monotonic = monotonic
         self._history = runner.attempts
         # By account: a second sign-in for the same one replaces the first.
         self._pending: dict[str, Pending] = {}
         # By web session and account.
         self._notes: dict[tuple[str, str], Note] = {}
         self._confirmed: dict[tuple[str, str], _Confirmation] = {}
+        # When a code was last asked for, by account and in monotonic seconds: it stays,
+        # whatever becomes of the sign-in.
+        self._code_sent: dict[str, float] = {}
         # Accounts whose last credentials were rejected, so that none are sent again untyped.
         self._rejected: set[str] = set()
         self._key = secrets.token_bytes(32)
@@ -265,35 +300,92 @@ class SignIns:
         return True
 
     async def start(
-        self, owner: str, account_id: str, credentials: Credentials, stored: Credentials | None
+        self,
+        owner: str,
+        account_id: str,
+        credentials: Credentials,
+        kept: Credentials,
+        stored: Credentials | None,
     ) -> bool:
         """Sign in once, after :meth:`may_start`, and say whether that finished the sign-in.
 
-        ``stored`` are the credentials on record. If the provider rejects those, or it stays
-        unclear what became of them, the account is paused, because a check would send them again.
+        ``kept`` are those of the ``credentials`` that may be remembered. ``stored`` are the
+        ones on record. If the provider rejects those, or it stays unclear what became of them,
+        the account is paused, because a check would send them again.
         """
-        # Before anything is awaited, so that the same form cannot come through twice.
-        self._attempts[account_id] = self._attempts.get(account_id, 0) + 1
-        self._history.add(account_id)
-        self._confirmed.pop((owner, account_id), None)
-        self._drop(account_id)
-        self._notes.pop((owner, account_id), None)
+        if not self._begin_attempt(owner, account_id):
+            return False
 
         async def log_in(connector: Connector, ctx: Context) -> Session | Challenge:
             return await connector.login(ctx, dict(credentials))
 
-        result = await self._contact(account_id, log_in, credentials, stored)
+        result = await self._contact(account_id, log_in, credentials, kept, stored)
         if isinstance(result, Challenge):
-            self._hold(Pending(account_id, owner, credentials, result, self._clock()))
+            self._hold(Pending(account_id, owner, kept, result, self._clock()))
         elif isinstance(result, _Failure):
             if result.category is ErrorCategory.INVALID_CREDENTIALS:
                 self._rejected.add(account_id)
             self._history.fail(account_id)
-            self._write(owner, account_id, *result.texts)
+            self._write(owner, account_id, *result.texts, values=result.values)
         return isinstance(result, _Done)
+
+    async def first_question(self, account_id: str) -> Challenge | None:
+        """The question that a connector without fields starts with; nothing is sent for it.
+
+        ``None`` if the account is busy or the connector does not come up with one.
+        """
+        if self._is_busy(account_id):
+            return None
+        try:
+            async with (
+                asyncio.timeout(TIME_LIMIT.total_seconds()),
+                self._runner.operation(account_id) as (connector, ctx),
+                httpx.AsyncClient(transport=httpx.MockTransport(_refuse)) as no_network,
+            ):
+                ctx = replace(ctx, http=no_network, save_session=_do_not_save)
+                result = await connector.login(ctx, {})
+        except NotFoundError:
+            raise
+        except Exception as error:
+            _log.error("unexpected error before a sign-in", exc_info=error)
+            return None
+        return result if isinstance(result, Challenge) else None
+
+    async def start_with(
+        self, owner: str, account_id: str, question: Challenge, reply: Reply
+    ) -> bool:
+        """Answer the :meth:`first_question`, after :meth:`may_start`; as :meth:`answer`."""
+        if not self._begin_attempt(owner, account_id):
+            return False
+        pending = Pending(account_id, owner, {}, question, self._clock())
+        self._hold(pending)
+        return await self.answer(pending, reply)
+
+    def another_code(self, pending: Pending) -> None:
+        """Ask again where to send the code, after :meth:`may_send`; nothing is sent."""
+        owner, account_id = pending.owner, pending.account_id
+        if pending.challenge.kind != "code" or pending.sender is None:
+            return
+        # Not only when the choice is made: the code already received would be given up.
+        if self._is_limited(owner, account_id) or self._is_too_soon(owner, account_id):
+            return
+        self._drop(account_id)
+        step, now = secrets.token_urlsafe(32), self._clock()
+        self._hold(replace(pending, challenge=pending.sender, asked=now, step=step, timer=None))
 
     async def answer(self, pending: Pending, reply: Reply) -> bool:
         """Send an answer once, after :meth:`may_send`; whether that finished the sign-in."""
+        sending = pending.challenge.sends_code
+        if sending:
+            owner, account_id = pending.owner, pending.account_id
+            if self._is_too_soon(owner, account_id):
+                return False
+            # The first code belongs to the sign-in, which is counted already.
+            if pending.code_asked and not self._count(owner, account_id):
+                return False
+            # Before the request: the code may go out whatever becomes of it.
+            pending.code_asked = True
+            self._code_sent[account_id] = self._monotonic()
         pending.step = secrets.token_urlsafe(32)
         pending.in_use = True
         self._notes.pop((pending.owner, pending.account_id), None)
@@ -301,13 +393,18 @@ class SignIns:
         async def send(connector: Connector, ctx: Context) -> Session | Challenge:
             return await connector.answer(ctx, pending.challenge, reply)
 
+        kept = pending.credentials
         try:
-            result = await self._contact(pending.account_id, send, pending.credentials, None)
+            result = await self._contact(pending.account_id, send, kept, kept, None)
         except NotFoundError:
             self.forget_account(pending.account_id)
             raise
         finally:
             pending.in_use = False
+            # The wait runs from the end of the request, which may have taken as long. A
+            # deleted account has been forgotten by now.
+            if sending and pending.account_id in self._code_sent:
+                self._code_sent[pending.account_id] = self._monotonic()
         # Signed out meanwhile, unless this is still the one.
         wanted = self._pending.get(pending.account_id) is pending
         if isinstance(result, _Done):
@@ -318,14 +415,73 @@ class SignIns:
             self._go_on(pending, result)
         return False
 
+    def _begin_attempt(self, owner: str, account_id: str) -> bool:
+        """Take the form of a new sign-in and count it; false if nothing may be sent.
+
+        Nothing is awaited here, so that the same form cannot come through twice.
+        """
+        self._attempts[account_id] = self._attempts.get(account_id, 0) + 1
+        if not self._count(owner, account_id):
+            return False
+        self._confirmed.pop((owner, account_id), None)
+        self._drop(account_id)
+        self._notes.pop((owner, account_id), None)
+        return True
+
+    def _count(self, owner: str, account_id: str) -> bool:
+        """Write down a request that counts, before it is made; false if it must not be."""
+        if self._is_limited(owner, account_id):
+            return False
+        try:
+            self._history.add(account_id)
+        except NotCountedError:
+            self._write(owner, account_id, "connect.not_counted")
+            return False
+        return True
+
+    def _is_limited(self, owner: str, account_id: str) -> bool:
+        """Whether the limit is reached; then a note says so."""
+        limit = self.limit(account_id)
+        if limit is None:
+            return False
+        moment = whole_minute(limit.until)
+        self._write(owner, account_id, limit.text, "connect.not_sent", moment=moment)
+        return True
+
+    def _next_code(self, account_id: str) -> datetime | None:
+        """From when another code may be asked for, if that is not now."""
+        sent = self._code_sent.get(account_id)
+        if sent is None:
+            return None
+        left = sent + _BETWEEN_CODES.total_seconds() - self._monotonic()
+        return self._clock() + timedelta(seconds=left) if left > 0 else None
+
+    def _is_too_soon(self, owner: str, account_id: str) -> bool:
+        """Whether the last code was asked for just now; then a note says so."""
+        earliest = self._next_code(account_id)
+        if earliest is None:
+            return False
+        moment = whole_minute(earliest)
+        self._write(owner, account_id, "connect.another_soon", moment=moment)
+        return True
+
     def _go_on(self, pending: Pending, result: Challenge | _Failure) -> None:
         """Keep the next question, or the same one after a failure, or give up."""
+        sending = pending.challenge.sends_code
         if isinstance(result, Challenge):
+            asked = (pending.challenge.kind, pending.challenge.prompt_key)
             # A provider that repeats its question instead of refusing gets no further tries.
-            same = result.kind == pending.challenge.kind
-            failures = pending.failures + 1 if same else 0
+            same = (result.kind, result.prompt_key) == asked
+            failed_sends = pending.failed_sends + (same and sending)
+            if sending or result.sends_code:
+                # The tries at typing a code stay, also while another one is asked for;
+                # those at another question are not tries at the code.
+                of_code = sending or pending.challenge.kind == "code"
+                failures = pending.failures if of_code else 0
+            else:
+                failures = pending.failures + 1 if same else 0
             self._drop(pending.account_id)
-            if failures >= _MOST_FAILURES:
+            if max(failures, failed_sends) >= _MOST_FAILURES:
                 self._history.fail(pending.account_id)
                 self._write(pending.owner, pending.account_id, "connect.start_again")
                 return
@@ -336,23 +492,52 @@ class SignIns:
                 result,
                 self._clock(),
                 failures=failures,
+                failed_sends=failed_sends,
+                code_asked=pending.code_asked,
+                sender=pending.sender,
             )
+            if result.kind == "code" and sending:
+                following.sender = pending.challenge
             self._hold(following)
             return
-        pending.failures += 1
-        texts = result.texts
-        if not result.may_repeat or not pending.attempts_left or self._is_expired(pending):
+        if sending:
+            pending.failed_sends += 1
+        else:
+            pending.failures += 1
+        texts, moment = result.texts, None
+        # A code that the provider has taken cannot be typed again.
+        used = bool(pending.challenge.state.get("code_accepted"))
+        if used:
+            texts = (*texts, "connect.code_used")
+        may_repeat = result.may_repeat and not used
+        if not may_repeat or not pending.attempts_left or self._is_expired(pending):
             self._drop(pending.account_id)
             self._history.fail(pending.account_id)
             texts = tuple(dict.fromkeys((*texts, "connect.start_again")))
-        self._write(pending.owner, pending.account_id, *texts)
+        if sending and (wait_ends := self._next_code(pending.account_id)):
+            texts = (*texts, "connect.code_may_arrive")
+            # The limit, or a refusal by the provider, may hold longer than the wait.
+            limit = self.limit(pending.account_id)
+            ends = (
+                wait_ends,
+                limit and limit.until,
+                self._scheduler.held_until(pending.account_id),
+            )
+            moment = whole_minute(max(end for end in ends if end))
+        self._write(pending.owner, pending.account_id, *texts, moment=moment, values=result.values)
 
     async def _contact(
-        self, account_id: str, act: _Contact, credentials: Credentials, stored: Credentials | None
+        self,
+        account_id: str,
+        act: _Contact,
+        sent: Credentials,
+        kept: Credentials,
+        stored: Credentials | None,
     ) -> _Result:
         """One step at the provider, with the account locked for no longer than the limit.
 
-        ``stored`` are the credentials on record, if the step sends the password.
+        ``stored`` are the credentials on record, if the step sends the password. ``kept`` are
+        stored if the sign-in is finished.
         """
         # What was decided counts even if closing the client then fails or takes too long.
         decided: list[_Result] = []
@@ -363,16 +548,17 @@ class SignIns:
                 self._runner.operation(account_id) as (connector, ctx),
             ):
                 ctx = replace(ctx, save_session=_do_not_save)
-                state = self._begin(account_id, connector, credentials, stored)
+                state = self._begin(account_id, connector, sent, stored)
                 try:
-                    decided.append(await self._step(account_id, act(connector, ctx), credentials))
+                    step = self._step(account_id, connector, act(connector, ctx), kept)
+                    decided.append(await step)
                 except (TimeoutError, asyncio.CancelledError):
                     # No answer in time, or a shutdown: that may be tried again.
                     self._give_back(account_id, state)
                     raise
                 if isinstance(decided[0], _Failure) and decided[0].category in REFUSALS:
                     self._note_refusal(account_id, decided[0].category, started)
-                self._settle(account_id, connector, decided[0], state, credentials == stored)
+                self._settle(account_id, connector, decided[0], state, sent == stored)
         except NotFoundError:
             raise
         except TimeoutError:
@@ -442,11 +628,13 @@ class SignIns:
     ) -> None:
         """As a check, because that is what the scheduler goes by, also after a restart."""
         run = self._repo.start_run(account_id, started)
-        self._repo.finish_run(run, RunOutcome.FAILED, category, 0, self._clock())
+        # The sign-in did not succeed, so why the account stopped still holds.
+        self._repo.finish_run(run, RunOutcome.FAILED, category, 0, self._clock(), keep_stopped=True)
 
     async def _step(
         self,
         account_id: str,
+        connector: Connector,
         answer: Awaitable[Session | Challenge],
         credentials: Credentials,
     ) -> _Result:
@@ -461,10 +649,73 @@ class SignIns:
             if result.kind == "choice" and not result.options:
                 return _failure(ConnectorError(ErrorCategory.FORMAT_CHANGED, "missing_fields"))
             return result
+        if refused := self._refused_service(account_id, connector, result):
+            return refused
         self._vault.store_sign_in(account_id, credentials, result)
+        self._runner.drop_unsaved(account_id)
         self._rejected.discard(account_id)
         self._history.succeed(account_id)
         return _Done()
+
+    def _refused_service(
+        self, account_id: str, connector: Connector, session: Session
+    ) -> _Failure | None:
+        """Why a session must not be stored: it is for a service that the account may not have.
+
+        Asked before anything is stored, so that a working session stays. If it cannot be told,
+        the session is stored, so that it is not lost, and the first check judges it.
+        """
+        if not (connector.manifest.unique_locations and isinstance(connector, NamesService)):
+            return None
+        try:
+            return self._wrong_service(account_id, connector, session)
+        except Exception as error:
+            _log.warning("could not compare the services of accounts", exc_info=error)
+            return None
+
+    def _wrong_service(
+        self, account_id: str, connector: NamesService, session: Session
+    ) -> _Failure | None:
+        records = self._repo.read_records()
+        service = connector.service_of(session)
+        own = records.bindings.get(account_id, frozenset())
+        if service is None or service in own:
+            return None
+        holder = self._holder(records, account_id, connector, service)
+        if not own:
+            if holder is None:
+                return None
+            texts: tuple[str, ...] = ("connect.service_taken",)
+            values = {"account": holder}
+        else:
+            values = {"number": min(own)[-4:]}
+            texts = ("detail.service_changed", "connect.nothing_stored")
+            if holder is not None:
+                values["account"] = holder
+                texts = ("detail.service_changed_taken", "connect.nothing_stored")
+        # The question stays, for the text of the right service.
+        return _Failure(texts, may_repeat=True, values=values)
+
+    def _holder(
+        self, records: Records, account_id: str, connector: NamesService, service: str
+    ) -> str | None:
+        """The label of another account of this provider that has the service."""
+        [own] = [account for account in records.accounts if account.id == account_id]
+        others = [
+            account
+            for account in records.accounts
+            if account.connector == own.connector and account.id != account_id
+        ]
+        for account in others:
+            if service in records.bindings.get(account.id, ()):
+                return clean(account.label)
+        # One that has not been read yet names its service only in its session.
+        for account in others:
+            if account.id not in records.bindings:
+                stored = self._vault.load(account.id, "session")
+                if stored is not None and connector.service_of(stored) == service:
+                    return clean(account.label)
+        return None
 
     # Remembering and forgetting
 
@@ -490,6 +741,7 @@ class SignIns:
         """Drop what belongs to an account that was deleted."""
         self._drop(account_id)
         self._rejected.discard(account_id)
+        self._code_sent.pop(account_id, None)
         self._attempts.pop(account_id, None)
         self._history.forget(account_id)
         self._notes = {key: note for key, note in self._notes.items() if key[1] != account_id}
@@ -505,8 +757,15 @@ class SignIns:
     def _is_busy(self, account_id: str) -> bool:
         return self._runner.lock(account_id).locked()
 
-    def _write(self, owner: str, account_id: str, *texts: str) -> None:
-        self._notes[owner, account_id] = Note(texts, self._clock())
+    def _write(
+        self,
+        owner: str,
+        account_id: str,
+        *texts: str,
+        moment: datetime | None = None,
+        values: dict[str, str] | None = None,
+    ) -> None:
+        self._notes[owner, account_id] = Note(texts, self._clock(), moment, values or {})
 
     def _hold(self, pending: Pending) -> None:
         """Keep a question until it is answered or too old, unless nobody can answer it."""
@@ -546,246 +805,3 @@ class SignIns:
                 self._drop(pending.account_id)
         self._notes = {k: note for k, note in self._notes.items() if not self._is_old(note.written)}
         self._confirmed = {k: c for k, c in self._confirmed.items() if not self._is_old(c.written)}
-
-
-# Forms
-
-
-@dataclass(frozen=True, slots=True)
-class Input:
-    """One field as shown. ``value`` is only ever set for a field that is not secret."""
-
-    name: str
-    label_key: str
-    secret: bool
-    required: bool
-    saved: bool
-    value: str
-    error: str | None
-
-
-class _Entries:
-    """What the owner typed into the credentials form, joined with what is stored."""
-
-    def __init__(
-        self,
-        fields: tuple[Field, ...],
-        stored: Mapping[str, str],
-        typed: Mapping[str, str] | None = None,
-    ) -> None:
-        """``stored`` without the secrets that may not be used again."""
-        self._fields = fields
-        self._stored = stored
-        self._typed = typed
-        self.credentials: Credentials = {}
-        self.errors: dict[str, str] = {}
-        for item in fields if typed is not None else ():
-            self._read(item, (typed or {}).get(item.name, ""))
-
-    def _read(self, item: Field, text: str) -> None:
-        # A space may be part of a password, but not of a user name.
-        value = text if item.secret else text.strip()
-        if not value and item.secret:
-            value = self._stored.get(item.name, "")
-        if not value:
-            if item.required:
-                self.errors[item.name] = "connect.required"
-            return
-        if len(value) > _LONGEST_VALUE:
-            self.errors[item.name] = "connect.too_long"
-            return
-        if item.pattern is not None and not re.fullmatch(item.pattern, value):
-            self.errors[item.name] = "connect.invalid"
-            return
-        self.credentials[item.name] = value
-
-    def inputs(self) -> list[Input]:
-        """The fields to show. A secret is never part of them, whatever happened."""
-        shown = self._stored if self._typed is None else self._typed
-        return [
-            Input(
-                name=item.name,
-                label_key=item.label_key,
-                secret=item.secret,
-                required=item.required,
-                saved=item.secret and bool(self._stored.get(item.name)),
-                value="" if item.secret else shown.get(item.name, "")[:_LONGEST_VALUE],
-                error=self.errors.get(item.name),
-            )
-            for item in self._fields
-        ]
-
-
-def _reply(challenge: Challenge, text: str) -> Reply | None:
-    """The answer in the form the connector expects, or ``None`` if it cannot be one."""
-    if not text:
-        return None
-    if challenge.kind != "choice":
-        return text
-    # Choices are numbered in the form, so that nothing of the provider's comes back.
-    if not re.fullmatch("[0-9]+", text) or int(text) >= len(challenge.options):
-        return None
-    return challenge.options[int(text)][0]
-
-
-router = APIRouter(default_response_class=HTMLResponse)
-
-
-def _signins(request: Request) -> SignIns:
-    signins: SignIns = request.app.state.signins
-    return signins
-
-
-def _connector(request: Request, account: Account) -> Connector | None:
-    try:
-        connector: Connector = request.app.state.services.registry.get(account.connector)
-    except KeyError:
-        return None
-    return connector
-
-
-def _stored(request: Request, account: Account) -> Credentials | None:
-    """The credentials on record; ones that cannot be read are asked for again."""
-    try:
-        stored: Credentials | None = request.app.state.services.vault.load(
-            account.id, "credentials"
-        )
-    except VaultError:
-        return None
-    return stored
-
-
-def _usable(request: Request, account: Account, connector: Connector) -> Credentials:
-    """The stored values that the form may show or keep using."""
-    stored = _stored(request, account) or {}
-    if not _signins(request).needs_new_secrets(account):
-        return stored
-    secret = {item.name for item in connector.manifest.fields if item.secret}
-    return {name: value for name, value in stored.items() if name not in secret}
-
-
-async def _form(request: Request) -> dict[str, str]:
-    form = await request.form()
-    return {name: value for name, value in form.items() if isinstance(value, str)}
-
-
-def _page(
-    request: Request,
-    session: Admin,
-    account: Account,
-    connector: Connector | None,
-    entries: _Entries | None = None,
-) -> Response:
-    signins, owner = _signins(request), session.token_hash
-    pending = signins.pending(owner, account.id)
-    note = signins.note(owner, account.id)
-    hold = request.app.state.services.scheduler.held_until(account.id)
-    limit = signins.limit(account.id)
-    if entries is None and connector is not None:
-        entries = _Entries(connector.manifest.fields, _usable(request, account, connector))
-    return live_page(
-        request,
-        "account_signin.html",
-        is_busy(request, account.id),
-        status=422 if entries and entries.errors else 200,
-        account=account,
-        provider=provider_name(request, account.connector),
-        available=connector is not None,
-        challenge=pending.challenge if pending else None,
-        attempts_left=pending.attempts_left if pending and pending.failures else None,
-        step=pending.step if pending else signins.first_step(owner, account.id),
-        note=note.texts if note else (),
-        inputs=entries.inputs() if entries else [],
-        limit=limit,
-        limit_ends=whole_minute(limit.until) if limit else None,
-        hold_ends=whole_minute(hold) if hold else None,
-        confirmed=hold is not None and signins.is_confirmed(owner, account.id, hold),
-        risky=signins.is_risky(account.id),
-        longest_value=_LONGEST_VALUE,
-        longest_reply=_LONGEST_REPLY[pending.challenge.kind] if pending else 0,
-    )
-
-
-def _back(account_id: str) -> Response:
-    return RedirectResponse(f"/accounts/{account_id}/signin", 303)
-
-
-def _signed_in(request: Request, account_id: str) -> Response:
-    """Start a check, which is what the owner signed in for."""
-    started = request.app.state.services.scheduler.check_now(account_id, after_sign_in=True)
-    notice = "signed_in" if started else f"signed_in_only&about={account_id}"
-    return RedirectResponse(f"/?notice={notice}", 303)
-
-
-@router.get("/accounts/{account_id}/signin")
-async def sign_in_page(request: Request, account_id: str, session: Admin) -> Response:
-    """The credentials form, or the question the provider asked."""
-    account = find_account(request, account_id)
-    return _page(request, session, account, _connector(request, account))
-
-
-@router.post("/accounts/{account_id}/signin")
-async def start(request: Request, account_id: str, session: Admin) -> Response:
-    """Sign in with the credentials typed, and those kept."""
-    form = await _form(request)
-    account = find_account(request, account_id)
-    connector, signins = _connector(request, account), _signins(request)
-    owner = session.token_hash
-    if connector is None or not signins.may_start(owner, account.id, form.get("step", "")):
-        return _back(account.id)
-    fields = connector.manifest.fields
-    typed = {item.name: form.get(f"field_{item.name}", "") for item in fields}
-    entries = _Entries(fields, _usable(request, account, connector), typed)
-    if entries.errors:
-        return _page(request, session, account, connector, entries)
-    try:
-        done = await signins.start(
-            owner, account.id, entries.credentials, _stored(request, account)
-        )
-    except NotFoundError:
-        signins.forget_account(account.id)
-        raise HTTPException(404) from None
-    return _signed_in(request, account.id) if done else _back(account.id)
-
-
-@router.post("/accounts/{account_id}/signin/anyway")
-async def try_anyway(request: Request, account_id: str, session: Admin) -> Response:
-    """Show the credentials form although the provider refused us not long ago."""
-    account = find_account(request, account_id)
-    _signins(request).confirm(session.token_hash, account.id)
-    return _back(account.id)
-
-
-@router.post("/accounts/{account_id}/signin/answer")
-async def answer(request: Request, account_id: str, session: Admin) -> Response:
-    """Pass the owner's answer on to the provider."""
-    form = await _form(request)
-    account = find_account(request, account_id)
-    signins, owner = _signins(request), session.token_hash
-    if _connector(request, account) is None:
-        return _back(account.id)
-    may_send = signins.may_send(owner, account.id, form.get("step", ""))
-    pending = signins.pending(owner, account.id)
-    if not may_send or pending is None:
-        return _back(account.id)
-    text = form.get("reply", "").strip()
-    if len(text) > _LONGEST_REPLY[pending.challenge.kind]:
-        signins.refuse_answer(owner, account.id, "connect.answer_long")
-        return _back(account.id)
-    reply = _reply(pending.challenge, text)
-    if reply is None:
-        signins.refuse_answer(owner, account.id, "connect.answer_invalid")
-        return _back(account.id)
-    try:
-        done = await signins.answer(pending, reply)
-    except NotFoundError:
-        raise HTTPException(404) from None
-    return _signed_in(request, account.id) if done else _back(account.id)
-
-
-@router.post("/accounts/{account_id}/signin/restart")
-async def restart(request: Request, account_id: str, session: Admin) -> Response:
-    """Drop the question and go back to the credentials form."""
-    account = find_account(request, account_id)
-    _signins(request).restart(session.token_hash, account.id)
-    return _back(account.id)

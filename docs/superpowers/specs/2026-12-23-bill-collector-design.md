@@ -138,7 +138,8 @@ class Connector(Protocol):
     async def fetch(self, ctx: Context, session: Session) -> Snapshot
 ```
 
-- `Challenge` covers any step that needs a person: choosing an SMS target, typing a code, pasting a browser token.
+- `Challenge` covers any step that needs a person: choosing an SMS target, typing a code, pasting a browser token. One whose answer makes the provider send a code says so. A connector without credential fields starts with a challenge and makes no request for it.
+- The manifest also says whether the password is kept, whether bill IDs are unique across the addresses of an account, and whether an account is for one service of a login. A snapshot of such a connector names the service that was read and, if the provider tells them, the other billing accounts of the login. No two accounts may have the same service, and an account keeps the one of its first stored check.
 - `Context` supplies an HTTP client restricted to the manifest's hosts, a redacting logger, a clock, and `save_session()`, which stores rotated tokens immediately.
 - `Snapshot` contains locations, bills, balances and a completeness flag. A partial result is never presented as complete.
 - Errors have fixed categories: `invalid_credentials`, `action_required`, `rate_limited`, `blocked`, `provider_unavailable`, `format_changed`, and `login_limit`, which only the application sets.
@@ -156,9 +157,10 @@ Connectors ship inside the project and are added by pull request. Installing thi
 - A sign-in that meets an unavailable provider is retried like any temporary failure, so during an outage of the sign-in the password is sent up to four times in one morning.
 - "Check now" is available with a 15-minute cooldown per account. The check after a guided sign-in follows the same cooldown, unless the last check failed because a sign-in was needed.
 - While the 6-hour pause of a refusal holds, "Check now" sends nothing and offers "Check anyway", which starts one check if the pause is still the one the page showed. The cooldown and the sign-in limit apply to it.
-- Sending the password is limited to 3 times in 15 minutes and 8 times in 24 hours per account, whether a guided sign-in or a check does it. The count is kept in memory, so a restart forgets it. A check that would exceed it sends nothing, fails as `login_limit` (which only the application sets), leaves the account state as it was, and starts neither the 15-minute cooldown nor the 6-hour pause. It is delayed, not dropped: it runs as soon as the limit allows, or once a session has been saved since, without using up a retry, unless a check of the same day has succeeded, and not within 15 minutes of the last attempt. While the limit holds and no session has been saved since, "Check now" and "Check anyway" do not start a check and name the time; the check after a guided sign-in always may. Runs dated ahead, left by a clock that was set back, start no checks and end no pause. A pause after a refusal, a paused account and a switched-off provider still hold it back. If the provider refuses a guided sign-in as `rate_limited` or `blocked`, the 6-hour pause applies to automatic contact, and another sign-in in that time needs an explicit confirmation.
+- Sending the password is limited to 3 times in 15 minutes and 8 times in 24 hours per account, whether a guided sign-in or a check does it. The count is kept in the database, so a restart does not forget it. The time of an attempt is never changed: while it is later than the clock, which was wrong then or before, the attempt counts from when it was first seen like that, and afterwards from its own time again. So if the clock was up to a day ahead when a password was sent, the wait can last up to 48 hours. A check that would exceed it sends nothing, fails as `login_limit` (which only the application sets), leaves the account state as it was, and starts neither the 15-minute cooldown nor the 6-hour pause. It is delayed, not dropped: it runs as soon as the limit allows, or once a session has been saved since, without using up a retry, unless a check of the same day has succeeded, and not within 15 minutes of the last attempt. While the limit holds and no session has been saved since, "Check now" and "Check anyway" do not start a check and name the time; the check after a guided sign-in always may. Runs dated ahead, left by a clock that was set back, start no checks and end no pause. A pause after a refusal, a paused account and a switched-off provider still hold it back. If the provider refuses a guided sign-in as `rate_limited` or `blocked`, the 6-hour pause applies to automatic contact, and another sign-in in that time needs an explicit confirmation.
 - One operation at a time per account, one process per database, enforced by a lock.
-- **Session keep-alive is a separate, lightweight job**, used only by connectors that declare it. Vodafone may need it more often than daily.
+- **Session keep-alive is a separate, lightweight job**, used only by connectors that declare it. Vodafone declares 30 minutes. A renewal that meets an outage is tried again after 5 minutes, doubling up to the interval. A refused one pauses the account, as only the owner can sign in again.
+- A connector that needs the owner to sign in, such as Digi or Vodafone, is never signed in by a check, so no check can make a provider send a code.
 
 ### 3.6 Credentials and security
 
@@ -169,9 +171,10 @@ Connectors ship inside the project and are added by pull request. Installing thi
 - A CLI command rotates the key. Losing it means re-entering credentials; bill history survives.
 - A CLI command restores a backup while the application is stopped. It judges a copy of the file before changing anything, keeps the replaced database, ends every web session and never changes a key. A file that holds a trigger, a view, a virtual table, or a table or index that the application does not create at its revision is refused before any of it runs, also a kept database or a copy made before an upgrade. A backup that the key in use does not open is refused; `--without-passwords` restores one whose key is gone, leaving out the saved provider passwords and sessions; with the system keychain, that database gets an identity and a key entry of its own.
 - Secrets are write-only in the UI and API: they can be replaced or deleted, never displayed.
-- Remembering a password is optional for Digi, and unnecessary for Vodafone.
+- The Digi password is used for the sign-in and not stored; the Vodafone password is never asked for.
+- The notes of which service an account reads and which others a login has hold billing account numbers and are not encrypted, like the bills.
 
-**Limits, to be stated in the docs:** someone who controls the running machine can obtain the key. Bills and addresses are not encrypted by the app, so disk encryption and protected backups are recommended.
+**Limits, to be stated in the docs:** the Vodafone tokens give access to the whole Vodafone account. Someone who controls the running machine can obtain the key. Bills and addresses are not encrypted by the app, so disk encryption and protected backups are recommended.
 
 **Application**
 
@@ -237,7 +240,7 @@ None of these interfaces is an official public API. All can change without notic
 - **Sign-in**: `GetToken` with email and password returns a token and its lifetime. When it expires, the connector signs in again. A lifetime is never trusted for more than a day.
 - **Data**: `ConsumptionLocationsAssociatedV2` for locations, `InvoicesListV4` per location for bills, `OnlinePaymentsListV2` for outstanding documents and balances.
 - **Status**: outstanding documents are matched to bills by document ID. The reference code treats a bill absent from that list as paid. We do so only when the outstanding call succeeded and was read in full, and only for a bill issued more than three days ago; this is the one connector-level exception to "absence does not mean paid", reported as an explicit remaining amount of 0. Discovery supports the rule only weakly. A document for which there is no bill goes to the address with the lowest ID among those with its payment code, so with a shared code it may show at the wrong one until its bill appears. A document with a balance above 0 that fits no address makes the report incomplete; one of 0 or a credit hides no debt and is ignored.
-- **Not yet confirmed**: how the reply looks when nothing is unpaid, and several addresses. A reply without its list is an error, never "nothing owed".
+- **Not yet confirmed**: several addresses. A paid bill has been seen to turn to paid. A reply without its list is an error, never "nothing owed".
 - **Risks**: the site is behind Imperva bot protection. The service answered an anonymous request, but a real login may behave differently.
 - **Person needed**: only if the password changes.
 
@@ -253,22 +256,25 @@ None of these interfaces is an official public API. All can change without notic
 
 ### 4.3 Digi
 
-- **Source**: server-rendered pages at `www.digi.ro/my-account/invoices`, plus a detail request per bill. There is no JSON API. **[unverified]**
-- **Sign-in**: guided, in the dashboard: email and password, choose the SMS target, type the code, and confirm an address if asked. The connector then keeps the session cookies.
-- **Data**: address, bill ID, issue and due dates and amount from the list; total, remaining amount and status from the details.
-- **Status**: from the remaining amount. Details are fetched for new bills and every bill not yet known to be paid, not just the latest few.
-- **Session**: one project reports about 90 days. When it ends, the account becomes `action_required`; the connector never triggers an SMS by itself.
-- **Risks**: HTML changes, and reCAPTCHA is present on the login page. If Digi demands a captcha, guided sign-in will not work and importing a browser session is the fallback.
-- **Person needed**: roughly every three months.
+- **Source**: server-rendered pages at `www.digi.ro/my-account/invoices`, plus a detail request per bill. There is no JSON API for the bills. Confirmed with one account on 2026-12-25; see `docs/discovery/digi.md`.
+- **Sign-in**: guided, in the dashboard: email and password, choose where the code goes (SMS or email), type the code, and choose an address if asked. The connector keeps the session cookies, not the password.
+- **Data**: address, bill ID, issue and due dates and amount from the list; number, total, remaining amount and status from the details. At most 40 requests a check; an address whose current bills were not all read is left out and the check is partial.
+- **Status**: every current bill from its details. A bill under the paid ones is paid; the newest three of them, and any that the layout of the page does not prove to be paid, are compared with their details.
+- **Session**: one cookie lives for 90 days. When the session ends, the account becomes `action_required`; the connector never makes Digi send a code by itself.
+- **Not yet confirmed**: an unpaid bill (its form is known from an open-source project only), the due date's form, codes by email and several addresses.
+- **Risks**: HTML changes, and an invisible reCAPTCHA is on the login page. A captcha that is asked for is `blocked`.
+- **Person needed**: about every three months.
 
 ### 4.4 Vodafone Romania
 
-- **Source**: the JSON API behind `vodafone.ro/ecare`, at `authprime.vodafone.ro`. **[unverified]**
-- **Sign-in**: the web login uses reCAPTCHA, so the owner signs in with a normal browser and pastes the session tokens into the dashboard, following instructions there. No password is stored.
-- **Tokens**: each refresh replaces both tokens. The new pair is saved before any other request; losing it means signing in again. The browser session must not be used afterwards, as both would compete for the same tokens.
-- **Data**: `/dxl-identity-selector/contact-roles` and `/userinfo` for billing accounts; `/dxl-ebill/api/customerBill` per billing account for number, dates, amount due, amount left and payment status.
-- **Status**: from `leftToPay`, cross-checked with `paymentStatus`.
-- **Risks**: the refresh token's lifetime is unknown. The reference project refreshes every 30 minutes; discovery measures how rarely we can do so. The owner's machine is always on, so frequent refreshes are acceptable; other users are warned that a sleeping machine may lose the session. The site is behind Imperva.
+- **Source**: the JSON API behind `vodafone.ro`, at `authprime.vodafone.ro`. Confirmed with one login with two services on 2026-12-25 and 2026-12-28; see `docs/discovery/vodafone.md`.
+- **Sign-in**: the owner signs in with a normal browser and pastes the two session tokens into the dashboard, following instructions there. No password is asked for.
+- **One service for each sign-in**: Vodafone remembers the selected service for each session and answers for that one only. So each billing account is an account of its own here, with its own sign-in, and the connector never selects a service. A session that answers for another billing account than at its sign-in is `action_required`. A billing account of the login that no account reads is named to the owner.
+- **Tokens**: each renewal replaces both tokens. The new pair is saved before any other request; losing it means signing in again. The browser must not use the session afterwards, as both would compete for the same tokens.
+- **Data**: `userinfo` for the selected billing account, `contact-roles` for the others, `customerBill` for the bills and the balance.
+- **What is owed**: the balance of the billing account, counted from the newest bill back. `leftToPay` and `paymentStatus` do not say whether a bill is paid. The balance may not yet include a bill of the last 3 days, so such a bill is counted with and without, and only what comes out the same is known. More than 10 such bills in one answer is `format_changed`. Without any bill the check is partial, as nothing says what is owed.
+- **Not yet confirmed**: an account with nothing owed, with a credit or without bills, whether the balance does lag, and pauses between renewals of more than 8 hours.
+- **Risks**: the lifetime of the refresh token is unknown. The app renews every 30 minutes; users are warned that a sleeping machine may lose the session.
 - **Person needed**: at setup, and whenever the session is lost.
 
 ### 4.5 Telekom Romania Mobile
@@ -331,13 +337,13 @@ Tests run only against our own instance with simulated providers. **Provider sys
 
 - Core rules: unit and property-based tests for money, dates, status and totals.
 - Connectors: a shared contract test suite against a simulated provider, including expired sessions, malformed pages and partial failures.
-- Both real providers together through the whole application (pages, scheduler, database, HTTP host restrictions, a clock of its own), with only the network replaced by invented replies: `tests/test_real_providers.py`.
+- The real providers together through the whole application (pages, scheduler, keep-alive, database, HTTP host restrictions, a clock of its own), with only the network replaced by invented replies: `tests/test_real_providers.py`.
 - A `capture` command records an owner's responses locally and redacts them by allowlist. A person reviews every fixture before it is committed.
 - Live checks are manual, opt-in and never in CI.
 
 ## 8. Milestones
 
-Each ends with the section 6 review.
+Each ends with the section 6 review. By the owner's decision of 2026-12-25, M4 is built before M3.
 
 | Milestone | Delivers |
 |---|---|

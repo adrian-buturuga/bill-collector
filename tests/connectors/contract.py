@@ -97,11 +97,18 @@ def blocked_page(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, html="<html><body>Incapsula incident</body></html>")
 
 
+def captcha_page(request: httpx.Request) -> httpx.Response:
+    """A page that nobody expects and that asks for a captcha."""
+    page = "<html><body><form><div class='g-recaptcha'></div></form></body></html>"
+    return httpx.Response(200, html=page)
+
+
 FAILURES = [
     pytest.param(rate_limited, ErrorCategory.RATE_LIMITED, id="429"),
     pytest.param(server_error, ErrorCategory.PROVIDER_UNAVAILABLE, id="5xx"),
     pytest.param(unexpected_page, ErrorCategory.FORMAT_CHANGED, id="unexpected page"),
     pytest.param(empty_object, ErrorCategory.FORMAT_CHANGED, id="empty object"),
+    pytest.param(captcha_page, ErrorCategory.BLOCKED, id="captcha page"),
 ]
 
 
@@ -144,6 +151,8 @@ class ConnectorContract:
     """Set to ``False`` if no response to a fetch replaces a token."""
     refresh_rotates_tokens = True
     """Set to ``False`` if a refresh extends the session without replacing a token."""
+    optional_fetch_requests: frozenset[int] = frozenset()
+    """The requests of a fetch, counted from 1, that a complete snapshot does without."""
 
     def connector(self) -> Connector:
         raise NotImplementedError
@@ -202,6 +211,29 @@ class ConnectorContract:
         snapshot = self._fetch(harness, session)
         assert snapshot.complete
         assert any(location.bills for location in snapshot.locations)
+        if harness.connector.manifest.unique_locations:
+            # One account of the provider, named, and no location of another.
+            assert snapshot.service is not None
+            assert {item.provider_location_id for item in snapshot.locations} <= {snapshot.service}
+
+    def test_a_choice_that_sends_a_code_says_so(self) -> None:
+        harness = self._harness()
+        connector, answer = harness.connector, harness.connector.answer
+
+        async def watched(ctx: Context, challenge: Challenge, reply: str) -> Session | Challenge:
+            result = await answer(ctx, challenge, reply)
+            if challenge.kind == "choice" and isinstance(result, Challenge):
+                assert result.kind != "code" or challenge.sends_code, "sends_code is missing"
+            return result
+
+        setattr(connector, "answer", watched)  # noqa: B010
+        harness.run(lambda ctx: self.sign_in(connector, ctx, self.credentials()))
+
+    def test_a_sign_in_without_fields_starts_without_a_request(self) -> None:
+        harness = self._harness()
+        if not harness.connector.manifest.fields:
+            question = harness.run(lambda ctx: harness.connector.login(ctx, {}))
+            assert isinstance(question, Challenge) and harness.requests == []
 
     def test_wrong_password(self) -> None:
         harness = self._harness()
@@ -261,7 +293,8 @@ class ConnectorContract:
             except (ConnectorError, SessionExpired) as error:
                 assert expected(error), f"request {position} of the fetch"
             else:
-                assert not snapshot.complete, f"request {position} of the fetch"
+                may = position in self.optional_fetch_requests
+                assert may or not snapshot.complete, f"request {position} of the fetch"
                 damaged = [item for item in snapshot.locations if item not in whole.locations]
                 assert not damaged, f"request {position} of the fetch: locations read in part"
 

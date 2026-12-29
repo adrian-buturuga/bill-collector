@@ -232,7 +232,8 @@ def _lags(
 
 
 def _covers(balance: Money, bill: BillFacts) -> bool:
-    return bill.total is None or bill.total.currency == balance.currency
+    """Whether a balance can be taken to include an unknown bill: not one without a total."""
+    return bill.total is not None and bill.total.currency == balance.currency
 
 
 def _stand_in(
@@ -273,7 +274,8 @@ def location_breakdown(
 
     The bills are the source, unless one is unknown or there are none at all; then the
     balance, if there is one, replaces the bills in its currency and counts as outstanding.
-    It never replaces a larger known debt.
+    It never replaces a larger known debt. It still counts beside an unknown bill that has no
+    total, but the total is then incomplete: nothing shows that the balance includes that bill.
 
     ``kept_bills`` are the provider's IDs of the bills whose remaining amount, and
     ``balance_is_kept`` says that the balance, is from an earlier report because the latest one

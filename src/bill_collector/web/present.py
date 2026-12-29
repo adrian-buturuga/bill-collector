@@ -280,13 +280,14 @@ def reasons(
     switched_off: Set[str],
     limited: Mapping[str, str],
     held: Set[str],
+    missing: Iterable[str],
 ) -> list[Reason]:
     """Why the totals may not be the whole truth, in words.
 
     ``next_check`` tells when an account is checked next, or ``None`` if it waits for its owner.
     ``switched_off`` holds the accounts whose provider is not offered, and ``held`` those whose
     provider is being left alone. ``limited`` says why for each account that was not checked
-    because of the login limit.
+    because of the login limit. ``missing`` says which services of a login no account has.
     """
     accounts = _accounts(view)
     off = [account for account in accounts if account.id in switched_off]
@@ -319,6 +320,7 @@ def reasons(
     if waiting:
         last.append(t("reason.not_checked_yet", accounts=_names(waiting)))
     return first + [
+        *(Reason(text, "/accounts") for text in missing),
         *(Reason(text) for text in found),
         *(reason for _, reason in owners),
         *(Reason(text) for text in last),

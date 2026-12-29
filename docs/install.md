@@ -59,7 +59,7 @@ You see a list of installed packages. The exact versions are fixed, and each dow
 
 ### The encryption key
 
-Bill Collector encrypts your saved provider passwords with a key.
+Bill Collector encrypts your saved provider passwords and sign-ins with a key.
 
 **Windows:** do nothing. The key is kept in the Windows Credential Manager.
 
@@ -80,8 +80,8 @@ the desktop's keyring. If there is none, the program says so and you use the key
 
 ## 4. Turn on the invented provider, if you want to try first
 
-PPC and Engie are offered without any setting. To try the program without a real account, also
-turn on the invented provider. Otherwise go on with step 5.
+PPC, Engie, Digi and Vodafone are offered without any setting. To try the program without a
+real account, also turn on the invented provider. Otherwise go on with step 5.
 
 Windows:
 
@@ -127,11 +127,17 @@ Leave this window open. The program runs only while it is open.
 3. Choose **Create administrator**. You see the sign-in page.
 4. Type your new password and choose **Sign in**. You see the overview.
 5. Choose **Add a household**. Type a name, for example `Home`, and choose **Add a household**.
-6. Before you add a real account, read
-   [Connect PPC or Engie](connectors.md#connect-ppc-or-engie): what the program does with your
-   password, and how often it uses it. Then, under **Add an account**, choose **PPC Energie** or
-   **Engie Romania**, your household and a name. Choose **Add and sign in**.
-7. Type the email address and password of your account at that provider. Choose **Sign in**.
+6. Before you add a real account, read its part of [Providers](connectors.md): what you need,
+   what the program keeps, and how often it uses it. Then, under **Add an account**, choose the
+   provider, your household and a name. Choose **Add and sign in**.
+7. Sign in. Each provider asks for something else:
+
+    - [PPC or Engie](connectors.md#connect-ppc-or-engie): the email address and password of your
+      account there.
+    - [Digi](connectors.md#connect-digi): email address and password, then a code that Digi
+      sends by text message or email.
+    - [Vodafone](connectors.md#connect-vodafone): a text that you copy from your browser. Each
+      service, such as phone and TV, needs an account of its own.
 
 You see that the sign-in worked and a check was started. The **Overview** then shows your bills.
 
@@ -145,6 +151,10 @@ Press **Ctrl+C** in the terminal. You see `Stopping.` and then `Stopped.`
 
 Start it again with step 5. Your data is still there.
 
+**With a Vodafone account:** it stays signed in only while the program runs. If the computer is
+off or asleep, or the program is stopped, for long, you may have to sign in to Vodafone again.
+See [Staying connected](connectors.md#staying-connected).
+
 ## Update to a newer version
 
 Your accounts, bills and settings stay: they are not in the program's folder.
@@ -156,6 +166,9 @@ Your accounts, bills and settings stay: they are not in the program's folder.
     ```sh
     uv run --locked --no-dev bill-collector backup --out "$HOME/bill-collector-2026-01-31.db"
     ```
+
+    In the Windows Command Prompt (`cmd`), which does not know `$HOME`, write `%USERPROFILE%`
+    in its place. There, changing to a folder on another drive takes `cd /d`.
 
     You see `The backup is in ...`. The file holds your bills and addresses **not encrypted**.
     Keep it private.
@@ -169,6 +182,9 @@ Your accounts, bills and settings stay: they are not in the program's folder.
     ```
 
     You see a list of changed files, or `Already up to date.`
+
+    If the next step says that bill-collector is already running, the old version still runs in
+    another window. Stop it there first.
 
     Without Git: download the ZIP again as in [step 1](#1-get-the-files), unzip it to a **new**
     folder and open a terminal there.
@@ -211,7 +227,7 @@ Set these as environment variables before you start the program.
 | `BILL_COLLECTOR_KEY_FILE` | Path of the key file | none: system keychain |
 | `BILL_COLLECTOR_WINDOW_START`, `_END` | Time of the daily check | `06:00`, `09:00` |
 | `BILL_COLLECTOR_ENABLE_SIMULATED` | Offer the invented providers | `false` |
-| `BILL_COLLECTOR_PROVIDERS` | Real providers to offer: `ppc`, `engie` | all of them |
+| `BILL_COLLECTOR_PROVIDERS` | Real providers to offer: `ppc`, `engie`, `digi`, `vodafone` | all of them |
 
 `BILL_COLLECTOR_PROVIDERS` takes names with commas between them, such as `ppc,engie`. Left
 unset, it means all real providers. The word `none` means none. A name that is not known stops

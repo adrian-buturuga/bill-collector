@@ -4,6 +4,7 @@ Calls are synchronous and short. Writes take SQLite's write lock up front, so wh
 method reads inside its transaction cannot change before it writes.
 """
 
+import json
 import logging
 import os
 import re
@@ -64,6 +65,7 @@ from bill_collector.storage.tables import (
     check_run,
     household,
     location,
+    login_attempt,
     require_aware,
     secret,
     web_session,
@@ -108,6 +110,20 @@ class NotFoundError(LookupError):
 
 class DuplicateIdError(ValueError):
     """A snapshot names the same location, or the same bill of one location, twice."""
+
+
+class LocationRefusedError(Exception):
+    """A report is for a service that the account may not have; nothing of it was stored.
+
+    ``changed`` says that the account is bound to another one, and ``holder`` names another
+    account of the connector that is bound to the one reported.
+    """
+
+    def __init__(self, *, changed: bool, holder: str | None) -> None:
+        """Say which of the two, or both."""
+        super().__init__()
+        self.changed = changed
+        self.holder = holder
 
 
 class HouseholdInUseError(ValueError):
@@ -234,6 +250,15 @@ class CheckRun:
 
 
 @dataclass(frozen=True, slots=True)
+class LoginAttempt:
+    """One password sent to a provider."""
+
+    at: datetime
+    failed: bool
+    seen_ahead_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SecretRecord:
     """An encrypted secret as stored; this layer never sees what is inside."""
 
@@ -251,6 +276,18 @@ class WebSession:
     csrf_token: str = field(repr=False)
     created_at: datetime
     last_seen_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Stopped:
+    """Why the latest check or renewal of an account stopped.
+
+    Fixed keys and the ID of another account only, never anything a provider wrote.
+    """
+
+    category: str
+    detail: str
+    holder: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +316,11 @@ class Records:
     full_reports: dict[str, datetime]
     # The same if a later run that is open or was interrupted did not count against it.
     held_reports: dict[str, datetime]
+    # By account: why it stopped, the other billing accounts its login was last said to have,
+    # and the services it is bound to.
+    stopped: dict[str, Stopped] = field(repr=False)
+    other_accounts: dict[str, tuple[str, ...]] = field(repr=False)
+    bindings: dict[str, frozenset[str]] = field(repr=False)
 
 
 def _new_id() -> str:
@@ -425,6 +467,9 @@ def _read_records(connection: Connection) -> Records:
         ),
         full_reports=_full_reports(connection, succeeded),
         held_reports=_full_reports(connection, succeeded, unfinished_count=False),
+        stopped=_notes(connection, _stopped_key, _stopped),
+        other_accounts=_notes(connection, _others_key, _numbers),
+        bindings=_bindings(connection),
     )
 
 
@@ -648,6 +693,117 @@ def _move_bill(
     connection.execute(update(bill).where(bill.c.id == kept["id"]).values(location_id=target))
 
 
+def _renewal_key(account_id: str) -> str:
+    """The name in the meta table of the note about renewing this account's session."""
+    return f"renewal:{account_id}"
+
+
+def _stopped_key(account_id: str) -> str:
+    return f"stopped:{account_id}"
+
+
+def _others_key(account_id: str) -> str:
+    return f"others:{account_id}"
+
+
+def _service_key(account_id: str) -> str:
+    return f"service:{account_id}"
+
+
+# A provider's ID of one account, as it is kept in a note.
+_SERVICE_ID = re.compile(r"[0-9]{1,32}")
+
+
+def is_service_id(value: object) -> bool:
+    """Whether this can be kept as a provider's ID of an account."""
+    return isinstance(value, str) and _SERVICE_ID.fullmatch(value) is not None
+
+
+def _decoded(value: bytes) -> Any:
+    """What a note holds, or ``None`` if it cannot be read."""
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _stopped(value: bytes) -> Stopped | None:
+    note = _decoded(value)
+    if not isinstance(note, dict):
+        return None
+    category, detail, holder = note.get("category"), note.get("detail"), note.get("holder")
+    if not isinstance(category, str) or not isinstance(detail, str):
+        return None
+    return Stopped(category, detail, holder if isinstance(holder, str) else None)
+
+
+def _numbers(value: bytes) -> tuple[str, ...] | None:
+    note = _decoded(value)
+    if not isinstance(note, list) or not all(map(is_service_id, note)):
+        return None
+    return tuple(note)
+
+
+def _service(value: bytes) -> str | None:
+    note = _decoded(value)
+    return note if is_service_id(note) else None
+
+
+def _notes[T](
+    connection: Connection, key: Callable[[str], str], read: Callable[[bytes], T | None]
+) -> dict[str, T]:
+    """The readable notes of one kind, by account."""
+    prefix = key("")
+    query = select(meta_table).where(meta_table.c.key.startswith(prefix))
+    found = {
+        row["key"].removeprefix(prefix): read(row["value"])
+        for row in connection.execute(query).mappings()
+    }
+    return {account_id: note for account_id, note in found.items() if note is not None}
+
+
+def _note_stop(connection: Connection, account_id: str, stopped: Stopped | None) -> None:
+    """Keep why an account stopped, or forget it."""
+    key = _stopped_key(account_id)
+    if stopped is None:
+        connection.execute(delete(meta_table).where(meta_table.c.key == key))
+        return
+    note = {"category": stopped.category, "detail": stopped.detail, "holder": stopped.holder}
+    _upsert_meta(connection, key, json.dumps(note).encode())
+
+
+def _bindings(connection: Connection) -> dict[str, frozenset[str]]:
+    """The services each account is bound to: the one noted, or else its stored locations."""
+    found: defaultdict[str, set[str]] = defaultdict(set)
+    query = select(location.c.account_id, location.c.provider_location_id)
+    for account_id, number in connection.execute(query):
+        found[account_id].add(number)
+    noted = _notes(connection, _service_key, _service)
+    stored = {account_id: frozenset(numbers) for account_id, numbers in found.items()}
+    return stored | {account_id: frozenset({number}) for account_id, number in noted.items()}
+
+
+def _bind(connection: Connection, account_id: str, service: str) -> None:
+    """Bind an account to the service it reported, or raise :class:`LocationRefusedError`."""
+    connector = select(account.c.connector).where(account.c.id == account_id).scalar_subquery()
+    others = select(account.c.id).where(
+        account.c.connector == connector, account.c.id != account_id
+    )
+    bindings = _bindings(connection)
+    holder = next(
+        (
+            other
+            for other in connection.execute(others.order_by(account.c.id)).scalars()
+            if service in bindings.get(other, ())
+        ),
+        None,
+    )
+    changed = service not in bindings.get(account_id, (service,))
+    if changed or holder is not None:
+        raise LocationRefusedError(changed=changed, holder=holder)
+    _upsert_meta(connection, _service_key(account_id), json.dumps(service).encode())
+
+
 def _upsert_secret(connection: Connection, record: SecretRecord) -> None:
     _require(connection, account, record.account_id)
     changed = {"sealed": record.sealed, "updated_at": record.updated_at}
@@ -768,12 +924,19 @@ class Repo:
         """Delete an account with its secrets, locations, bills and runs."""
         with self._writer.begin() as connection:
             connection.execute(delete(account).where(account.c.id == account_id))
+            names = (_renewal_key, _stopped_key, _others_key, _service_key)
+            keys = [key(account_id) for key in names]
+            connection.execute(delete(meta_table).where(meta_table.c.key.in_(keys)))
 
-    def set_state(self, account_id: str, state: AccountState) -> None:
-        """Change the state of an account."""
+    def set_state(
+        self, account_id: str, state: AccountState, *, stopped: Stopped | None = None
+    ) -> None:
+        """Change the state of an account, and keep why it stopped, if that is given."""
         statement = update(account).where(account.c.id == account_id).values(state=state)
         with self._writer.begin() as connection:
             _change_one(connection, statement, "account")
+            if stopped is not None:
+                _note_stop(connection, account_id, stopped)
 
     def begin_sign_in(
         self, account_id: str, now: datetime, *, state: AccountState | None = None
@@ -807,12 +970,21 @@ class Repo:
         now: datetime,
         *,
         unique_bill_ids: bool = False,
+        unique_locations: bool = False,
+        service: str | None = None,
+        other_accounts: Sequence[str] | None = None,
     ) -> None:
         """Store what a provider reported, all or nothing.
 
         Locations and bills that are not reported keep their last state, and so do the
         balance, amounts and dates that a report leaves out. With ``unique_bill_ids`` a bill
         named at a location and no longer at the one where it is stored moves there.
+
+        With ``unique_locations`` the report is for the one ``service``, which it must name,
+        and the account is bound to it. Nothing is stored, and :class:`LocationRefusedError`
+        raised, if the account is bound to another one or another account of the connector to
+        this one. ``other_accounts`` are then remembered, unless they are ``None``: the
+        provider did not tell.
         """
         require_aware(now)
         _require_unique((item.provider_location_id for item in items), "location")
@@ -820,6 +992,13 @@ class Repo:
             _require_unique((facts.provider_bill_id for facts in item.bills), "bill")
         with self._writer.begin() as connection:
             _require(connection, account, account_id)
+            if unique_locations:
+                if service is None:
+                    raise ValueError("a report without the service it was read for")
+                _bind(connection, account_id, service)
+                if other_accounts is not None:
+                    value = json.dumps(list(other_accounts)).encode()
+                    _upsert_meta(connection, _others_key(account_id), value)
             placed = [(_upsert_location(connection, account_id, item, now), item) for item in items]
             if unique_bill_ids:
                 _move_bills(connection, account_id, placed)
@@ -891,8 +1070,14 @@ class Repo:
         now: datetime,
         *,
         state: AccountState | None = None,
+        stopped: Stopped | None = None,
+        keep_stopped: bool = False,
     ) -> None:
-        """Close an open run and, in the same transaction, set the state of its account."""
+        """Close an open run and, in the same transaction, set the state of its account.
+
+        ``stopped`` replaces why the account stopped, ``None`` included; an interrupted run
+        says nothing about that, and with ``keep_stopped`` neither does this one.
+        """
         require_aware(now)
         if outcome is RunOutcome.RUNNING:
             raise ValueError("a finished run cannot be running")
@@ -901,15 +1086,17 @@ class Repo:
             .where(check_run.c.id == run_id, check_run.c.finished_at.is_(None))
             .values(finished_at=now, outcome=outcome, category=category, bills=bills)
         )
+        owner = select(check_run.c.account_id).where(check_run.c.id == run_id)
         with self._writer.begin() as connection:
             _change_one(connection, statement, "open run")
             if state is not None:
-                owner = select(check_run.c.account_id).where(check_run.c.id == run_id)
                 connection.execute(
                     update(account)
                     .where(account.c.id == owner.scalar_subquery())
                     .values(state=state)
                 )
+            if outcome is not RunOutcome.INTERRUPTED and not keep_stopped:
+                _note_stop(connection, connection.execute(owner).scalar_one(), stopped)
 
     def interrupt_open_runs(self, now: datetime) -> int:
         """Close runs left open by a stopped process and return how many there were."""
@@ -934,7 +1121,87 @@ class Repo:
             CheckRun(**{**row, "outcome": RunOutcome(row["outcome"])}) for row in self._rows(query)
         ]
 
+    # Sign-ins
+
+    def add_login_attempt(self, account_id: str, now: datetime, *, older_than: datetime) -> None:
+        """Add one, and delete those of the account made at ``older_than`` or before."""
+        require_aware(now)
+        with self._writer.begin() as connection:
+            _require(connection, account, account_id)
+            old = and_(login_attempt.c.account_id == account_id, login_attempt.c.at <= older_than)
+            connection.execute(delete(login_attempt).where(old))
+            connection.execute(
+                insert(login_attempt).values(account_id=account_id, at=now, failed=False)
+            )
+
+    def list_login_attempts(self, account_id: str) -> list[LoginAttempt]:
+        """Those of an account, in the order in which they were made."""
+        query = (
+            select(login_attempt.c.at, login_attempt.c.failed, login_attempt.c.seen_ahead_at)
+            .where(login_attempt.c.account_id == account_id)
+            .order_by(login_attempt.c.id)
+        )
+        return [LoginAttempt(**row) for row in self._rows(query)]
+
+    def see_login_attempts_ahead(self, now: datetime) -> None:
+        """Note ``now`` on those later than it that have no note, or a later one.
+
+        Those no longer later than ``now`` lose their note.
+        """
+        seen = login_attempt.c.seen_ahead_at
+        statement = (
+            update(login_attempt)
+            .where(login_attempt.c.at > now, or_(seen.is_(None), seen > now))
+            .values(seen_ahead_at=now)
+        )
+        caught_up = (
+            update(login_attempt)
+            .where(login_attempt.c.at <= now, seen.is_not(None))
+            .values(seen_ahead_at=None)
+        )
+        with self._writer.begin() as connection:
+            connection.execute(statement)
+            connection.execute(caught_up)
+
+    def fail_last_login_attempt(self, account_id: str) -> None:
+        """Mark the last one made for an account as failed, if there is one."""
+        last = select(func.max(login_attempt.c.id)).where(login_attempt.c.account_id == account_id)
+        statement = (
+            update(login_attempt)
+            .where(login_attempt.c.id == last.scalar_subquery())
+            .values(failed=True)
+        )
+        with self._writer.begin() as connection:
+            connection.execute(statement)
+
+    def clear_login_failures(self, account_id: str) -> None:
+        """Mark none of an account as failed."""
+        statement = (
+            update(login_attempt)
+            .where(login_attempt.c.account_id == account_id)
+            .values(failed=False)
+        )
+        with self._writer.begin() as connection:
+            connection.execute(statement)
+
+    def delete_login_attempts(self, account_id: str) -> None:
+        """Forget those of an account."""
+        statement = delete(login_attempt).where(login_attempt.c.account_id == account_id)
+        with self._writer.begin() as connection:
+            connection.execute(statement)
+
     # Secrets and meta
+
+    def save_renewal(self, account_id: str, note: bytes) -> None:
+        """Keep what is to be known about the latest renewal of the session of an account."""
+        with self._writer.begin() as connection:
+            _require(connection, account, account_id)
+            _upsert_meta(connection, _renewal_key(account_id), note)
+
+    def load_renewal(self, account_id: str) -> bytes | None:
+        """What was last kept about a renewal, if anything."""
+        with self._engine.connect() as connection:
+            return _meta_value(connection, _renewal_key(account_id))
 
     def put_secret(self, account_id: str, kind: SecretKind, sealed: bytes, now: datetime) -> None:
         """Store or replace one encrypted secret."""
@@ -962,11 +1229,15 @@ class Repo:
     def save_sign_in(
         self, account_id: str, sealed: Mapping[SecretKind, bytes], now: datetime
     ) -> None:
-        """Store the secrets of a sign-in and set the account to ``new``, all or nothing."""
+        """Store the secrets of a sign-in and set the account to ``new``, all or nothing.
+
+        Why the account stopped before is forgotten.
+        """
         require_aware(now)
         statement = update(account).where(account.c.id == account_id).values(state=AccountState.NEW)
         with self._writer.begin() as connection:
             _change_one(connection, statement, "account")
+            _note_stop(connection, account_id, None)
             for kind, value in sealed.items():
                 _upsert_secret(connection, SecretRecord(account_id, kind, value, now))
 

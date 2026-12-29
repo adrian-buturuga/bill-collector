@@ -4,8 +4,8 @@ There are two things to keep safe, **apart from each other**:
 
 | What | Holds | If lost |
 | --- | --- | --- |
-| The database | bills, addresses, saved passwords (encrypted) | your history is gone |
-| The key | opens the saved passwords | you sign in to the providers again; bills stay |
+| The database | bills, addresses, saved passwords and sign-in sessions (encrypted) | your history is gone |
+| The key | opens the saved passwords and sessions | you sign in to the providers again; bills stay |
 
 A backup holds your bills and addresses **not encrypted**. Keep it private.
 
@@ -108,6 +108,9 @@ the password from the backup. If somebody else may know that one, change it unde
 The next check sends it once. If the provider refuses it, the account pauses until you sign in
 with the current one. Sign in to it right after the restore if you know that the password
 changed.
+
+**Vodafone will probably need a new sign-in** after an older backup, because each renewal
+replaces the tokens. Choose **Sign in** next to the account if it waits for you.
 
 Do you not know the old password? Use `reset-admin`, see
 [Sign-in is locked](security.md#sign-in-is-locked).
@@ -329,6 +332,10 @@ Do this if you want to replace the key. The program must be stopped.
 
 **After a key leak this is not enough.** Somebody who saw the key and a copy of the database has
 your provider passwords. Rotate the key **and change your passwords at the providers**.
+
+For **Digi and Vodafone** that person has the signed-in session itself. Where the provider offers
+it, end the open sessions there. Change the password, and sign in again in Bill Collector. It is
+not confirmed whether a password change ends a session.
 
 Key in the system keychain:
 

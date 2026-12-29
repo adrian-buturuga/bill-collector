@@ -15,6 +15,7 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
+    Field,
     Manifest,
     Reply,
     Session,
@@ -33,7 +34,8 @@ NOTHING = {"en": "Nothing to pay", "ro": "Nimic de plată"}
 class Scripted:
     """Reports what a test gives it."""
 
-    manifest = Manifest("scripted", "Scripted", frozenset({"scripted.invalid"}), ())
+    _FIELDS = (Field("username", "connector.simulated.username", secret=False),)
+    manifest = Manifest("scripted", "Scripted", frozenset({"scripted.invalid"}), _FIELDS)
 
     def __init__(self) -> None:
         self.next: Snapshot | Exception = Snapshot((), complete=True)

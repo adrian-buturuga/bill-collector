@@ -16,8 +16,8 @@ This takes a few minutes the first time. The last lines say that the image was b
 
 ## 2. Create the encryption key
 
-The key protects the saved provider passwords. It is a file on this computer, outside the data.
-Do this once. An existing key is never overwritten.
+The key protects the saved provider passwords and sign-ins. It is a file on this computer,
+outside the data. Do this once. An existing key is never overwritten.
 
 Windows (PowerShell):
 
@@ -47,8 +47,8 @@ belongs to the application.
 
 ## 3. Try it with the invented provider, if you want
 
-PPC and Engie are offered without any change. To try the program without a real account, open
-`compose.yaml` and remove the `#` in front of this line:
+PPC, Engie, Digi and Vodafone are offered without any change. To try the program without a real
+account, open `compose.yaml` and remove the `#` in front of this line:
 
 ```yaml
       BILL_COLLECTOR_ENABLE_SIMULATED: "true"
@@ -67,8 +67,9 @@ with the same spaces in front, for example:
       BILL_COLLECTOR_PROVIDERS: "ppc,engie"
 ```
 
-[Settings](install.md#settings) says what to write. Before you add a real account, read
-[Connect PPC or Engie](connectors.md#connect-ppc-or-engie).
+[Settings](install.md#settings) says what to write. Before you add a real account, read its part
+of [Providers](connectors.md): [PPC or Engie](connectors.md#connect-ppc-or-engie),
+[Digi](connectors.md#connect-digi) or [Vodafone](connectors.md#connect-vodafone).
 
 ## 4. Start it
 
@@ -82,6 +83,10 @@ the log is still empty, wait a few seconds and run the second command again.
 
 Then follow [step 6 of Install](install.md#6-set-it-up-in-the-browser). The computer needs
 internet access for the checks.
+
+**With a Vodafone account:** it stays signed in only while the container runs and the computer is
+awake. If it is stopped or asleep for long, you may have to sign in to Vodafone again. See
+[Staying connected](connectors.md#staying-connected).
 
 ## Everyday commands
 

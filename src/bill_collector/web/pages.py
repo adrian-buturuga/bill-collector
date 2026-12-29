@@ -32,6 +32,7 @@ from bill_collector.overview import (
     without,
 )
 from bill_collector.runner import PAUSED
+from bill_collector.scheduler import REFUSALS
 from bill_collector.storage.repo import (
     Account,
     AccountState,
@@ -70,6 +71,7 @@ from bill_collector.web.present import (
     whole_minute,
 )
 from bill_collector.web.rendering import PASSING
+from bill_collector.web.stopped import why_stopped
 
 _LONGEST_NAME = 60
 _FIRST_YEAR, _LAST_YEAR = 2000, 2100
@@ -161,13 +163,33 @@ def _waits(request: Request, accounts: list[AccountView]) -> dict[str, list[str]
 def _problems(request: Request, accounts: list[AccountView]) -> dict[str, str]:
     """What the health page says about each account."""
     t, waits = renderer_of(request).translator(request), _waits(request, accounts)
+    records = _repo(request).read_records()
     found = {}
     for account in accounts:
         key, texts = problem_text(account), waits[account.id]
-        if not texts or key not in ("health.none", "health.limit_over"):
+        why = why_stopped(t, records, account.id)
+        if why is not None:
+            # A refused sign-in leaves the older reason; say what the provider answered since.
+            note = records.stopped[account.id]
+            since = account.last_error in REFUSALS and account.last_error != note.category
+            texts = [*([t(key)] if since else []), why, *texts]
+        elif not texts or key not in ("health.none", "health.limit_over"):
             texts = [t(key), *texts]
         found[account.id] = " ".join(texts)
     return found
+
+
+def _missing(request: Request, view: Overview) -> list[str]:
+    """A sentence for each service of a login that no account has."""
+    t = renderer_of(request).translator(request)
+    return [
+        t(
+            "reason.service_missing",
+            provider=provider_name(request, service.connector),
+            number=service.number,
+        )
+        for service in view.missing
+    ]
 
 
 def _reasons(request: Request, view: Overview) -> list[Reason]:
@@ -181,6 +203,7 @@ def _reasons(request: Request, view: Overview) -> list[Reason]:
         _switched_off(request),
         _limited(request, accounts),
         set(_held(request, accounts)),
+        _missing(request, view),
     )
 
 
@@ -297,18 +320,32 @@ async def accounts_page(request: Request) -> Response:
     )
 
 
+def _renewed(request: Request, accounts: list[AccountView]) -> dict[str, datetime | None]:
+    """When the session was last obtained, for each account whose session is kept alive."""
+    services = request.app.state.services
+    return {
+        account.id: services.repo.secret_updated_at(account.id, "session")
+        for account in accounts
+        if services.registry.offers(account.connector)
+        and services.registry.get(account.connector).manifest.keep_alive is not None
+    }
+
+
 @router.get("/health")
 async def health_page(request: Request) -> Response:
     """How the checks went, without addresses or anything about bills."""
-    accounts = _once(_overview(request, ""))
+    view = _overview(request, "")
+    accounts = _once(view)
     return page(
         request,
         "health.html",
+        missing=_missing(request, view),
         accounts=accounts,
         runs={account.id: _last_run(request, account.id) for account in accounts},
         providers=_provider_names(request),
         switched_off=_switched_off(request),
         problems=_problems(request, accounts),
+        renewed=_renewed(request, accounts),
     )
 
 
@@ -414,6 +451,7 @@ async def delete_account(
     async with request.app.state.services.runner.lock(account.id):
         _repo(request).delete_account(account.id)
         request.app.state.signins.forget_account(account.id)
+        request.app.state.services.runner.drop_unsaved(account.id)
     return _back_to("/accounts", "account_deleted")
 
 

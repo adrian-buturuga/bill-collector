@@ -1,5 +1,7 @@
 """The contract suite must fail connectors that break the contract."""
 
+from dataclasses import replace
+
 import pytest
 from contract import (
     ConnectorContract,
@@ -99,6 +101,15 @@ class LeavesOut(ReportsHalf):
         return ()
 
 
+class NamesNoService(SimulatedConnector):
+    manifest = replace(SimulatedConnector.manifest, unique_locations=True)
+
+
+class NamesAnotherService(NamesNoService):
+    async def fetch(self, ctx: Context, session: Session) -> Snapshot:
+        return replace(await super().fetch(ctx, session), service="1")
+
+
 def suite(connector: type[SimulatedConnector]) -> ConnectorContract:
     class Suite(SimulatedContract):
         def connector(self) -> Connector:
@@ -159,3 +170,11 @@ def test_swallowed_expiry_fails() -> None:
 def test_a_swallowed_bot_page_fails() -> None:
     with pytest.raises(FAILED):
         suite(SwallowsBills).test_bot_page_while_fetching()
+
+
+@pytest.mark.parametrize("connector", [NamesNoService, NamesAnotherService])
+def test_a_location_outside_the_named_service_fails(
+    connector: type[SimulatedConnector],
+) -> None:
+    with pytest.raises(FAILED):
+        suite(connector).test_login_then_fetch()

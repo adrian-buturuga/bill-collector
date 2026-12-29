@@ -44,6 +44,21 @@ h3 { margin: 1.25rem 0 0; font-size: 0.875rem; line-height: 1.4; color: var(--mu
 main form { max-width: 26rem; }
 #signin form + form { margin-top: 1rem; }
 button + .hint { margin-top: 0.5rem; }
+.steps { max-width: 26rem; padding-left: 1.25rem; }
+.steps li { margin: 0.5rem 0; }
+/* A command to copy: one tap selects all of it, and wrapping adds nothing to it. */
+.steps code {
+  display: block;
+  margin: 0.25rem 0;
+  padding: 0.5rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: all;
+  user-select: all;
+  background: var(--raised);
+  border: 1px solid var(--hair);
+  border-radius: 4px;
+}
 footer { padding: 1rem 0; border-top: 1px solid var(--hair); }
 footer nav > * { display: inline-block; padding: 0.5rem 1rem 0.5rem 0; }
 

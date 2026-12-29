@@ -29,9 +29,9 @@ from bill_collector.storage.tables import metadata
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 ROOT = Path(__file__).parents[2]
 PACKAGED = Path(storage.__file__).parent / "migrations" / "versions"
-DEPENDENTS = ("secret", "location", "bill", "check_run")
+DEPENDENTS = ("secret", "location", "bill", "check_run", "login_attempt")
 
-HEAD = "0004"
+HEAD = "0005"
 REVISION = f"""
 import sqlalchemy as sa
 from alembic import op
@@ -61,6 +61,7 @@ def populate(data_dir: Path) -> None:
     repo.save_locations(account.id, [LocationFacts("l1", "label", (bill,))], NOW)
     repo.put_secret(account.id, "session", b"sealed", NOW)
     repo.start_run(account.id, NOW)
+    repo.add_login_attempt(account.id, NOW, older_than=NOW)
     engine.dispose()
 
 
@@ -114,7 +115,7 @@ def test_rebuilding_a_parent_table_keeps_its_children(
 
     engine = upgrade_with(how, data_dir, REBUILD_ACCOUNT, monkeypatch)
 
-    assert rows(data_dir) == [1, 1, 1, 1]
+    assert rows(data_dir) == [1, 1, 1, 1, 1]
     assert query(data_dir, "SELECT note FROM account") == [(None,)]
     if engine is not None:
         with engine.connect() as first, engine.connect() as second:
@@ -134,7 +135,7 @@ def test_a_revision_that_orphans_rows_is_rolled_back(
         upgrade_with(how, data_dir, ORPHAN, monkeypatch)
 
     assert "ghost" not in str(error.value)
-    assert rows(data_dir) == [1, 1, 1, 1]
+    assert rows(data_dir) == [1, 1, 1, 1, 1]
     assert query(data_dir, "SELECT version_num FROM alembic_version") == [(HEAD,)]
     assert query(data_dir, "SELECT name FROM sqlite_master WHERE name = 'probe'") == []
 
@@ -291,7 +292,26 @@ def test_upgrading_the_third_version_keeps_every_value(tmp_path: Path) -> None:
     for bill in before["bill"]:
         bill["total_changed_at"] = None
     before["alembic_version"] = [{"version_num": HEAD}]
+    before["login_attempt"] = []
     assert content(data_dir / "bill-collector.db") == before
+
+
+def test_upgrading_the_fourth_version_adds_an_empty_count(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    database_at(
+        data_dir,
+        "0004",
+        "INSERT INTO household VALUES ('h', 'Home', 'home')",
+        "INSERT INTO account VALUES ('a', 'short', 'h', 'simulated', 'Main', 'ok', NULL)",
+    )
+    before = content(data_dir / "bill-collector.db")
+
+    open_and_close(data_dir)
+
+    before["alembic_version"] = [{"version_num": HEAD}]
+    before["login_attempt"] = []
+    assert content(data_dir / "bill-collector.db") == before
+    assert copies(data_dir) == ["bill-collector.before-0004.db"]
 
 
 def test_the_new_columns_are_read(tmp_path: Path) -> None:

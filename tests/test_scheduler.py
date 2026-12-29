@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import replace
@@ -19,6 +20,7 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
+    Field,
     Manifest,
     Reply,
     Session,
@@ -74,6 +76,7 @@ def decide(
     kept: datetime | None = None,
     answer: tuple[datetime, Refresh | ErrorCategory] | None = None,
     signed_in: datetime | None = None,
+    refused: bool = False,
 ) -> str | None:
     return next_action(
         account(state, signed_in),
@@ -84,6 +87,7 @@ def decide(
         last_session_save=saved,
         last_keep_alive=kept,
         last_answer=answer,
+        session_refused=refused,
     )
 
 
@@ -445,11 +449,15 @@ def test_a_check_of_up_to_an_hour_counts_from_its_finish() -> None:
 
 def test_an_answer_dated_far_ahead_is_ignored() -> None:
     runs = [run(SLOT)]
-    for result in (Refresh.REFUSED, ErrorCategory.BLOCKED):
-        far = (NOW + 365 * DAY, result)
-        assert decide(runs, NOW, keep_alive=HOUR, saved=NOW - DAY, answer=far) == "keep_alive"
-        near = (NOW + HOUR, result)
-        assert decide(runs, NOW, keep_alive=HOUR, saved=NOW - DAY, answer=near) is None
+    far = (NOW + 365 * DAY, ErrorCategory.BLOCKED)
+    assert decide(runs, NOW, keep_alive=HOUR, saved=NOW - DAY, answer=far) == "keep_alive"
+    near = (NOW + HOUR, ErrorCategory.BLOCKED)
+    assert decide(runs, NOW, keep_alive=HOUR, saved=NOW - DAY, answer=near) is None
+
+
+def test_a_refused_session_is_not_sent_again() -> None:
+    runs = [run(SLOT)]
+    assert decide(runs, NOW, keep_alive=HOUR, saved=NOW - DAY, refused=True) is None
 
 
 # The loop
@@ -493,7 +501,7 @@ class Scripted:
             id="scripted",
             name="Scripted",
             hosts=frozenset({"scripted.invalid"}),
-            fields=(),
+            fields=(Field("username", "connector.simulated.username", secret=False),),
             interactive_login=False,
         )
         self.fetched: list[str] = []
@@ -587,7 +595,7 @@ class World:
         self.scripted = Scripted()
         self.keeping = KeepingAlive()
         registry = self.registry = Connectors(self.scripted, self.keeping)
-        self.attempts = Attempts(self.time.clock)
+        self.attempts = Attempts(self.time.clock, self.repo)
         self.runner = Runner(self.repo, self.vault, registry, self.time.clock, self.attempts)
         self.scheduler = Scheduler(
             self.runner,
@@ -750,6 +758,7 @@ def test_a_failing_keep_alive_is_tried_once_per_interval(world: World) -> None:
     async def script() -> None:
         await world.runner.check(account_id)
         world.keeping.failing.add("kept")
+        world.keeping.category = ErrorCategory.FORMAT_CHANGED
         task = await world.start()
         # Due after 20 minutes, and then not again until 40.
         for _ in range(70):
@@ -1524,7 +1533,10 @@ def test_many_limited_runs_do_not_hide_a_refusal(world: World) -> None:
 def test_a_later_success_ends_the_stand_off(world: World) -> None:
     account_id = world.account("kept", "keeping")
     record(world, account_id, NOW - HOUR, ErrorCategory.BLOCKED)
-    world.scheduler._answers[account_id] = (NOW - HOUR, ErrorCategory.RATE_LIMITED)
+    at = (NOW - HOUR).isoformat()
+    note = {"at": at, "answered": at, "result": "rate_limited", "outages": 0}
+    note |= {"session": None, "told": None, "logged": None}
+    world.repo.save_renewal(account_id, json.dumps(note).encode())
     record(world, account_id, NOW - 30 * MINUTE, outcome=RunOutcome.PARTIAL)
     assert world.scheduler.held_until(account_id) == NOW + 5 * HOUR
     record(world, account_id, NOW - 20 * MINUTE)
@@ -1772,6 +1784,364 @@ def test_a_limited_check_follows_at_once_when_a_session_arrives(world: World) ->
         assert world.scheduler.next_check(account_id) == world.time.clock()
         await world.time.advance(30)
         assert world.scripted.fetched == ["first"]
+        await world.finish(task)
+
+    play(world, script)
+
+
+# Keeping a session alive
+
+HALF_HOURLY = timedelta(minutes=30)
+
+
+def half_hourly(world: World) -> str:
+    """An account as Vodafone's: signed in, and renewed every 30 minutes."""
+    world.keeping.manifest = replace(world.keeping.manifest, keep_alive=HALF_HOURLY)
+    account_id = world.account("kept", "keeping")
+    record(world, account_id, NOW)
+    return account_id
+
+
+def restart(world: World) -> None:
+    """Another process on the same database."""
+    world.stop = asyncio.Event()
+    world.runner = Runner(
+        world.repo,
+        world.vault,
+        world.registry,
+        world.time.clock,
+        world.attempts,
+        save_waits=(timedelta(),),
+    )
+    world.scheduler = Scheduler(
+        world.runner,
+        world.repo,
+        world.registry,
+        world.time.clock,
+        window=WINDOW,
+        sleep=world.time.sleep,
+    )
+
+
+async def renewals_at(world: World, minutes: int, down: range = range(0)) -> list[int]:
+    """Look once a minute, and give the minutes at which a renewal was asked for."""
+    found = []
+    for minute in range(1, minutes + 1):
+        if minute in down:
+            world.keeping.failing.add("kept")
+        else:
+            world.keeping.failing.discard("kept")
+        before = len(world.keeping.refreshed)
+        await world.time.advance(60)
+        found += [minute] * (len(world.keeping.refreshed) - before)
+    return found
+
+
+def test_after_a_sleep_of_three_hours_it_renews_within_one_look(world: World) -> None:
+    half_hourly(world)
+
+    async def script() -> None:
+        task = await world.start()
+        # The wall clock moved; the timers of the process did not.
+        world.time.now += 3 * HOUR
+        await world.time.advance(30)
+        assert world.keeping.refreshed == ["kept"]
+        assert await renewals_at(world, 29) == []
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_an_outage_of_forty_minutes_loses_no_turn(world: World) -> None:
+    account_id = half_hourly(world)
+
+    async def script() -> None:
+        task = await world.start()
+        minutes = await renewals_at(world, 100, down=range(20, 60))
+        # The pauses grow, and after the first success the rhythm is the usual one.
+        assert minutes == [30, 35, 45, 65, 95]
+        await world.finish(task)
+
+    play(world, script)
+    assert world.repo.list_accounts()[0].state is AccountState.NEW
+    assert len(world.runs(account_id)) == 1
+
+
+def test_the_pause_never_exceeds_the_interval_and_starts_over(world: World) -> None:
+    half_hourly(world)
+
+    async def script() -> None:
+        task = await world.start()
+        minutes = await renewals_at(world, 130, down=range(1, 121))
+        assert minutes == [30, 35, 45, 65, 95, 125]
+        assert await renewals_at(world, 40, down=range(20, 28)) == [25, 30]
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_another_failure_than_an_outage_waits_the_interval(world: World) -> None:
+    half_hourly(world)
+    world.keeping.category = ErrorCategory.FORMAT_CHANGED
+
+    async def script() -> None:
+        task = await world.start()
+        assert await renewals_at(world, 100, down=range(1, 101)) == [30, 60, 90]
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_restarts_again_and_again_cause_no_burst(world: World) -> None:
+    half_hourly(world)
+
+    async def script() -> None:
+        world.time.now += HOUR
+        world.keeping.failing.add("kept")
+        for _ in range(20):
+            restart(world)
+            task = await world.start()
+            await world.finish(task)
+            await world.time.advance(50)
+        # Twenty minutes of starting every minute: at 0, 5 and 15.
+        assert len(world.keeping.refreshed) == 3
+
+    play(world, script)
+
+
+@pytest.mark.parametrize("jump", [-10 * HOUR, -10 * MINUTE, 2 * DAY])
+def test_a_clock_that_jumps_causes_one_renewal_and_then_the_usual(
+    world: World, jump: timedelta
+) -> None:
+    half_hourly(world)
+    # No check is due, however the clock jumps.
+    record(world, world.repo.list_accounts()[0].id, NOW + 3 * DAY)
+
+    async def script() -> None:
+        task = await world.start()
+        world.time.now += jump
+        record(world, world.repo.list_accounts()[0].id, world.time.now)
+        assert await renewals_at(world, 61) == [1, 31, 61]
+        await world.finish(task)
+
+    play(world, script)
+
+
+@pytest.mark.parametrize(
+    ("pause", "due"), [(None, HOUR), (5 * MINUTE, 5 * MINUTE)], ids=["usual", "paused"]
+)
+def test_after_an_attempt_without_a_new_session_the_pause_counts(
+    pause: timedelta | None, due: timedelta
+) -> None:
+    def at(now: datetime) -> str | None:
+        return next_action(
+            account(),
+            [run(SLOT)],
+            now,
+            window=WINDOW,
+            keep_alive=HOUR,
+            last_session_save=NOW - DAY,
+            last_keep_alive=NOW,
+            retry_after=pause,
+        )
+
+    assert at(NOW + due - timedelta(seconds=1)) is None
+    assert at(NOW + due) == "keep_alive"
+
+
+def test_a_check_and_a_keep_alive_never_run_at_once(world: World) -> None:
+    account_id = half_hourly(world)
+
+    async def script() -> None:
+        world.time.now += HOUR
+        world.keeping.refreshing = asyncio.Event()
+        checking = asyncio.create_task(world.runner.check(account_id))
+        await settle()
+        keeping = asyncio.create_task(world.runner.keep_alive(account_id))
+        task = await world.start()
+        await world.time.advance(30)
+        assert world.keeping.refreshed == ["kept"]
+        assert world.keeping.fetched == []
+        world.keeping.refreshing.set()
+        await asyncio.gather(checking, keeping)
+        assert world.keeping.fetched == ["new-kept"]
+        assert world.keeping.refreshed == ["kept", "new-kept"]
+        await world.finish(task)
+
+    play(world, script)
+
+
+async def restarting(world: World, every: int, times: int) -> None:
+    """A new process every so many minutes, which looks each minute."""
+    for _ in range(times):
+        restart(world)
+        task = await world.start()
+        for _ in range(every):
+            await world.time.advance(60)
+        await world.finish(task)
+
+
+@pytest.mark.parametrize("category", [ErrorCategory.RATE_LIMITED, ErrorCategory.BLOCKED])
+def test_the_pause_after_a_refusal_survives_restarts(world: World, category: ErrorCategory) -> None:
+    half_hourly(world)
+    world.keeping.failing.add("kept")
+    world.keeping.category = category
+
+    async def script() -> None:
+        world.time.now += HOUR
+        await restarting(world, 6, 50)
+        assert len(world.keeping.refreshed) == 1
+        await restarting(world, 6, 12)
+        assert len(world.keeping.refreshed) == 2
+
+    play(world, script)
+
+
+def test_the_growing_pause_survives_restarts(world: World) -> None:
+    half_hourly(world)
+    world.keeping.failing.add("kept")
+
+    async def script() -> None:
+        world.time.now += HOUR
+        # At 0, 5, 15, 35 and then every 30 minutes, give or take the restarts.
+        await restarting(world, 6, 10)
+        assert len(world.keeping.refreshed) == 4
+
+    play(world, script)
+
+
+AHEAD = [10 * HOUR, 5 * MINUTE]
+
+
+@pytest.mark.parametrize("ahead", AHEAD)
+def test_a_refusal_noted_by_a_clock_that_was_ahead_blocks_no_new_session(
+    world: World, ahead: timedelta
+) -> None:
+    account_id = half_hourly(world)
+    record(world, account_id, NOW + 3 * DAY)
+
+    async def script() -> None:
+        world.time.now += HOUR + ahead
+        world.keeping.expired.add("kept")
+        assert await world.runner.keep_alive(account_id) is Refresh.REFUSED
+        # The clock is corrected, and the owner signs in.
+        world.time.now -= ahead
+        world.keeping.expired.clear()
+        world.vault.store(account_id, "session", {"token": "kept"})
+        record(world, account_id, world.time.now)
+        task = await world.start()
+        assert await renewals_at(world, 61) == [30, 60]
+        await world.finish(task)
+
+    play(world, script)
+
+
+@pytest.mark.parametrize("ahead", AHEAD)
+def test_a_hold_noted_by_a_clock_that_was_ahead_lasts_six_hours_at_most(
+    world: World, ahead: timedelta
+) -> None:
+    account_id = half_hourly(world)
+    record(world, account_id, NOW + 3 * DAY)
+
+    async def script() -> None:
+        world.time.now += HOUR + ahead
+        world.keeping.failing.add("kept")
+        world.keeping.category = ErrorCategory.RATE_LIMITED
+        await world.runner.keep_alive(account_id)
+        world.time.now -= ahead
+        world.keeping.failing.clear()
+        corrected = world.time.now
+        until = world.scheduler.held_until(account_id)
+        assert until is not None and until - corrected <= 6 * HOUR
+        record(world, account_id, corrected)
+        world.time.now = until - 30 * timedelta(seconds=1)
+        task = await world.start()
+        assert len(world.keeping.refreshed) == 1
+        await world.time.advance(30)
+        assert len(world.keeping.refreshed) == 2
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_stopping_tries_once_more_to_save_a_held_session(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = half_hourly(world)
+    restart(world)
+    store = world.vault.store
+    full = True
+
+    def guarded(account: str, kind: Any, value: dict[str, Any], **at: datetime) -> None:
+        if full:
+            raise OperationalError("insert", {}, Exception("disk full"))
+        store(account, kind, value, **at)
+
+    async def script() -> None:
+        nonlocal full
+        world.time.now += HOUR
+        world.keeping.refreshing = asyncio.Event()
+        world.keeping.refreshing.set()
+        monkeypatch.setattr(world.vault, "store", guarded)
+        task = await world.start()
+        assert world.vault.load(account_id, "session") == {"token": "kept"}
+        full = False
+        await world.finish(task)
+        assert world.vault.load(account_id, "session") == {"token": "new-kept"}
+
+    play(world, script)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_a_held_session_is_saved_at_the_next_look_of_an_idle_account(
+    world: World, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    account_id = half_hourly(world)
+    restart(world)
+    store = world.vault.store
+    full = True
+
+    def guarded(account: str, kind: Any, value: dict[str, Any], **at: datetime) -> None:
+        if full:
+            raise OperationalError("insert", {}, Exception("disk full"))
+        store(account, kind, value, **at)
+
+    async def script() -> None:
+        nonlocal full
+        world.time.now += HOUR
+        world.keeping.refreshing = asyncio.Event()
+        world.keeping.refreshing.set()
+        monkeypatch.setattr(world.vault, "store", guarded)
+        task = await world.start()
+        full = False
+        lock = world.runner.lock(account_id)
+        if busy:
+            await lock.acquire()
+        await world.time.advance(30)
+        saved = world.vault.load(account_id, "session")
+        assert saved == {"token": "kept" if busy else "new-kept"}
+        assert world.keeping.refreshed == ["kept"]
+        if busy:
+            lock.release()
+        await world.finish(task)
+
+    play(world, script)
+
+
+def test_a_refused_run_dated_ahead_holds_for_six_hours_at_most(world: World) -> None:
+    account_id = half_hourly(world)
+    record(world, account_id, NOW + 10 * HOUR, ErrorCategory.RATE_LIMITED)
+
+    async def script() -> None:
+        until = world.scheduler.held_until(account_id)
+        assert until == NOW + 6 * HOUR
+        task = await world.start()
+        await world.time.advance(6 * 3600 - 30)
+        assert world.keeping.refreshed == []
+        assert world.scheduler.held_until(account_id) == until
+        await world.time.advance(30)
+        assert world.scheduler.held_until(account_id) is None
+        assert world.keeping.refreshed == ["kept"]
         await world.finish(task)
 
     play(world, script)

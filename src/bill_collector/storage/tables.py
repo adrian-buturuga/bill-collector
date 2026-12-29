@@ -175,6 +175,19 @@ check_run = Table(
     ),
 )
 
+login_attempt = Table(
+    "login_attempt",
+    metadata,
+    # Gives the order in which they were made, which their times may not.
+    Column("id", Integer, primary_key=True),
+    _owner("account_id", "account.id"),
+    Column("at", UTCDateTime, nullable=False),
+    Column("failed", Boolean, nullable=False),
+    # When it was first found to be later than the clock, which was wrong then or before.
+    Column("seen_ahead_at", UTCDateTime),
+    Index(None, "account_id"),
+)
+
 admin = Table(
     "admin",
     metadata,

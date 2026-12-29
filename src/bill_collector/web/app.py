@@ -1,6 +1,7 @@
 """Puts the web application together and describes the server that runs it."""
 
 import mimetypes
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -20,7 +21,7 @@ from bill_collector.runner import Runner
 from bill_collector.scheduler import Scheduler
 from bill_collector.storage.repo import Repo
 from bill_collector.vault import Vault
-from bill_collector.web import auth, pages, signin
+from bill_collector.web import auth, pages, signin_pages
 from bill_collector.web.auth import SIGNED_IN, Auth, SignInRequiredError, ask_to_sign_in
 from bill_collector.web.connections import LimitedConnection
 from bill_collector.web.rendering import Cookies, Renderer
@@ -46,6 +47,8 @@ class Services:
     clock: Callable[[], datetime]
     # From new_setup_token; the caller shows it to the owner.
     setup_token: str | None = field(default=None, repr=False)
+    # Seconds that pass evenly, for waits that live in memory only.
+    monotonic: Callable[[], float] = time.monotonic
 
 
 @health.get("/healthz")
@@ -101,12 +104,17 @@ def create_app(settings: Settings, services: Services, *, describe: bool = False
     app.state.renderer = renderer
     app.state.auth = Auth(services.repo, services.clock, services.setup_token)
     app.state.signins = SignIns(
-        services.repo, services.vault, services.runner, services.scheduler, services.clock
+        services.repo,
+        services.vault,
+        services.runner,
+        services.scheduler,
+        services.clock,
+        services.monotonic,
     )
 
     for router in (health, auth.public):
         app.include_router(router, include_in_schema=describe)
-    for router in (pages.router, signin.router, auth.private):
+    for router in (pages.router, signin_pages.router, auth.private):
         app.include_router(router, dependencies=SIGNED_IN, include_in_schema=describe)
 
     # Windows takes types from its registry, where a wrong one would disable the file.

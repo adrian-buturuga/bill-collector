@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 import httpx
 
@@ -11,6 +12,7 @@ from bill_collector.domain.money import Money
 
 # Far beyond any household bill, and far within what the database holds.
 _MOST_MINOR = 1_000_000_000 * 100
+_BAN = Decimal("0.01")
 
 
 def format_changed(detail_key: str = "missing_fields") -> ConnectorError:
@@ -23,6 +25,17 @@ def believable(money: Money) -> Money:
     if abs(money.minor) > _MOST_MINOR:
         raise format_changed("bad_response")
     return money
+
+
+def bani(value: Decimal, currency: str) -> Money:
+    """A fraction of an answer that is a whole number of bani."""
+    try:
+        rounded = value.quantize(_BAN)
+    except InvalidOperation:  # too large to hold its bani
+        raise format_changed() from None
+    if rounded != value:
+        raise format_changed()
+    return Money(int(rounded.scaleb(2)), currency)
 
 
 def rejected() -> ConnectorError:

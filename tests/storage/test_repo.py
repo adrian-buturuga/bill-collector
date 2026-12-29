@@ -34,10 +34,11 @@ from bill_collector.storage.repo import (
     NotFoundError,
     Repo,
     RunOutcome,
+    Stopped,
     WebSession,
     open_database,
 )
-from bill_collector.storage.tables import metadata
+from bill_collector.storage.tables import login_attempt, metadata
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 LATER = NOW + timedelta(days=1)
@@ -505,6 +506,18 @@ def test_delete_account_removes_everything(engine: Engine, repo: Repo, account: 
 
 
 # Runs
+
+
+def test_attempts_go_with_their_account(engine: Engine, repo: Repo, account: Account) -> None:
+    repo.add_login_attempt(account.id, NOW, older_than=NOW - timedelta(days=1))
+    repo.delete_account(account.id)
+    with engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(login_attempt)) == 0
+
+
+def test_an_attempt_for_an_unknown_account_is_refused(repo: Repo) -> None:
+    with pytest.raises(NotFoundError):
+        repo.add_login_attempt("no-such", NOW, older_than=NOW - timedelta(days=1))
 
 
 def test_runs_are_listed_newest_first(repo: Repo, account: Account) -> None:
@@ -1306,3 +1319,57 @@ def test_several_bills_and_a_changed_amount(repo: Repo, account: Account) -> Non
     before = at(owed("b1", 100), owed("b2", 30), owed("b3", 7), balance=ron(200))
     after = at(owed("b1", 500), owed("b2", 0), location="loc2")
     assert left_behind(repo, account, before, after) == ron(70)
+
+
+def test_the_latest_renewal_is_kept_until_the_account_is_deleted(
+    repo: Repo, account: Account
+) -> None:
+    assert repo.load_renewal(account.id) is None
+    repo.save_renewal(account.id, b"first")
+    repo.save_renewal(account.id, b"latest")
+    assert repo.load_renewal(account.id) == b"latest"
+    repo.delete_account(account.id)
+    assert repo.load_renewal(account.id) is None
+    with pytest.raises(NotFoundError):
+        repo.save_renewal(account.id, b"too late")
+
+
+def test_notes_about_services_and_stops_go_with_their_account_and_a_sign_in(
+    repo: Repo, account: Account
+) -> None:
+    def notes() -> tuple[bool, bool]:
+        records = repo.read_records()
+        return account.id in records.stopped, account.id in records.other_accounts
+
+    def fail() -> None:
+        run = repo.start_run(account.id, NOW)
+        why = Stopped("action_required", "other_service")
+        repo.finish_run(run, RunOutcome.FAILED, why.category, 0, NOW, stopped=why)
+
+    repo.save_locations(
+        account.id, [], NOW, unique_locations=True, service="1", other_accounts=("2",)
+    )
+    fail()
+    assert notes() == (True, True)
+    repo.save_sign_in(account.id, {"session": b"sealed"}, NOW)
+    assert notes() == (False, True)
+    fail()
+    repo.delete_account(account.id)
+    for name in ("stopped", "others", "service"):
+        assert repo.get_meta(f"{name}:{account.id}") is None
+
+
+def test_a_deleted_secret_does_not_stay_in_the_files(tmp_path: Path) -> None:
+    folder = tmp_path / "data"
+    sealed = bytes(range(256)) * 40  # more than one page
+    engine = open_database(folder)
+    repo = Repo(engine)
+    home = repo.add_household("Home")
+    account = repo.add_account(home.id, "simulated", "Main")
+    repo.put_secret(account.id, "session", sealed, NOW)
+    engine.dispose()
+    assert any(sealed[:64] in path.read_bytes() for path in folder.iterdir())
+    engine = open_database(folder)
+    Repo(engine).delete_account(account.id)
+    engine.dispose()
+    assert not any(sealed[:64] in path.read_bytes() for path in folder.iterdir())

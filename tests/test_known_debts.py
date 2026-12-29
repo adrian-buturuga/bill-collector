@@ -28,6 +28,7 @@ from bill_collector.connectors.base import (
     Context,
     Credentials,
     ErrorCategory,
+    Field,
     Manifest,
     Reply,
     Session,
@@ -379,8 +380,9 @@ class LocationHistory:
         if max(money.minor, 0) < self.owed(money.currency) or given != self.reported:
             return True
         totals = [named_total(item.reports) for item in unknown]
-        foreign = any(total and total.currency != money.currency for total in totals)
-        return foreign or self.may_lag(money.currency)
+        # A balance covers neither a bill in another currency nor one without a total.
+        uncovered = any(total is None or total.currency != money.currency for total in totals)
+        return uncovered or self.may_lag(money.currency)
 
     def balance(self, currency: str) -> int:
         """The last balance given, if it was in this currency."""
@@ -410,7 +412,8 @@ class LocationHistory:
 class Provider:
     """Reports what the current step says."""
 
-    manifest = Manifest("scripted", "Scripted", frozenset({"scripted.invalid"}), ())
+    _FIELDS = (Field("username", "connector.simulated.username", secret=False),)
+    manifest = Manifest("scripted", "Scripted", frozenset({"scripted.invalid"}), _FIELDS)
     current: Check
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
@@ -439,7 +442,7 @@ class World:
         registry._connectors["scripted"] = self.provider
         self.vault = Vault(repo, bytes(range(32)), lambda: self.now)
         self.runner = Runner(
-            repo, self.vault, registry, lambda: self.now, Attempts(lambda: self.now)
+            repo, self.vault, registry, lambda: self.now, Attempts(lambda: self.now, repo)
         )
         self.household = repo.add_household("Home").id
 

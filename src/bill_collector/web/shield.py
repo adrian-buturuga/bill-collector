@@ -12,6 +12,7 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from bill_collector.config import Settings
+from bill_collector.connectors.base import LONGEST_PASTE
 
 _log = logging.getLogger(__name__)
 
@@ -29,6 +30,10 @@ _HEADERS = {
     "cross-origin-resource-policy": "same-origin",
 }
 _BODY_LIMIT = 64 * 1024
+# One form takes a pasted text: a character can take twelve bytes there, and the two tokens of
+# the form come with it.
+_PASTE_PATH = re.compile(r"/accounts/[^/]+/signin/answer")
+_PASTE_BODY_LIMIT = LONGEST_PASTE * 12 + 1024
 _HSTS = "max-age=31536000"
 _FORM = "application/x-www-form-urlencoded"
 
@@ -89,7 +94,7 @@ class TrustedProxies:
         return scope
 
 
-async def _read_body(receive: Receive) -> Message | None:
+async def _read_body(receive: Receive, limit: int) -> Message | None:
     """The whole body in one message, or ``None`` if it is over the limit.
 
     If the visitor leaves before the end, the message says that instead.
@@ -102,7 +107,7 @@ async def _read_body(receive: Receive) -> Message | None:
         if message["type"] != "http.request":
             return message
         body += message.get("body", b"")
-        if len(body) > _BODY_LIMIT:
+        if len(body) > limit:
             return None
         if not message.get("more_body", False):
             return {"type": "http.request", "body": bytes(body), "more_body": False}
@@ -158,7 +163,8 @@ class Shield:
 
         async def pass_on() -> int | None:
             """Let the application answer; the status to answer with if it could not."""
-            body = await _read_body(receive)
+            limit = _PASTE_BODY_LIMIT if _PASTE_PATH.fullmatch(path) else _BODY_LIMIT
+            body = await _read_body(receive, limit)
             if body is None:
                 return 413
             if body["type"] == "http.disconnect":

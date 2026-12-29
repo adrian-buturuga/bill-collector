@@ -1,7 +1,8 @@
 # Threat model
 
 What an attacker could want from Bill Collector, from where, and what stands in the way. It is
-updated as the program grows. It covers the connections to PPC Energie and Engie Romania.
+updated as the program grows. It covers the connections to PPC Energie, Engie Romania, Digi and
+Vodafone.
 
 ## What is worth protecting
 
@@ -10,6 +11,7 @@ updated as the program grows. It covers the connections to PPC Energie and Engie
 | Provider passwords, cookies and tokens | database, column `sealed` | AES-256-GCM, bound to the account and the kind of secret |
 | The encryption key | system keychain or a file of its own | never in the data folder; access check on Linux |
 | Bills, addresses, household names | database | file permissions only; **not encrypted** |
+| Vodafone billing account numbers | database: the bills' location, and notes in the table `meta` | file permissions only; **not encrypted** |
 | The administrator password | database | Argon2 hash |
 | Sessions of the page | database, as hashes; cookie in the browser | `HttpOnly`, `SameSite=Strict`; end at sign-out, at a new password, after 12 hours without use and after 7 days |
 | Good standing at the providers | outside | limits on checks and sign-ins, no repeated sign-in after a refusal |
@@ -90,6 +92,10 @@ updated as the program grows. It covers the connections to PPC Energie and Engie
 *Wants* provider passwords, or the content.
 
 - The secrets are useless without the key, and the key is never in a backup.
+- A deleted or replaced secret is overwritten in the database (`secure_delete`), so it is not in
+  later backups. **What remains:** a database written by an earlier version can still hold the
+  encrypted values of deleted secrets in free pages, and the journal beside the database holds
+  earlier pages until it is written back.
 - **What remains:** bills and addresses are readable. The password hash can be attacked offline.
   Key and backup in the same place protect nothing.
 
@@ -123,43 +129,77 @@ updated as the program grows. It covers the connections to PPC Energie and Engie
 
 ### Credentials leave the computer
 
-The email address and password of a provider account are sent to that provider, and a token it
-gives comes back.
+| Provider | Sent | Host | Stored, encrypted |
+| --- | --- | --- | --- |
+| PPC | email address, password, token | `myppc.ppcenergy.ro` | email address, password, token |
+| Engie | email address, password, token | `gwss.engie.ro` | email address, password, token |
+| Digi | email address, password, code, cookies | `www.digi.ro` | email address, cookies |
+| Vodafone | the two tokens, the billing account number | `authprime.vodafone.ro` | the two tokens, the billing account number |
 
 - Only over HTTPS with the certificate checked, and only to the one host of that connector.
   Proxy settings of the environment are ignored.
-- A redirect of a request is not followed, so it cannot send the password a second time or
-  elsewhere.
-- The token is stored encrypted, like the password. Neither is logged.
+- A redirect of a request that carries a password is not followed as it is, so it cannot send the
+  password a second time or elsewhere. Within Digi's sign-in pages, the next page is then fetched
+  without the password, on the same host only.
+- Passwords, cookies and tokens are not logged.
+- The Digi password is kept in no database. It is used for the one sign-in.
 - **What remains:** the provider, and whoever controls its server, receives the password. So would
   somebody who can issue a certificate that this computer trusts.
+
+### The text copied for Vodafone
+
+The owner copies two tokens out of a browser and pastes them into the page. **They give access to
+the whole Vodafone account.**
+
+- The pasted text is not stored or logged. The application renews the tokens at once, so the
+  copy cannot be used to sign in here again, and stores only the new pair.
+- **What remains:** it is not confirmed whether the copied access token stops working at once
+  after the renewal, so the copied text stays dangerous also after the sign-in. Until the sign-in,
+  and if it is not completed, the whole text works for whoever reads it from the clipboard, its
+  history or a place it was pasted into by mistake. The steps tell the owner to clear the
+  clipboard and its history. A page opened to the network without HTTPS sends it in the
+  clear. And whoever gets the stored tokens and the key can use the whole account.
 
 ### Replies that are hostile, or have changed
 
 - A reply is limited to 5 MB, a silent connection to 30 seconds, and a whole check to 5 minutes. XML with entity
-  tricks is refused. A reply that is not understood, or that holds an error beside empty data, is
+  tricks is refused, a web page of Digi is limited in elements, depth and pieces of text, a Digi
+  check makes at most 40 requests, and more than 10 new bills in one Vodafone answer are
+  refused. A reply that is not understood, or that holds an error beside empty data, is
   an error: the last good data stays.
 - A balance of 0 is only derived from an answer that is complete: for an Engie address with no
   bill owed or unknown, among several. At PPC, an unpaid document that fits no address makes the
-  answer incomplete only if its balance is above 0; 0 or a credit hides no debt.
+  answer incomplete only if its balance is above 0; 0 or a credit hides no debt. At Vodafone,
+  whether a bill is paid is worked out from the balance of the account, and a bill of the last
+  days is unknown unless the balance says the same with and without it.
 - **What remains:** the connections are unofficial and the providers can change them. A changed
   reply that still looks valid could show wrong amounts, or a bill as paid. At PPC in particular,
-  "paid" means "no longer on the list of unpaid documents".
+  "paid" means "no longer on the list of unpaid documents", at Digi "listed as paid", and at
+  Vodafone "no longer reached by the balance".
 
 ### The account gets locked or blocked
 
 Repeated wrong passwords or too many requests could lock the owner out at the provider.
 
-- One check a day. After an outage it is repeated up to three times within about an hour; after an
+- One check a day. Vodafone's tokens are also renewed every 30 minutes while the program runs.
+- A code by text message or email is asked for only by a form that the owner sends; no check,
+  retry, renewal or restart can ask Digi for one. A further code is asked for no sooner than a
+  minute after the last and counts towards the limit below.
+- After an outage a check is repeated up to three times within about an hour; after an
   answer that was not understood, or not complete, once, 5 minutes later. A repeat sends the
   password only if no sign-in still works, so a provider whose sign-in is down gets it four times
   that morning. A refused or unclear sign-in pauses the account until the owner acts.
 - The password of an account is sent at most 3 times in 15 minutes and 8 times in 24 hours, and
   "Check now" works at most once in 15 minutes. After a provider refuses requests, nothing is
   sent to it automatically for at least 6 hours.
-- **What remains:** the limits of the providers are not known. The count of sign-ins is forgotten
-  at a restart, and the same login added as two accounts, or used in another program, is counted
-  apart. A provider may block the account for automated access at all.
+- For Vodafone the same limit counts sign-ins, not pasted texts: a text that is refused may be
+  replaced twice within one sign-in, so up to 9 texts in 15 minutes and 24 in 24 hours are sent.
+- **What remains:** the limits of the providers are not known. The same login added as two
+  accounts, or used in another program, is counted apart. A clock that is set ahead ends the wait
+  early, and if it was up to a day ahead when a password was sent, the wait can last up to 48
+  hours. A sign-in made with a clock more than a day ahead can cause a second wait when real time
+  reaches it, and a sign-in made then forgets that account's earlier ones. A provider may block
+  the account for automated access at all.
 
 ## Not defended against
 

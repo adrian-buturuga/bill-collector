@@ -7,11 +7,14 @@ paid. It only reads from providers; it never pays anything.
 
 ## What works today
 
-- Connecting **PPC Energie** and **Engie Romania** accounts, which are checked once a day.
-  These two connections are tested with invented answers and are
-  [not yet confirmed](docs/connectors.md#what-is-not-yet-confirmed) with the real services.
+- Connecting **PPC Energie**, **Engie Romania**, **Digi** and **Vodafone** accounts, which are
+  checked once a day. These connections are tested with invented answers. With the real
+  services, signing in and reading the bills have been confirmed for one household; much else is
+  [not yet confirmed](docs/connectors.md#what-is-not-yet-confirmed).
+- Digi asks for a code from time to time. For Vodafone you copy a text from your browser, once
+  for each service, and the computer has to stay on.
 - Totals per household and overall, in English and Romanian.
-- Running on Windows, Linux or Docker, with encrypted passwords, backup and restore.
+- Running on Windows, Linux or Docker, with encrypted passwords and sign-ins, backup and restore.
 
 ## What does not
 
@@ -23,12 +26,13 @@ paid. It only reads from providers; it never pays anything.
 ## Unofficial project
 
 This project is not made, checked or supported by any provider. It asks a provider the way the
-provider's own app does; a provider may change or block that at any time. The terms of a provider
-may restrict automated access to your account. Connect only accounts you are authorised to use.
+provider's own app or website does; a provider may change or block that at any time. The terms
+of a provider may restrict automated access to your account. Connect only accounts you are
+authorised to use.
 
 ## Use it
 
-- [Connect PPC or Engie](docs/connectors.md)
+- [Connect PPC, Engie, Digi or Vodafone](docs/connectors.md)
 - [Install on Windows or Linux](docs/install.md)
 - [Run it in Docker](docs/docker.md)
 - [Backup and keys](docs/backup.md)

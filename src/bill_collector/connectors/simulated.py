@@ -1,11 +1,13 @@
 """A fictional provider that runs in memory, for demonstrations and tests.
 
-The ``scenario`` field chooses how it behaves. Its requests go through the same restricted
-client as a real connector's, and are answered by :class:`SimulatedProvider`.
+The ``scenario`` field, or the end of the pasted text, chooses how it behaves. Its requests go
+through the same restricted client as a real connector's, and are answered by
+:class:`SimulatedProvider`.
 """
 
+import re
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 
@@ -40,6 +42,9 @@ _SCENARIOS = (
 )
 _CODE = "123456"
 _TARGETS = (("sms_1", "Phone ending 01"), ("sms_2", "Phone ending 02"))
+_CHANNELS = (("sms", "Phone ending 01"), ("email", "o***@example.invalid"))
+_ADDRESSES = (("SIM-HOME", "1 Example Street, Faketown"), ("SIM-CABIN", "2 Imaginary Lane"))
+_PASTED = re.compile(r"sim-refresh\.([a-z_]+)")
 _FIELDS = (
     Field("username", "connector.simulated.username", secret=False),
     Field("password", "connector.simulated.password", secret=True),
@@ -90,6 +95,8 @@ class SimulatedProvider:
         self.logins = 0
         self.refreshes = 0
         self.fetches = 0
+        self.codes_sent = 0
+        self.pasted: list[str] = []
         self._issued = 0
         self._expired_up_to = 0
 
@@ -103,6 +110,8 @@ class SimulatedProvider:
         if path == "/login":
             self.logins += 1
             return self._login(_body(request))
+        if path == "/tokens":
+            return self._tokens(_body(request))
         if path.startswith("/sms/"):
             return self._sms(path, _body(request))
         self.refreshes += path == "/refresh"
@@ -120,15 +129,33 @@ class SimulatedProvider:
         if scenario == "wrong_password":
             return httpx.Response(401)
         if body.get("sms"):
-            return httpx.Response(200, json={"login_id": scenario, "targets": _TARGETS})
+            targets = _CHANNELS if body.get("by_email") else _TARGETS
+            return httpx.Response(200, json={"login_id": scenario, "targets": targets})
         return httpx.Response(200, json={"token": self._token(scenario)})
 
     def _sms(self, path: str, body: dict[str, Any]) -> httpx.Response:
         scenario = body.get("login_id", "")
         if path == "/sms/send":
-            known = body.get("target") in dict(_TARGETS)
+            known = body.get("target") in {*dict(_TARGETS), *dict(_CHANNELS)}
+            self.codes_sent += known
             return httpx.Response(200 if known else 401, json={"login_id": scenario})
-        if body.get("code") != _CODE:
+        if path == "/sms/address":
+            if body.get("address") not in dict(_ADDRESSES):
+                return httpx.Response(401)
+        elif body.get("code") != _CODE:
+            return httpx.Response(401)
+        elif body.get("ask_address") and scenario == "multi_address":
+            return httpx.Response(200, json={"login_id": scenario, "addresses": _ADDRESSES})
+        return httpx.Response(200, json={"token": self._token(scenario)})
+
+    def _tokens(self, body: dict[str, Any]) -> httpx.Response:
+        text = body.get("pasted", "")
+        self.pasted.append(text)
+        found = _PASTED.search(text)
+        scenario = found[1] if found else ""
+        if scenario == "down":
+            return httpx.Response(503)
+        if scenario == "wrong_password" or scenario not in _SCENARIOS:
             return httpx.Response(401)
         return httpx.Response(200, json={"token": self._token(scenario)})
 
@@ -236,6 +263,13 @@ def _authorization(token: object) -> dict[str, str]:
     return {"authorization": f"Bearer {token}"}
 
 
+def _options(pairs: Any) -> tuple[tuple[str, str], ...]:
+    try:
+        return tuple((_text(key), _text(label)) for key, label in pairs)
+    except (TypeError, ValueError):
+        raise _format_changed() from None
+
+
 async def _sign_in_step(ctx: Context, path: str, body: dict[str, Any]) -> dict[str, Any]:
     response = await send(ctx.http, "POST", _URL + path, json=body)
     if response.status_code in (401, 403):
@@ -268,7 +302,9 @@ class SimulatedConnector:
         """Answer requests in memory."""
         return httpx.MockTransport(self.provider.handle)
 
-    async def _start(self, ctx: Context, credentials: Credentials, sms: bool) -> dict[str, Any]:
+    async def _start(
+        self, ctx: Context, credentials: Credentials, sms: bool, **more: bool
+    ) -> dict[str, Any]:
         scenario = credentials.get("scenario") or "normal"
         if scenario not in _SCENARIOS:
             raise ConnectorError(ErrorCategory.INVALID_CREDENTIALS, "unknown_scenario")
@@ -277,6 +313,7 @@ class SimulatedConnector:
             "password": credentials.get("password"),
             "scenario": scenario,
             "sms": sms,
+            **more,
         }
         return await _sign_in_step(ctx, "/login", body)
 
@@ -322,25 +359,92 @@ class SimulatedSmsConnector(SimulatedConnector):
         fields=_FIELDS,
         interactive_login=True,
     )
+    _question = "connector.simulated.choose_phone"
+    _code_question = "connector.simulated.enter_code"
+    _login_options: ClassVar[dict[str, bool]] = {}
+    _code_options: ClassVar[dict[str, bool]] = {}
 
     async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
         """Ask where to send the code."""
-        answer = await self._start(ctx, credentials, sms=True)
+        answer = await self._start(ctx, credentials, sms=True, **self._login_options)
         try:
-            options = tuple((_text(key), _text(label)) for key, label in answer["targets"])
+            options = _options(answer["targets"])
             state = {"login_id": _text(answer["login_id"])}
         except (KeyError, TypeError, ValueError):
             raise _format_changed() from None
-        return Challenge("choice", "connector.simulated.choose_phone", options, state)
+        return Challenge("choice", self._question, options, state, sends_code=True)
 
     async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
-        """Send the code to the chosen phone, or check the code."""
+        """Send the code to where was chosen, or check the code."""
         login_id = challenge.state.get("login_id")
         if login_id is None or challenge.kind == "paste":
             raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "unexpected_challenge")
         if challenge.kind == "choice":
             await _sign_in_step(ctx, "/sms/send", {"login_id": login_id, "target": reply})
             state = {"login_id": login_id}
-            return Challenge("code", "connector.simulated.enter_code", state=state)
-        body = {"login_id": login_id, "code": reply}
-        return _session(await _sign_in_step(ctx, "/sms/verify", body))
+            return Challenge("code", self._code_question, state=state)
+        body = {"login_id": login_id, "code": reply, **self._code_options}
+        return self._after_code(await _sign_in_step(ctx, "/sms/verify", body))
+
+    def _after_code(self, answer: dict[str, Any]) -> Session | Challenge:
+        return _session(answer)
+
+
+class SimulatedCodesConnector(SimulatedSmsConnector):
+    """As Digi does: a code by text message or email, and the password is not kept.
+
+    With the scenario ``multi_address`` it also asks for the address after the code.
+    """
+
+    manifest = Manifest(
+        id="simulated_codes",
+        name="Simulated provider (codes)",
+        hosts=frozenset({_HOST}),
+        fields=_FIELDS,
+        interactive_login=True,
+        keeps_credentials=False,
+    )
+    _question = "connector.simulated.choose_channel"
+    _code_question = "connector.simulated.enter_sent_code"
+    _login_options: ClassVar[dict[str, bool]] = {"by_email": True}
+    _code_options: ClassVar[dict[str, bool]] = {"ask_address": True}
+
+    async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
+        """As with text messages, and then the address if asked for."""
+        if challenge.prompt_key != "connector.simulated.choose_address":
+            return await super().answer(ctx, challenge, reply)
+        body = {"login_id": challenge.state.get("login_id"), "address": reply}
+        return _session(await _sign_in_step(ctx, "/sms/address", body))
+
+    def _after_code(self, answer: dict[str, Any]) -> Session | Challenge:
+        if "addresses" not in answer:
+            return _session(answer)
+        state = {"login_id": answer.get("login_id")}
+        options = _options(answer["addresses"])
+        return Challenge("choice", "connector.simulated.choose_address", options, state)
+
+
+class SimulatedPasteConnector(SimulatedConnector):
+    """As Vodafone does: the owner pastes tokens copied from the browser.
+
+    A text that contains ``sim-refresh.<scenario>`` is accepted.
+    """
+
+    manifest = Manifest(
+        id="simulated_paste",
+        name="Simulated provider (pasted tokens)",
+        hosts=frozenset({_HOST}),
+        fields=(),
+        interactive_login=True,
+        instructions_key="connector.simulated.paste_steps",
+    )
+
+    async def login(self, ctx: Context, credentials: Credentials) -> Session | Challenge:
+        """Ask for the text, without a request."""
+        return Challenge("paste", "connector.simulated.paste_tokens")
+
+    async def answer(self, ctx: Context, challenge: Challenge, reply: Reply) -> Session | Challenge:
+        """Exchange what was pasted for a session."""
+        if challenge.kind != "paste":
+            raise ConnectorError(ErrorCategory.FORMAT_CHANGED, "unexpected_challenge")
+        return _session(await _sign_in_step(ctx, "/tokens", {"pasted": reply}))

@@ -40,9 +40,10 @@ def ids(offered: Registry) -> list[str]:
 def test_only_the_chosen_real_providers_are_offered(example: Example) -> None:
     assert ids(Registry(enable_simulated=False, providers=["example"])) == ["example"]
     assert ids(Registry(enable_simulated=False, providers=[])) == []
-    assert ids(Registry(enable_simulated=True, providers=[])) == ["simulated", "simulated_sms"]
+    simulated = ["simulated", "simulated_sms", "simulated_codes", "simulated_paste"]
+    assert ids(Registry(enable_simulated=True, providers=[])) == simulated
     both = Registry(enable_simulated=True, providers=["example"])
-    assert ids(both) == ["example", "simulated", "simulated_sms"]
+    assert ids(both) == ["example", *simulated]
     with pytest.raises(KeyError):
         Registry(enable_simulated=True, providers=[]).get("example")
 
@@ -65,7 +66,7 @@ def test_a_switched_off_provider_is_not_contacted_and_loses_nothing(
     def check(*providers: str) -> RunOutcome:
         offered = Registry(enable_simulated=False, providers=providers)
         return asyncio.run(
-            Runner(repo, vault, offered, lambda: NOW, Attempts(lambda: NOW)).check(account)
+            Runner(repo, vault, offered, lambda: NOW, Attempts(lambda: NOW, repo)).check(account)
         )
 
     def stored() -> tuple[object, ...]:

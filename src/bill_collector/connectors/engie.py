@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from importlib.metadata import version
 from typing import Any
 
@@ -29,6 +29,7 @@ from bill_collector.connectors.base import (
     Snapshot,
 )
 from bill_collector.connectors.common import (
+    bani,
     believable,
     check_refusal,
     check_sign_in_error,
@@ -44,7 +45,6 @@ from bill_collector.domain.money import Money
 _HOST = "gwss.engie.ro"
 _URL = f"https://{_HOST}/myservices/v1"
 _CURRENCY = "RON"
-_BAN = Decimal("0.01")
 _DEVICE = {
     "Accept": "application/json",
     "source": "android",
@@ -176,24 +176,13 @@ def _money(row: Row, name: str) -> Money:
     if type(value) is int:
         value = str(value)
     elif isinstance(value, Decimal):
-        return believable(_bani(value))
+        return believable(bani(value, _CURRENCY))
     if not isinstance(value, str):
         raise format_changed()
     try:
         return believable(Money.parse(value, _CURRENCY, decimal="."))
     except ValueError:
         raise format_changed() from None
-
-
-def _bani(value: Decimal) -> Money:
-    """A fraction of the answer that is a whole number of bani."""
-    try:
-        rounded = value.quantize(_BAN)
-    except InvalidOperation:  # too large to hold its bani
-        raise format_changed() from None
-    if rounded != value:
-        raise format_changed()
-    return Money(int(rounded.scaleb(2)), _CURRENCY)
 
 
 def _date(row: Row, name: str) -> date | None:
