@@ -4,7 +4,7 @@
 # Both base images are pinned by digest; the tag beside it says what the digest is.
 FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 
-FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 AS build
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS build
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy UV_NO_CACHE=1
 WORKDIR /build
@@ -19,7 +19,7 @@ RUN uv build --wheel --offline --no-build-isolation --python /opt/build/bin/pyth
  && uv pip install --python /opt/bill-collector/bin/python --offline --no-deps \
     --compile-bytecode dist/*.whl
 
-FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 # Nothing is installed in a running container.
 RUN python -m pip uninstall --yes --quiet --root-user-action=ignore pip \
  && rm -r /usr/local/lib/python3.13/ensurepip \
